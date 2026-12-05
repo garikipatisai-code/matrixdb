@@ -130,6 +130,194 @@ int main() {
         std::printf("CASE3 PASS\n");
     }
 
-    std::printf("ALL M8 STEP1 VECTOR HTAP TESTS PASSED\n");
+    // --- Case 4: HTAP filtered top-K live mutation on device (EQ filter) ---
+    {
+        std::printf("CASE4: filtered HTAP live mutation\n");
+        const size_t N = 64, D = 8;
+        std::vector<float> base(N*D, 0.0f);
+        std::vector<uint32_t> meta(N, 0);
+        for (size_t i = 0; i < N; ++i) {
+            for (size_t d = 0; d < D; ++d) base[i*D+d] = (float)((i + d) % 17) / 17.0f;
+            meta[i] = (uint32_t)(i % 10);
+        }
+        std::vector<float> query(D, 0.0f);
+        query[0] = 1.0f;
+
+        CPUMockEngine cpu;
+        cpu.load_vector_column(10, base.data(), N, D);
+        cpu.load_scan_column(20, meta.data(), N);
+        cpu.enable_htap_sync(20);
+
+        CPUMockEngine gpu;
+        gpu.load_vector_column(10, base.data(), N, D);
+        gpu.load_scan_column(20, meta.data(), N);
+        gpu.enable_htap_sync(20);
+        bool pinned_v = gpu.pin_vector_device(10);
+        bool pinned_m = gpu.pin_device(20);
+        std::printf("  pinned vector=%d meta=%d\n", (int)pinned_v, (int)pinned_m);
+
+        auto cpu_res0 = cpu.vector_topk_cpu(10, 20, query.data(), D, 10, false,
+                                            true, MatrixCmp::EQ, 5, 0);
+        auto gpu_res0 = gpu.vector_topk_gpu(10, 20, query.data(), D, 10, false,
+                                            true, MatrixCmp::EQ, 5, 0);
+        assert_topk(gpu_res0, cpu_res0, "case4-initial");
+        assert(!cpu_res0.empty());
+        uint32_t top1 = cpu_res0[0].row_id;
+        std::printf("  top1=%u\n", top1);
+
+        const uint64_t borrows_before = gpu.stats().cold_borrows;
+        cpu.begin(); cpu.txn_put(top1, 0); cpu.commit();
+        gpu.begin(); gpu.txn_put(top1, 0); gpu.commit();
+
+        auto cpu_res1 = cpu.vector_topk_cpu(10, 20, query.data(), D, 10, false,
+                                            true, MatrixCmp::EQ, 5, 0);
+        auto gpu_res1 = gpu.vector_topk_gpu(10, 20, query.data(), D, 10, false,
+                                            true, MatrixCmp::EQ, 5, 0);
+        for (size_t i = 0; i < cpu_res1.size(); ++i) assert(cpu_res1[i].row_id != top1);
+        for (size_t i = 0; i < gpu_res1.size(); ++i) assert(gpu_res1[i].row_id != top1);
+        assert_topk(gpu_res1, cpu_res1, "case4-after-remove");
+
+        uint32_t candidate = 16;
+        if (candidate == top1) candidate = 17;
+        cpu.begin(); cpu.txn_put(candidate, 5); cpu.commit();
+        gpu.begin(); gpu.txn_put(candidate, 5); gpu.commit();
+
+        auto cpu_res2 = cpu.vector_topk_cpu(10, 20, query.data(), D, 10, false,
+                                            true, MatrixCmp::EQ, 5, 0);
+        auto gpu_res2 = gpu.vector_topk_gpu(10, 20, query.data(), D, 10, false,
+                                            true, MatrixCmp::EQ, 5, 0);
+        bool found = false;
+        for (size_t i = 0; i < cpu_res2.size(); ++i) if (cpu_res2[i].row_id == candidate) found = true;
+        assert(found && "candidate entered top-K");
+        assert_topk(gpu_res2, cpu_res2, "case4-after-add");
+
+        const uint64_t borrows_after = gpu.stats().cold_borrows;
+        assert(borrows_after == borrows_before && "zero borrows");
+        assert(gpu.vector_column_tier(10) == MemorySpace::DEVICE);
+        assert(gpu.column_tier(20) == MemorySpace::DEVICE);
+        std::printf("CASE4 PASS\n");
+    }
+
+    // --- Case 5: selectivity coverage (10% vs 50% EQ) live mutation on device ---
+    {
+        std::printf("CASE5: selectivity 10%% vs 50%% EQ live mutation\n");
+        // 10% selectivity: meta = i % 10, filter EQ 5.
+        {
+            std::printf("  selectivity=10%%\n");
+            const size_t N = 64, D = 8;
+            std::vector<float> base(N*D, 0.0f);
+            std::vector<uint32_t> meta(N, 0);
+            for (size_t i = 0; i < N; ++i) {
+                for (size_t d = 0; d < D; ++d) base[i*D+d] = (float)((i + d) % 17) / 17.0f;
+                meta[i] = (uint32_t)(i % 10);
+            }
+            std::vector<float> query(D, 0.0f); query[0] = 1.0f;
+
+            CPUMockEngine cpu;
+            cpu.load_vector_column(10, base.data(), N, D);
+            cpu.load_scan_column(20, meta.data(), N);
+            cpu.enable_htap_sync(20);
+
+            CPUMockEngine gpu;
+            gpu.load_vector_column(10, base.data(), N, D);
+            gpu.load_scan_column(20, meta.data(), N);
+            gpu.enable_htap_sync(20);
+            gpu.pin_vector_device(10);
+            gpu.pin_device(20);
+
+            auto cpu_res0 = cpu.vector_topk_cpu(10, 20, query.data(), D, 10, false, true, MatrixCmp::EQ, 5, 0);
+            auto gpu_res0 = gpu.vector_topk_gpu(10, 20, query.data(), D, 10, false, true, MatrixCmp::EQ, 5, 0);
+            assert_topk(gpu_res0, cpu_res0, "case5-10-initial");
+            assert(!cpu_res0.empty());
+
+            uint32_t top1 = cpu_res0[0].row_id;
+            const uint64_t borrows_before = gpu.stats().cold_borrows;
+            cpu.begin(); cpu.txn_put(top1, 0); cpu.commit();
+            gpu.begin(); gpu.txn_put(top1, 0); gpu.commit();
+
+            auto cpu_res1 = cpu.vector_topk_cpu(10, 20, query.data(), D, 10, false, true, MatrixCmp::EQ, 5, 0);
+            auto gpu_res1 = gpu.vector_topk_gpu(10, 20, query.data(), D, 10, false, true, MatrixCmp::EQ, 5, 0);
+            for (size_t i = 0; i < cpu_res1.size(); ++i) assert(cpu_res1[i].row_id != top1);
+            for (size_t i = 0; i < gpu_res1.size(); ++i) assert(gpu_res1[i].row_id != top1);
+            assert_topk(gpu_res1, cpu_res1, "case5-10-after-remove");
+
+            uint32_t candidate = 16;
+            if (candidate == top1) candidate = 17;
+            cpu.begin(); cpu.txn_put(candidate, 5); cpu.commit();
+            gpu.begin(); gpu.txn_put(candidate, 5); gpu.commit();
+
+            auto cpu_res2 = cpu.vector_topk_cpu(10, 20, query.data(), D, 10, false, true, MatrixCmp::EQ, 5, 0);
+            auto gpu_res2 = gpu.vector_topk_gpu(10, 20, query.data(), D, 10, false, true, MatrixCmp::EQ, 5, 0);
+            bool found = false;
+            for (size_t i = 0; i < cpu_res2.size(); ++i) if (cpu_res2[i].row_id == candidate) found = true;
+            assert(found && "candidate entered top-K (10%)");
+            assert_topk(gpu_res2, cpu_res2, "case5-10-after-add");
+
+            const uint64_t borrows_after = gpu.stats().cold_borrows;
+            assert(borrows_after == borrows_before && "zero borrows (10%)");
+            assert(gpu.vector_column_tier(10) == MemorySpace::DEVICE);
+            assert(gpu.column_tier(20) == MemorySpace::DEVICE);
+        }
+        // 50% selectivity: meta = (i%2==0)?5:7, filter EQ 5.
+        {
+            std::printf("  selectivity=50%%\n");
+            const size_t N = 64, D = 8;
+            std::vector<float> base(N*D, 0.0f);
+            std::vector<uint32_t> meta(N, 0);
+            for (size_t i = 0; i < N; ++i) {
+                for (size_t d = 0; d < D; ++d) base[i*D+d] = (float)((i + d) % 17) / 17.0f;
+                meta[i] = (i % 2 == 0) ? 5u : 7u;
+            }
+            std::vector<float> query(D, 0.0f); query[0] = 1.0f;
+
+            CPUMockEngine cpu;
+            cpu.load_vector_column(10, base.data(), N, D);
+            cpu.load_scan_column(20, meta.data(), N);
+            cpu.enable_htap_sync(20);
+
+            CPUMockEngine gpu;
+            gpu.load_vector_column(10, base.data(), N, D);
+            gpu.load_scan_column(20, meta.data(), N);
+            gpu.enable_htap_sync(20);
+            gpu.pin_vector_device(10);
+            gpu.pin_device(20);
+
+            auto cpu_res0 = cpu.vector_topk_cpu(10, 20, query.data(), D, 10, false, true, MatrixCmp::EQ, 5, 0);
+            auto gpu_res0 = gpu.vector_topk_gpu(10, 20, query.data(), D, 10, false, true, MatrixCmp::EQ, 5, 0);
+            assert_topk(gpu_res0, cpu_res0, "case5-50-initial");
+            assert(!cpu_res0.empty());
+
+            uint32_t top1 = cpu_res0[0].row_id;
+            const uint64_t borrows_before = gpu.stats().cold_borrows;
+            cpu.begin(); cpu.txn_put(top1, 7); cpu.commit();
+            gpu.begin(); gpu.txn_put(top1, 7); gpu.commit();
+
+            auto cpu_res1 = cpu.vector_topk_cpu(10, 20, query.data(), D, 10, false, true, MatrixCmp::EQ, 5, 0);
+            auto gpu_res1 = gpu.vector_topk_gpu(10, 20, query.data(), D, 10, false, true, MatrixCmp::EQ, 5, 0);
+            for (size_t i = 0; i < cpu_res1.size(); ++i) assert(cpu_res1[i].row_id != top1);
+            for (size_t i = 0; i < gpu_res1.size(); ++i) assert(gpu_res1[i].row_id != top1);
+            assert_topk(gpu_res1, cpu_res1, "case5-50-after-remove");
+
+            uint32_t candidate = 33;
+            if (candidate == top1) candidate = 35;
+            cpu.begin(); cpu.txn_put(candidate, 5); cpu.commit();
+            gpu.begin(); gpu.txn_put(candidate, 5); gpu.commit();
+
+            auto cpu_res2 = cpu.vector_topk_cpu(10, 20, query.data(), D, 10, false, true, MatrixCmp::EQ, 5, 0);
+            auto gpu_res2 = gpu.vector_topk_gpu(10, 20, query.data(), D, 10, false, true, MatrixCmp::EQ, 5, 0);
+            bool found = false;
+            for (size_t i = 0; i < cpu_res2.size(); ++i) if (cpu_res2[i].row_id == candidate) found = true;
+            assert(found && "candidate entered top-K (50%)");
+            assert_topk(gpu_res2, cpu_res2, "case5-50-after-add");
+
+            const uint64_t borrows_after = gpu.stats().cold_borrows;
+            assert(borrows_after == borrows_before && "zero borrows (50%)");
+            assert(gpu.vector_column_tier(10) == MemorySpace::DEVICE);
+            assert(gpu.column_tier(20) == MemorySpace::DEVICE);
+        }
+        std::printf("CASE5 PASS\n");
+    }
+
+    std::printf("ALL M8 STEP2 VECTOR HTAP TESTS PASSED\n");
     return 0;
 }
