@@ -7,6 +7,7 @@
 #include <unistd.h>
 #include <array>
 #include <cassert>
+#include <chrono>
 #include <cstdint>
 #include <vector>
 #include <atomic>
@@ -146,6 +147,57 @@ int main() {
         }
         for (auto& p : fds) { ::close(p[0]); ::close(p[1]); }
         std::cout << "[concurrent accept-loop dispatch] ok (" << kConns << " connections x " << kOpsPerConn << " ops)\n";
+    }
+
+    // --- M3: bounded admission cap + graceful drain (no detached leak) ---
+    {
+        MatrixTcpAdmission adm(2);
+        assert(adm.max_conns() == 2);
+        assert(adm.try_admit() && "first admit ok");
+        assert(adm.try_admit() && "second admit ok");
+        assert(!adm.try_admit() && "third admit rejected at cap (clean error)");
+        adm.release();
+        assert(adm.active() == 1);
+        assert(adm.try_admit() && "slot freed -> admit ok");
+        adm.release();
+        adm.release();
+        assert(adm.active() == 0);
+
+        // drain: blocks until active==0, then rejects new admissions
+        MatrixTcpAdmission adm2(4);
+        assert(adm2.try_admit());
+        std::atomic<bool> drained{false};
+        std::thread dr([&] { adm2.drain(); drained.store(true); });
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        assert(!drained.load() && "drain waits for active connections");
+        adm2.release();
+        dr.join();
+        assert(drained.load());
+        assert(adm2.stopping());
+        assert(!adm2.try_admit() && "no new admissions after drain");
+        std::cout << "[admission cap + drain] ok\n";
+    }
+
+    // --- M3: TCP_NODELAY folded into matrix_serve_conn (no Nagle stall) ---
+    {
+        int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        assert(fd >= 0);
+        (void)matrix_serve_conn(eng, pol, 1, fd);   // fails to recv (unconnected) but must set NODELAY
+        int flag = 0; socklen_t slen = sizeof(flag);
+        assert(::getsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &flag, &slen) == 0 && flag == 1
+               && "matrix_serve_conn sets TCP_NODELAY");
+        ::close(fd);
+    }
+    {
+        ConcurrentServer csrv(eng, pol);
+        int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        assert(fd >= 0);
+        (void)matrix_serve_conn_concurrent(csrv, 1, fd);
+        int flag = 0; socklen_t slen = sizeof(flag);
+        assert(::getsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &flag, &slen) == 0 && flag == 1
+               && "matrix_serve_conn_concurrent sets TCP_NODELAY");
+        ::close(fd);
+        std::cout << "[TCP_NODELAY folded into serve_conn] ok\n";
     }
 
     std::cout << "ALL TCP-TRANSPORT TESTS PASSED\n";

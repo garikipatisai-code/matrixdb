@@ -3,6 +3,7 @@
 // for anything it can't serve purely (here: a null-masked column) it returns NEEDS_EXCLUSIVE without
 // mutating. (Tasks 3+ add the concurrent-readers + ConcurrentServer tests.)
 #include "concurrent_server.hpp"   // pulls in server.hpp -> compute_mock.cpp (CPUMockEngine + matrix_serve)
+#include "server_tcp.hpp"          // MatrixTcpAdmission (M3 bounded cap + drain)
 #include <cassert>
 #include <cstdio>
 #include <cstdint>
@@ -147,6 +148,23 @@ int main() {
         const long tN = run(static_cast<int>(hc), total / static_cast<int>(hc));
         std::printf("[throughput] 1 thread = %ld ms; %u threads (same total work) = %ld ms (%.1fx)\n",
                     t1, hc, tN, tN ? static_cast<double>(t1) / static_cast<double>(tN) : 0.0);
+    }
+
+    // M3: bounded admission cap + graceful drain (no detached leak) — the same
+    // primitives the TCP accept loops use to cap concurrent connections.
+    {
+        MatrixTcpAdmission adm(3);
+        assert(adm.try_admit());
+        assert(adm.try_admit());
+        assert(adm.try_admit());
+        assert(!adm.try_admit() && "cap enforced");
+        adm.release();
+        adm.release();
+        adm.release();
+        adm.drain();
+        assert(adm.stopping());
+        assert(!adm.try_admit() && "drained server admits no new work");
+        std::printf("[admission cap + drain] ok\n");
     }
 
     std::printf("ALL CONCURRENT-SERVING TESTS PASSED\n");
