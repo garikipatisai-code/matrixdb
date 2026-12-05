@@ -443,7 +443,6 @@ public:
         const size_t meta_n = mc.size_bytes() / sizeof(uint32_t);
         const size_t nrows = vc.rows();
         const auto meta_deltas = mc.snapshot_deltas();
-        fprintf(stderr,"DBG topk_cpu nrows=%zu meta_n=%zu ndeltas=%zu meta25=%u meta35=%u\n",nrows,meta_n,meta_deltas.size(), nrows>25?meta[25]:9999, nrows>35?meta[35]:9999);
         auto out = matrix_cpu_vector_topk(base, nrows, dim, meta, meta_n, meta_deltas,
                                           has_filter, cmp, a, b, query, k, cosine);
         if (mhome != MemorySpace::HOST) mc.migrate_to(mhome);
