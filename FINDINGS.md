@@ -326,5 +326,13 @@ the algorithm.
 
 ---
 
+## 8. 2026-12-05 HTAP M1-M4 (CPU-verified; GPU pending hardware)
+
+- **M1 (cut + NULL):** GPU point-op collision-kernel path cut (CPU-only point ops). Device NULL-mask parity added for u32/i64/f64 scalar and grouped reduce paths. CPU-verified by suites; real-GPU verification pending nvcc/Colab (Quadro P2200 present, nvcc missing).
+- **M2 (MT + cost):** CPU reduces parallelized (std::thread, `T=min(hardware_concurrency,8)`, `n>=262144` threshold, SIMD-friendly). CostModel made resident-aware with PCIe H2D component (`device_scan_us` / `is_resident_on_device`). Calibration harness in `bench_gpu_roofline --calibrate`. `filter_col` authz fix included. CPU-verified; calibration numbers pending hardware.
+- **M3 (gateway):** Router + CUDAGPUEngine wired into `matrixdbd.cpp` under `MATRIX_USE_CUDA` (guarded). `TCP_NODELAY` in `server_tcp.hpp`. Bounded admission cap + drain in concurrent server path; CUDA fallback + pre-auth cap. CPU-verified; host bind/drain and CUDA runtime path untested in this sandbox.
+- **M4 (HTAP delta sync):** `ColumnDelta` (U32-only) from `apply_committed_write` (`compute_mock.cpp` / `kv_`) to `TieredColumn`; merged on scan (HOST/DEVICE). Delta cap + fold hardening for DoS/growth bound; `NEEDS_EXCLUSIVE`. Concurrent_server `filter_col` authz regression covered. CPU-verified (`test_htap_sync`, suites). Open: typed/grouped deltas; unbounded growth folded with cap (current cap bounds it); full GPU exec.
+- **Open / not claimed:** GPU execution & NULL-mask parity on real hardware, host bind/drain under real network, calibration numbers, typed/grouped delta coverage.
+
 *Living document — append as the engine matures. Numbers are snapshots; the lessons are
 the durable part.*
