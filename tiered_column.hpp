@@ -124,6 +124,14 @@ public:
         std::lock_guard<std::mutex> lk(delta_mu_);
         deltas_.clear();
     }
+    // Atomic snapshot+clear (M11 freeze-swap): single lock moves deltas_ out and
+    // resets it, so concurrent appends go to the fresh vector and are never lost.
+    std::vector<ColumnDelta> extract_deltas() {
+        std::lock_guard<std::mutex> lk(delta_mu_);
+        std::vector<ColumnDelta> out = std::move(deltas_);
+        deltas_.clear();
+        return out;
+    }
     // Fold pending u32 deltas into the HOST base (last-write-wins), then clear deltas.
     // In-range keys overwrite base cells. OOB keys are kept as deltas (sparse) to avoid
     // materializing gaps / resize explosion. Invalid keys/values (not representable as U32)

@@ -1951,3 +1951,28 @@ private:
     cudaStream_t stream_{};
     cudaStream_t scan_stream_{};                  // dedicated scan path (HTAP)
 };
+
+// M11 Step1: sparse scatter (last-write-wins) into a device u32 base column.
+// Caller MUST pass PRE-FOLDED unique keys (duplicates already resolved host-side);
+// with unique keys each d_base[d_keys[i]] is written once => deterministic LWW.
+// d_vals holds the u32 values (caller casts/stores as uint64 for the ABI here).
+__global__ void matrix_scatter_lww_u32(uint32_t* d_base, const uint64_t* d_keys, const uint64_t* d_vals, size_t n) {
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) d_base[(size_t)d_keys[i]] = (uint32_t)d_vals[i];
+}
+
+// M11 Step1: HOST tile-bitmap helpers (1-bit-per-1024 rows). No CUDA needed.
+// Bitmap is a byte vector; tile t lives in byte t>>3, bit t&7.
+inline void m11_tile_set(std::vector<uint8_t>& bm, size_t row) {
+    size_t t = row >> 10;
+    if ((t >> 3) >= bm.size()) bm.resize((t >> 3) + 1, 0);
+    bm[t >> 3] |= (uint8_t)(1u << (t & 7));
+}
+inline bool m11_tile_test(const std::vector<uint8_t>& bm, size_t row) {
+    size_t t = row >> 10;
+    return (t >> 3) < bm.size() && ((bm[t >> 3] >> (t & 7)) & 1u) != 0;
+}
+inline void m11_tile_clear(std::vector<uint8_t>& bm, size_t row) {
+    size_t t = row >> 10;
+    if ((t >> 3) < bm.size()) bm[t >> 3] &= (uint8_t)~(1u << (t & 7));
+}
