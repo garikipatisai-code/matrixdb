@@ -7,3 +7,9 @@
 - GPU: Quadro P2200 CC6.1, nvcc 12.4 available. M1b device NULL-mask parity verified. Calibration captured (26.6/157.9/9.0 GB/s). M5-Step1 cost defaults retuned. M5-Step2 DEVICE delta merge verified. M5-Step3 HTAP bench verified. M6-Step2 dirty-tile skip verified. M6-Step3 U32 grouped zero-borrow verified; typed grouped ERR-open. M8-Step1 vector top-K zero-borrow verified (CASE1/2/3 PASS, cold_borrows=0, tier DEVICE). M8-Step2 live-mutation top-K verified (CASE1-5 PASS, cold_borrows=0, tier DEVICE). M8-Step3 hybrid vector+live-metadata verified (100%/50%/10% MATCH, zero-borrow, exact match). M7-Colab prep: portable CUDA arch auto-detect (env MATRIXDB_SM -> nvidia-smi compute_cap -> default sm_61) in bench_vs_duckdb.py.
 - Next: typed grouped zero-borrow; host bind/drain; close run_tests timeout/SAN. (M8 complete through Step3.)
 - [x] T-M7-Colab-3GPU (FINDINGS §13 + README 3-GPU scaling table; T4+L4 verified, exact parity/PASS, zero-borrow; nproc note; commit + push origin main)
+## Phase 2 Lock-In (2026-12-05)
+
+- M1–M9 VERIFIED_COMPLETE (hashes newest-first): b1c7dd7, 387853d, 52cdfd7, 3bcb057, 690da12, 004a18d, f25abde, 0d0ff2a, ed600ae, 837f4ea, 7ad6f72, 9f45c94, 697e36e, 5b05cda, 2c5d27a, 40f9298, e17aa44, 37ba646, 2e69467, bafa201, 21c4430, fcb33d9, e3d1070, 8320e60, d5f3413. Canonical numbers: docs/METRICS_LEDGER.md.
+- M10 active next (FP16/INT8 + dict strings + multi-col AND, zero-borrow; target 10M+ vectors single L4 sub-5ms exact filtered top-K). See ROADMAP.md.
+- M11–M13 queued (WAL durability; Parquet/Arrow + HTTP + Python SDK; industry head-to-head).
+- DO NOT start coding. Docs-only lock-in.
