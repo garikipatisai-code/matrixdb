@@ -78,6 +78,31 @@ P2200 1M x128 (512 MB vector + 4 MB U32 meta, 1000 live mutations, K=10, 2 warmu
 
 Durable HTAP — fsync'd WAL (LSN replay, torn-tail truncate) + freeze-swap compactor (CUDA scatter fold, zero base borrow). P2200 CC6.1 sm_61 nvcc 12.4, 64M U32 (256 MB), 1M×128 FP16 (512 MB), 50k live mutations, 10 windows, bench pre-util 8%, 20 MATCH=YES. WAL SYNC **581k ops/s** (86.0 ms), GROUP **2.37M ops/s** (21.1 ms), REPLAY **22.5 ms** (/tmp tmpfs caveat). Compactor **ON** keeps scan flat **~2.66 ms** and deltas bounded **0** (checkpoint=50000, borrows=0) vs **OFF** scan ramp **19.8–24.4 ms** and 50000 un-folded deltas. Gates exit 0 (tm11 ALL M11 WAL COMPACTION PASS / tght +8 / tvht / tm10). Commits 89e7567, b196c56, 2f42d01, 9b4f737. Debt: engine fallback clear_deltas (compute_mock.cpp:3115, F2); window-paced not free-run; no TSan; L4 10M queued. Canonical numbers: docs/METRICS_LEDGER.md §M11-WAL-P2200-64M.
 
+## M12 HTTP + Python SDK E2E (P2200 100k, 2026-12-05)
+
+End-to-end over HTTP driven by the Python SDK — load → vector search → aggregate → upsert → WAL restart.
+P2200 CC6.1 sm_61, 100k×128 fp16 vectors, 3-column AND filter (tenant eq acme + acl eq public + price le
+500), WAL restart. E2E PASS (final hardened run; earlier run in range): LOAD rows=100000 time=0.437–0.440s 116.3–117.2 MB/s; SEARCH gpu_ms=2.40–2.41 top1=5
+oracle=5; UPSERT revoked row5 top1 5->47434 (oracle3=47434); AGG groups={globex:7120738, acme:42875375} scalar=49996113;
+RESTART_OK; MALFORMED_OK; T3_E2E_OK; SEC_OK {F1:400,F2:400,F6_load:200,F6_search:200,health_final:200}. Earlier probes (same tree): HEALTH_OK (6/6 incl 400/404/405/413), LOAD_OK rows=512
+cold=0, SEARCH_OK fp32/fp16/int8 top1=101 overlap 5/5 cold=0, AGG_OK/UPSERT_OK/RESTART_OK (sum
+130816→131588 le500=125250 groups [43605,43776,43435]). API latency is server-side GPU kernel latency
+(gpu_ms=2.40–2.41 ms); client wall not separately instrumented — HTTP round-trip measured as load throughput +
+E2E total. C++/CUDA suites re-run in M12 gate. Commit d15dbbc (Step1); SDK/E2E fixes in this commit.
+Canonical numbers: docs/METRICS_LEDGER.md §M12-HTTP-E2E.
+
+### Python Quickstart
+
+```python
+from matrixdb import MatrixDBClient
+c = MatrixDBClient("http://127.0.0.1:8080")
+c.load_parquet("docs", "vectors.parquet", vector="vector", dim=128, meta=["price"], dicts=["tenant","acl"], quant="fp16")
+print(c.vector_search("docs", q, k=10, quant="fp16", filters=[{"col":"tenant","kind":"eq","value":"acme"}]))
+print(c.aggregate("docs", "price", op="sum", group_by="tenant"))
+```
+
+Run: `pip install -e ./python` then `matrixdbd 8080 --http --wal ./wal`.
+
 ## 3-GPU scaling (T4 + L4 verified)
 
 Cross-GPU reproduction of the M7 DuckDB head-to-head and the M8 hybrid vector top-K, via the

@@ -28,7 +28,10 @@
 #include <cstdlib>
 #include <functional>
 #include <chrono>          // M12 T1c: gpu_ms timing
+#include <sys/stat.h>      // B6: mkdir -p for per-table WAL dirs
+#include <sys/types.h>
 #include <algorithm>       // M12 T1c: sort hits
+#include <cmath>           // F1: isfinite/floor hardening
 
 // ============================== Minimal JSON ==============================
 
@@ -385,9 +388,8 @@ public:
         running_.store(false, std::memory_order_release);
         if (listen_fd_ >= 0) ::shutdown(listen_fd_, SHUT_RDWR);   // unblock accept()
         if (accept_thread_.joinable()) accept_thread_.join();
-        std::vector<std::thread> w;
-        { std::lock_guard<std::mutex> lk(workers_mu_); w.swap(workers_); }
-        for (auto& t : w) if (t.joinable()) t.join();
+        // B8: workers are detached; stop() closes the listen fd and lets in-flight
+        // detached workers drain on their own (no join over a removed vector).
         if (listen_fd_ >= 0) { ::close(listen_fd_); listen_fd_ = -1; }
     }
 
@@ -410,7 +412,9 @@ private:
             if (cfd < 0) { if (!running_.load(std::memory_order_acquire)) break; continue; }
             if (conn_count_.load(std::memory_order_acquire) >= 64) { ::close(cfd); continue; }  // max 64 concurrent
             conn_count_.fetch_add(1, std::memory_order_acq_rel);
-            { std::lock_guard<std::mutex> lk(workers_mu_); workers_.emplace_back([this, cfd] { handle_conn(cfd); }); }
+            active_workers_.fetch_add(1, std::memory_order_acq_rel);
+            // B8: detached worker; decrements the atomic counter on exit (no joinable vector).
+            std::thread([this, cfd] { handle_conn(cfd); --active_workers_; }).detach();
         }
     }
 
@@ -428,7 +432,13 @@ private:
             resp = http_response(rc, http_error_json("bad request"));
         } else {
             int status = 200;
-            const std::string body = dispatch(req, status);
+            std::string body;
+            try {
+                body = dispatch(req, status);
+            } catch (...) {                                 // F-worker: never std::terminate
+                status = 500;
+                body = http_error_json("internal error");
+            }
             resp = http_response(status, body);
         }
         size_t off = 0;
@@ -447,31 +457,50 @@ private:
             status = 200;
             return health_json();
         }
-        // M12 T1b: POST /tables/{name}/load_raw  (envelope + vectors/meta/dict into VRAM, no commit)
-        if (req.path.size() > 18 &&
-            req.path.compare(0, 8, "/tables/") == 0 &&
-            ends_with(req.path, "/load_raw")) {
-            if (req.method != "POST") { status = 405; return http_error_json("method not allowed"); }
-            const std::string name = req.path.substr(8, req.path.size() - 8 - 9);
-            return load_raw(name, req.body, status);
+        // F2: validate {name} for ANY /tables/{name}/... route before dispatch (WAL path traversal).
+        if (req.path.find('\0') != std::string::npos) { status = 400; return http_error_json("invalid table name"); }
+        if (req.path.compare(0, 8, "/tables/") == 0) {
+            const size_t slash = req.path.find('/', 8);
+            const std::string tname = req.path.substr(8, slash == std::string::npos ? std::string::npos : slash - 8);
+            if (!valid_table_name(tname)) { status = 400; return http_error_json("invalid table name"); }
         }
-        // M12 T1c: POST /tables/{name}/aggregate  (scalar or grouped GPU reduce over a u32 meta column)
-        else if (req.path.size() > 18 &&
-            req.path.compare(0, 8, "/tables/") == 0 &&
-            ends_with(req.path, "/aggregate")) {
-            if (req.method != "POST") { status = 405; return http_error_json("method not allowed"); }
-            const std::string name = req.path.substr(8, req.path.size() - 8 - 10);
-            return aggregate(name, req.body, status);
+        // B14: shared /tables/{name}/{action} parser with explicit bounds (fixes 1-char name bug).
+        // Returns true and fills name/action when the path matches the table-route shape.
+        auto parse_table_route = [](const std::string& p, std::string& name, std::string& action) -> bool {
+            const std::string kPrefix = "/tables/";
+            if (p.compare(0, kPrefix.size(), kPrefix) != 0) return false;
+            const size_t name_start = kPrefix.size();
+            const size_t slash = p.find('/', name_start);
+            if (slash == std::string::npos || slash <= name_start) return false;   // need >=1 name char
+            name = p.substr(name_start, slash - name_start);
+            action = p.substr(slash + 1);                                          // may be empty -> 404
+            return true;
+        };
+        std::string tname, action;
+        if (parse_table_route(req.path, tname, action)) {
+            // M12 T1b: POST /tables/{name}/load_raw
+            if (action == "load_raw") {
+                if (req.method != "POST") { status = 405; return http_error_json("method not allowed"); }
+                return load_raw(tname, req.body, status);
+            }
+            // M12 T1c: POST /tables/{name}/aggregate
+            if (action == "aggregate") {
+                if (req.method != "POST") { status = 405; return http_error_json("method not allowed"); }
+                return aggregate(tname, req.body, status);
+            }
+            // M12: POST /tables/{name}/upsert
+            if (action == "upsert") {
+                if (req.method != "POST") { status = 405; return http_error_json("method not allowed"); }
+                return upsert(tname, req.body, status);
+            }
+            // M12 T1c: POST /tables/{name}/vector_search
+            if (action == "vector_search") {
+                if (req.method != "POST") { status = 405; return http_error_json("method not allowed"); }
+                return vector_search(tname, req.body, status);
+            }
         }
-        // M12: POST /tables/{name}/upsert  (WAL append + commit, then publish delta; ACK after commit)
-        else if (req.path.size() > 15 &&
-            req.path.compare(0, 8, "/tables/") == 0 &&
-            ends_with(req.path, "/upsert")) {
-            if (req.method != "POST") { status = 405; return http_error_json("method not allowed"); }
-            const std::string name = req.path.substr(8, req.path.size() - 8 - 7);
-            return upsert(name, req.body, status);
-        }
-        else if (ends_with(req.path, "/vector_search") && req.method == "POST") { if (req.path.size() > 23) { std::string tname = req.path.substr(8, req.path.size() - 8 - 14); status = 200; return vector_search(tname, req.body, status); } else { status = 404; return std::string("{\"ok\":false,\"error\":\"not found\"}"); } }
+        status = 404;
+        return http_error_json("not found");
         status = 404;
         return http_error_json("not found");
     }
@@ -483,8 +512,26 @@ private:
 #else
         o += "false";
 #endif
-        o += ",\"tables\":[],\"cold_borrows\":" + std::to_string(eng_.stats().cold_borrows) +
-             ",\"wal_checkpoint_lsn\":0,\"delta_count\":0}";
+        o += ",\"tables\":[";
+        bool first = true; uint64_t delta_total = 0;
+        {
+            std::lock_guard<std::mutex> lk(tables_mu_);
+            for (auto& kv : tables_) {
+                std::shared_ptr<M12Table> t = kv.second;
+                uint64_t rows = 0, dsum = 0;
+                {
+                    std::lock_guard<std::mutex> tlk(t->mu);
+                    rows = t->rows;
+                    for (auto& m : t->meta) dsum += m.second->delta_count();
+                }
+                if (!first) o += ','; first = false;
+                o += "{\"name\":\"" + kv.first + "\",\"rows\":" + std::to_string(rows) +
+                     ",\"delta_count\":" + std::to_string(dsum) + "}";
+                delta_total += dsum;
+            }
+        }
+        o += "],\"cold_borrows\":" + std::to_string(eng_.stats().cold_borrows) +
+             ",\"wal_checkpoint_lsn\":0,\"delta_count\":" + std::to_string(delta_total) + "}";
         return o;
     }
 
@@ -526,9 +573,15 @@ private:
         const JVal* rowsv = jget(root, "rows");
         const JVal* colsv = jget(root, "columns");
         if (!rowsv || rowsv->t != JVal::NUM || !colsv || colsv->t != JVal::ARR) return fail(400, "missing rows/columns");
-        const uint64_t rows = (uint64_t)jnum(rowsv);
+        // F1: rows must be a finite integer in [1, 20'000'000]; no unbounded double->u64 wrap.
+        const double rowsd = jnum(rowsv);
+        if (!std::isfinite(rowsd) || rowsd < 1.0 || rowsd > 20000000.0 || rowsd != std::floor(rowsd))
+            return fail(400, "bad rows");
+        const uint64_t rows = (uint64_t)rowsd;
         const std::vector<JVal>& cols = colsv->a;
+        if (cols.size() > 32) return fail(400, "too many columns");
         // ---- validate column table: kinds, exact bytes, contiguous offsets, dup names ----
+        const double kGiB = 1073741824.0;   // 1 GiB per-column cap
         uint64_t expect_off = 0;
         std::unordered_set<std::string> seen;
         for (const JVal& c : cols) {
@@ -536,18 +589,39 @@ private:
             const std::string ck = jstr(jget(c, "kind"));
             if (!valid_table_name(cn)) return fail(400, "bad column name");
             if (!seen.insert(cn).second) return fail(400, "duplicate column");
+            // F1: offset/bytes must be finite non-negative integers <= 1 GiB.
             const double offd = jnum(jget(c, "offset"));
             const double bytd = jnum(jget(c, "bytes"));
+            if (!std::isfinite(offd) || offd < 0.0 || offd != std::floor(offd) || offd > kGiB)
+                return fail(400, "bad offset");
+            if (!std::isfinite(bytd) || bytd < 0.0 || bytd != std::floor(bytd) || bytd > kGiB)
+                return fail(400, "bad bytes");
+            // F1: expected size via overflow-checked u64 multiply chain.
+            uint64_t width;
+            if      (ck == "u32" || ck == "dict") width = 4;
+            else if (ck == "i64" || ck == "f64")  width = 8;
+            else if (ck == "vec") {
+                const double dimd = jnum(jget(c, "dim"));
+                if (!std::isfinite(dimd) || dimd < 1.0 || dimd > 4096.0 || dimd != std::floor(dimd))
+                    return fail(400, "bad dim");
+                // B4: validate dtype token in the pre-pass, BEFORE any table clear.
+                std::string dtv = jstr(jget(c, "dtype"));
+                for (char& ch : dtv) ch = (char)std::toupper((unsigned char)ch);
+                if (!(dtv == "FP16" || dtv == "FLOAT16" || dtv == "INT8" ||
+                      dtv == "FP32" || dtv == "FLOAT32"))
+                    return fail(400, "unknown dtype");
+                if (__builtin_mul_overflow((uint64_t)dimd, (uint64_t)4, &width))
+                    return fail(400, "size overflow");
+            } else return fail(400, "unknown kind");
             uint64_t exp;
-            if      (ck == "u32")  exp = rows * 4;
-            else if (ck == "i64")  exp = rows * 8;
-            else if (ck == "f64")  exp = rows * 8;
-            else if (ck == "dict") exp = rows * 4;
-            else if (ck == "vec")  exp = rows * (uint64_t)jnum(jget(c, "dim")) * 4;
-            else return fail(400, "unknown kind");
+            if (__builtin_mul_overflow(rows, width, &exp)) return fail(400, "size overflow");
+            if (exp > raw_len) return fail(400, "byte count mismatch");
             if ((uint64_t)bytd != exp) return fail(400, "byte count mismatch");
             if ((uint64_t)offd != expect_off) return fail(400, "non-contiguous offset");
-            expect_off += exp;
+            uint64_t next;
+            if (__builtin_add_overflow(expect_off, exp, &next) || next > raw_len)
+                return fail(400, "size overflow");
+            expect_off = next;
         }
         if (expect_off != raw_len) return fail(400, "raw length mismatch");
 
@@ -560,6 +634,16 @@ private:
             else                    table = it->second;
         }
         std::lock_guard<std::mutex> tlk(table->mu);
+#if !defined(MATRIX_USE_CUDA)
+        (void)body;
+        return fail(501, "cuda required");
+#endif
+        // F5: replace-not-merge on reload. B4: dtype pre-validated above; clear WAL
+        // FIRST (compactor holds refs into meta/dict columns), then dicts/meta/vecs.
+        table->meta_wal.clear();
+        table->dicts.clear();
+        table->meta.clear();
+        table->vecs.clear();
         table->rows = rows;
         const unsigned char* raw = reinterpret_cast<const unsigned char*>(body.data()) + raw_off;
         size_t nvec = 0, nmeta = 0, ndict = 0;
@@ -575,10 +659,12 @@ private:
                 const size_t dim = (size_t)jnum(jget(c, "dim"));
                 const float* data = reinterpret_cast<const float*>(p);
                 auto vc = std::make_unique<VectorColumn>(id, data, (size_t)rows, dim);
-                const std::string dt = jstr(jget(c, "dtype"));
-                if      (dt == "FP16") vc->set_dtype(VectorColumn::DType::FP16);
+                std::string dt = jstr(jget(c, "dtype"));
+                for (char& ch : dt) ch = (char)std::toupper((unsigned char)ch);
+                if      (dt == "FP16" || dt == "FLOAT16") vc->set_dtype(VectorColumn::DType::FP16);
                 else if (dt == "INT8") vc->set_dtype(VectorColumn::DType::INT8);
-                else                   vc->set_dtype(VectorColumn::DType::FP32);
+                else if (dt == "FP32" || dt == "FLOAT32") vc->set_dtype(VectorColumn::DType::FP32);
+                else return fail(400, "unknown dtype");
                 vc->migrate_to(MemorySpace::DEVICE);
                 table->vecs[cn] = std::move(vc);
                 ++nvec;
@@ -598,15 +684,30 @@ private:
                     auto mw = std::make_unique<M12Table::MetaWal>();
                     mw->col_idx = colIndex;
                     if (!wal_dir_.empty()) {
+                        // B6: one dir per table -> no cross-table join collisions.
+                        std::string tdir = wal_dir_ + "/" + name;
+                        ::mkdir(wal_dir_.c_str(), 0755); ::mkdir(tdir.c_str(), 0755);
                         auto w = std::make_unique<WAL>();
-                        if (w->open(wal_dir_ + "/" + name + "_" + cn + ".wal", WalSync::GROUP_COMMIT))
-                            mw->wal = std::move(w);
+                        if (!w->open(tdir + "/" + cn + ".wal", WalSync::GROUP_COMMIT))
+                            return fail(500, "wal open failed");   // B13
+                        mw->wal = std::move(w);
                     }
                     if (mw->wal) {
                         TieredColumn* colp = &d->codes;
+                        // B10: collect per-row last value, then append with compact+retry (no silent drop).
+                        std::unordered_map<uint64_t, uint64_t> replay;
                         mw->wal->replay([&](const WalRecord& r) {
-                            if (r.row_id < rows) colp->append_delta(r.row_id, r.value);
+                            if (r.row_id < rows) replay[r.row_id] = r.value;
                         });
+                        for (auto& rp : replay) {
+                            if (!colp->append_delta(rp.first, rp.second)) {
+#if defined(MATRIX_USE_CUDA)
+                                if (mw->comp) mw->comp->compact_once((uint32_t*)colp->device_ptr(), rows);
+#endif
+                                if (!colp->append_delta(rp.first, rp.second))
+                                    return fail(500, "replay delta cap");
+                            }
+                        }
                     }
 #if defined(MATRIX_USE_CUDA)
                     mw->comp = std::make_unique<Compactor>(d->codes, nullptr, 2000, std::chrono::milliseconds(100)); // no WAL truncate: base not persisted, WAL is source of replay
@@ -624,16 +725,32 @@ private:
                     auto mw = std::make_unique<M12Table::MetaWal>();
                     mw->col_idx = myIdx;
                     if (!wal_dir_.empty()) {
+                        // B6: one dir per table -> no cross-table join collisions.
+                        std::string tdir = wal_dir_ + "/" + name;
+                        ::mkdir(wal_dir_.c_str(), 0755); ::mkdir(tdir.c_str(), 0755);
                         auto w = std::make_unique<WAL>();
-                        if (w->open(wal_dir_ + "/" + name + "_" + cn + ".wal", WalSync::GROUP_COMMIT))
-                            mw->wal = std::move(w);
+                        if (!w->open(tdir + "/" + cn + ".wal", WalSync::GROUP_COMMIT))
+                            return fail(500, "wal open failed");   // B13
+                        mw->wal = std::move(w);
                     }
                     // M12: replay committed WAL records into the column's delta buffer on reload.
                     if (mw->wal) {
                         TieredColumn* colp = col.get();
+                        // B10: collect per-row last value, then append with compact+retry (no silent drop).
+                        std::unordered_map<uint64_t, uint64_t> replay;
                         mw->wal->replay([&](const WalRecord& r) {
-                            if (r.row_id < rows) colp->append_delta(r.row_id, r.value);
+                            if (r.row_id < rows) replay[r.row_id] = r.value;
                         });
+                        // DEBT(B2): torn tail not auto-truncated; needs WAL repair API
+                        for (auto& rp : replay) {
+                            if (!colp->append_delta(rp.first, rp.second)) {
+#if defined(MATRIX_USE_CUDA)
+                                if (mw->comp) mw->comp->compact_once((uint32_t*)colp->device_ptr(), rows);
+#endif
+                                if (!colp->append_delta(rp.first, rp.second))
+                                    return fail(500, "replay delta cap");
+                            }
+                        }
                     }
 #if defined(MATRIX_USE_CUDA)
                     mw->comp = std::make_unique<Compactor>(*col, nullptr, 2000, std::chrono::milliseconds(100)); // no WAL truncate: base not persisted, WAL is source of replay
@@ -673,16 +790,21 @@ private:
             if (!mw.comp) continue;
             auto colit = table->meta.find(kv.first);
             if (colit != table->meta.end()) {
-                if (colit->second->delta_count() > 0)
-                    mw.comp->compact_once((uint32_t*)colit->second->device_ptr(), table->rows);
+                if (colit->second->delta_count() > 0) {
+                    auto r = mw.comp->compact_once((uint32_t*)colit->second->device_ptr(), table->rows);
+                    if (!r.ok) return fail(500, ("compaction failed: " + r.error).c_str());
+                }
             } else {
                 auto dit = table->dicts.find(kv.first);
-                if (dit != table->dicts.end() && dit->second->codes.delta_count() > 0)
-                    mw.comp->compact_once((uint32_t*)dit->second->codes.device_ptr(), table->rows);
+                if (dit != table->dicts.end() && dit->second->codes.delta_count() > 0) {
+                    auto r = mw.comp->compact_once((uint32_t*)dit->second->codes.device_ptr(), table->rows);
+                    if (!r.ok) return fail(500, ("compaction failed: " + r.error).c_str());
+                }
             }
         }
-        // resolve aggregate column (u32 meta only)
+        // Fix4: aggregate column must be a u32 meta column (meta_wal marks u32/dict WAL cols).
         const std::string colname = jstr(jget(root, "col"));
+        if (!table->meta_wal.count(colname)) return fail(400, "no such meta column");
         auto colit = table->meta.find(colname);
         if (colit == table->meta.end()) return fail(400, "no such meta column");
         TieredColumn* col = colit->second.get();
@@ -696,6 +818,7 @@ private:
         MatrixPredicate pred{};
         bool has_where = false;
         const JVal* wv = jget(root, "where");
+        if (wv && wv->t != JVal::NUL && wv->t != JVal::OBJ) return fail(400, "bad where");
         if (wv && wv->t == JVal::OBJ) {
             if (jstr(jget(*wv, "col")) != colname) return fail(400, "where column must equal aggregate column");
             const std::string kind = jstr(jget(*wv, "kind"));
@@ -722,19 +845,15 @@ private:
             out += ",\"cold_borrows\":" + std::to_string(eng_.stats().cold_borrows) +
                    ",\"deltas\":" + std::to_string(deltas) + "}";
         } else {
-            // grouped reduce: group col must be dict (codes) or u32 meta
+            // Fix5 (M12): group_by is DICT ONLY (u32 1024 hardcode removed).
             const std::string gbname = jstr(gbv);
             const void* keys_dev;
             uint32_t num_groups;
             auto dit  = table->dicts.find(gbname);
-            auto gmit = table->meta.find(gbname);
             if (dit != table->dicts.end()) {
                 keys_dev   = dit->second->codes.device_ptr();
                 num_groups = (uint32_t)dit->second->id2str.size();
-            } else if (gmit != table->meta.end()) {
-                keys_dev   = gmit->second->device_ptr();
-                num_groups = 1024;
-            } else return fail(400, "bad group_by column");
+            } else return fail(400, "group_by requires dict column");
             std::vector<uint64_t> g(num_groups);
             matrix_gpu_group_reduce_dev(keys_dev, col->device_ptr(), rows, num_groups, op, pred, has_where, g.data());
             cudaDeviceSynchronize();
@@ -779,12 +898,16 @@ private:
             if (!mw.comp) continue;
             auto colit = table->meta.find(kv.first);
             if (colit != table->meta.end()) {
-                if (colit->second->delta_count() > 0)
-                    mw.comp->compact_once((uint32_t*)colit->second->device_ptr(), table->rows);
+                if (colit->second->delta_count() > 0) {
+                    auto r = mw.comp->compact_once((uint32_t*)colit->second->device_ptr(), table->rows);
+                    if (!r.ok) return fail(500, ("compaction failed: " + r.error).c_str());
+                }
             } else {
                 auto dit = table->dicts.find(kv.first);
-                if (dit != table->dicts.end() && dit->second->codes.delta_count() > 0)
-                    mw.comp->compact_once((uint32_t*)dit->second->codes.device_ptr(), table->rows);
+                if (dit != table->dicts.end() && dit->second->codes.delta_count() > 0) {
+                    auto r = mw.comp->compact_once((uint32_t*)dit->second->codes.device_ptr(), table->rows);
+                    if (!r.ok) return fail(500, ("compaction failed: " + r.error).c_str());
+                }
             }
         }
         // vector column
@@ -800,23 +923,34 @@ private:
         query.reserve(qv->a.size());
         for (const JVal& e : qv->a) query.push_back((float)jnum(&e));
         if (query.size() != dim) return fail(400, "query dim mismatch");
-        // k in 1..100
+        // B7: k in 1..32 (device kernels KMAX=32).
         const int k = (int)jnum(jget(root, "k"));
-        if (k < 1 || k > 100) return fail(400, "k out of range");
+        if (k < 1 || k > 32) return fail(400, "k must be 1..32");
         // quant: fp16/int8 select the quantized device kernels; fp32 (default) is unchanged.
-        const std::string quant = jstr(jget(root, "quant"));
-        if (!quant.empty() && quant != "fp32" && quant != "fp16" && quant != "int8") return fail(400, "unknown quant");
+        // F6: when omitted, derive from the column dtype so quantized columns get a valid device_ptr.
+        std::string quant = jstr(jget(root, "quant"));
+        if (quant.empty()) {
+            switch (vec->dtype()) {
+                case VectorColumn::DType::FP16: quant = "fp16"; break;
+                case VectorColumn::DType::INT8: quant = "int8"; break;
+                default:                        quant = "fp32"; break;
+            }
+        }
+        if (quant != "fp32" && quant != "fp16" && quant != "int8") return fail(400, "unknown quant");
         if (quant == "fp16" && vec->dtype() != VectorColumn::DType::FP16) return fail(400, "quant dtype mismatch");
         if (quant == "int8" && vec->dtype() != VectorColumn::DType::INT8) return fail(400, "quant dtype mismatch");
         const JVal* cosv = jget(root, "cosine");
         const bool cosine = cosv && cosv->t == JVal::BOOL && cosv->b;
+        if (cosine && quant != "fp32") return fail(400, "cosine unsupported for quantized");
         // filters (<=4): each resolves to a device u32 column pointer + M10Filter
         std::vector<const uint32_t*> fptrs;
         std::vector<M10Filter> fs;
         const JVal* fv = jget(root, "filters");
+        if (fv && fv->t != JVal::NUL && fv->t != JVal::ARR) return fail(400, "bad filters");
         if (fv && fv->t == JVal::ARR) {
             if (fv->a.size() > 4) return fail(400, "too many filters");
             for (const JVal& f : fv->a) {
+                if (f.t != JVal::OBJ) return fail(400, "bad filter");
                 const std::string col = jstr(jget(f, "col"));
                 const std::string kind = jstr(jget(f, "kind"));
                 M10Filter mf{}; mf.col = (uint32_t)fs.size();
@@ -932,21 +1066,29 @@ private:
         if (mwit == table->meta_wal.end()) return fail(404, "no such column");
         M12Table::MetaWal& mw = *mwit->second;
         if (!mw.wal) return fail(500, "no wal");
-        // value: numeric "value" (u32) else "value_str" -> dict.str2id (404 if missing)
+        // Fix12: dict column requires value_str (reject numeric); numeric value must be <= UINT32_MAX.
+        const bool is_dict = table->dicts.count(colname) > 0;
         uint64_t val = 0;
         const JVal* vv = jget(root, "value");
         const JVal* vs = jget(root, "value_str");
-        if (vv && vv->t == JVal::NUM) {
-            val = (uint64_t)(uint32_t)vv->num;
-        } else if (vs && vs->t == JVal::STR) {
+        if (is_dict) {
+            if (!(vs && vs->t == JVal::STR)) return fail(400, "dict column requires value_str");
             auto dit = table->dicts.find(colname);
-            if (dit == table->dicts.end()) return fail(400, "not a dict column");
             auto iit = dit->second->str2id.find(vs->s);
             if (iit == dit->second->str2id.end()) return fail(404, "unknown dict value");
             val = iit->second;
+        } else if (vv && vv->t == JVal::NUM) {
+            if (!std::isfinite(vv->num) || vv->num < 0.0 || vv->num > (double)UINT32_MAX)
+                return fail(400, "value out of range");
+            val = (uint64_t)(uint32_t)vv->num;
         } else return fail(400, "missing value");
-        const uint64_t row = (uint64_t)jnum(jget(root, "row"));
-        if (row >= table->rows) return fail(400, "row out of range");
+        // Fix12: row must be an exact integer in [0, rows).
+        const JVal* rowv = jget(root, "row");
+        const double rowd = jnum(rowv);
+        if (!rowv || rowv->t != JVal::NUM || !std::isfinite(rowd) || rowd < 0.0 ||
+            rowd != std::floor(rowd) || rowd >= (double)table->rows)
+            return fail(400, "row out of range");
+        const uint64_t row = (uint64_t)rowd;
         // resolve target column (u32 meta or dict.codes)
         TieredColumn* col = nullptr;
         auto mit = table->meta.find(colname);
@@ -981,9 +1123,8 @@ private:
     int listen_fd_ = -1;
     std::atomic<bool> running_{ false };
     std::atomic<int>  conn_count_{ 0 };
+    std::atomic<int>  active_workers_{ 0 };   // B8: detached worker counter
     std::thread       accept_thread_;
-    std::vector<std::thread> workers_;
-    std::mutex        workers_mu_;
 
     std::unordered_map<std::string, std::shared_ptr<M12Table>> tables_;   // M12 table registry (placeholder)
     std::mutex tables_mu_;

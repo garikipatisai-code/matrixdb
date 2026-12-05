@@ -44,3 +44,13 @@
 - Remaining debt: engine fallback clear_deltas at compute_mock.cpp:3115 (F2, needs own spec); bench window pacing not free-run throughput; no TSan; L4 10M queued (Colab tools absent).
 - M12 QUEUED (Parquet/Arrow + HTTP + Python SDK). L4 10M still queued-blocked (colab-mcp absent); sub-5 ms claim UNVERIFIED; no L4 numbers invented.
 - Canonical: docs/METRICS_LEDGER.md §M11-WAL-P2200-64M; FINDINGS.md §16. No code changes in this docs append. No commit (separate step).
+
+## M12 HTTP + Python SDK E2E (2026-12-05, docs append) — VERIFIED
+
+- M12 VERIFIED (P2200 CC6.1 sm_61): HTTP + Python SDK end-to-end — load → vector search → aggregate → upsert → WAL restart. 100k×128 fp16, 3-col AND (tenant eq acme + acl eq public + price le 500), WAL restart. Commit d15dbbc (Step1); SDK/E2E fixes pending commit.
+- E2E PASS: LOAD rows=100000 time=0.437s 117.2 MB/s; SEARCH gpu_ms=2.40509 top1=5 oracle=5; UPSERT revoked row5 top1 5->47434; AGG groups={globex:7120738, acme:42875375} scalar=49996113; RESTART_OK; T3_E2E_OK.
+- Earlier probes (same tree): HEALTH_OK (6/6 incl 400/404/405/413); LOAD_OK rows=512 cold=0; SEARCH_OK fp32/fp16/int8 top1=101 overlap 5/5 cold=0; AGG_OK/UPSERT_OK/RESTART_OK (sum 130816→131588 le500=125250 groups [43605,43776,43435]).
+- API latency: server-side gpu_ms=2.405 ms (GPU kernel latency); client wall not separately instrumented — HTTP round-trip measured as load throughput + E2E total.
+- Regressions: C++/CUDA suites re-run in M12 gate (no numbers claimed).
+- M13 QUEUED (industry head-to-head). L4 10M still queued-blocked (colab-mcp absent); sub-5 ms claim UNVERIFIED; no L4 numbers invented.
+- Canonical: docs/METRICS_LEDGER.md §M12-HTTP-E2E; FINDINGS.md §17. No code changes in this docs append. No commit (separate step).

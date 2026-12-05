@@ -166,3 +166,38 @@ b1c7dd7, 387853d, 52cdfd7, 3bcb057, 690da12, 004a18d, f25abde, 0d0ff2a, ed600ae,
 - **Critics:** code PARTIAL (all listed remainders then fixed; final tm11 + bench green); security PASS-with-debt (F1/F3 fixed in batch; F2 recorded debt; F1 re-check done).
 - **Remaining debt:** engine fallback `clear_deltas` at `compute_mock.cpp:3115` (F2, needs own spec); bench window pacing is not free-run throughput; no TSan; L4 10M queued (Colab tools absent).
 - **Caveats:** REPLAY 22.5 ms on /tmp likely tmpfs (not disk-representative); WRITE-ON per-window is gated window pacing, not free-run throughput; bench pre-util 8% (shared-GPU variance); resident VRAM (pre-pinned, not end-to-end ingest); 50k in-range mutations; single-card P2200 CC6.1; engine fallback clear_deltas (F2) recorded as debt. L4 10M UNVERIFIED — no L4 numbers invented.
+
+---
+
+## M12-HTTP-E2E — HTTP + Python SDK end-to-end (GPU-verified, Quadro P2200 CC6.1)
+
+- **HW/config:** Quadro P2200 CC6.1 sm_61, nvcc 12.4; 100k×128 fp16 vectors; 3-column AND filter (tenant eq acme + acl eq public + price le 500); WAL restart; commit d15dbbc (Step1); SDK/E2E fixes pending commit.
+- **E2E (PASS, final hardened run; earlier run in range):**
+  - LOAD rows=100000 time=0.437–0.440s 116.3–117.2 MB/s.
+  - SEARCH gpu_ms=2.40–2.41 top1=5 oracle=5 (fp16, tenant eq acme + acl eq public + price le 500).
+  - UPSERT revoked row5 top1 5->47434 (oracle3=47434).
+  - AGG groups={globex:7120738, acme:42875375} scalar=49996113.
+  - RESTART_OK; MALFORMED_OK; T3_E2E_OK.
+  - SEC_OK {F1:400,F2:400,F6_load:200,F6_search:200,health_final:200}.
+- **Earlier probes (same tree):**
+  - HEALTH_OK (6/6 incl 400/404/405/413).
+  - LOAD_OK rows=512 cold=0.
+  - SEARCH_OK fp32/fp16/int8 top1=101 overlap 5/5 cold=0.
+  - AGG_OK/UPSERT_OK/RESTART_OK (sum 130816→131588 le500=125250 groups [43605,43776,43435]).
+- **API latency:** server-side GPU kernel latency gpu_ms=2.40–2.41 ms; client wall not separately instrumented — HTTP round-trip measured as load throughput + E2E total.
+- **Regressions:** C++/CUDA suites re-run in M12 gate (no numbers claimed here).
+- **Caveats:** 100k rows (not 1M/10M); fp16 only for E2E search; P2200 CC6.1 sm_61 single-card; server-side gpu_ms is GPU kernel latency, not HTTP round-trip; WAL replay restart (RESTART_OK); scope: u32/dict filters, same-column WHERE.
+
+### M12 hardening debt (recorded)
+- torn-tail auto-repair (needs WAL API).
+- restart requires base re-load (catalog/base not persisted).
+- unbounded WAL growth (no truncate).
+- F3 no auth/Origin on loopback.
+- F4 worker/body resource debt (being fixed: detached workers + caps).
+- CPU build load_raw guarded 501.
+- cosine unsupported for quantized.
+- i64/f64 aggregate rejected.
+- group_by dict-only.
+- k≤32.
+- Security probe outcome: SEC_OK F1/F2/F6 (F1 overflow + F2 traversal + F5 reload + F6 quant FIXED, probe-verified).
+- torn-tail repair + catalog persistence queued.

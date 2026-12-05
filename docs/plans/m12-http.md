@@ -1,8 +1,8 @@
 ---
 spec: user M12 brief 2026-12-05
-status: draft
-approved_by:
-approved_at:
+status: approved
+approved_by: user M12 brief 2026-12-05
+approved_at: 2026-12-05
 prior_hashes: [f2c9ff2, 9b4f737, 89e7567]
 files:
   - http_server.hpp
