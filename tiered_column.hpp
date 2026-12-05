@@ -299,3 +299,82 @@ private:
     std::vector<ColumnDelta> deltas_;
     uint64_t compact_skipped_ = 0; // invalid/out-of-bounds deltas skipped during compaction
 };
+
+// M8: N×D float32 vector column, HOST/DEVICE resident (like TieredColumn).
+// D is generic (D=128 primary). No delta buffer (metadata deltas live on the U32 TieredColumn).
+class VectorColumn {
+public:
+    VectorColumn(uint64_t id, const float* data, size_t nrows, size_t dim)
+        : id_(id), rows_(nrows), dim_(dim), size_(nrows * dim * sizeof(float)),
+          tier_(MemorySpace::HOST), host_(data, data + nrows * dim) {}
+
+    ~VectorColumn() { free_current(); }
+    VectorColumn(const VectorColumn&) = delete;
+    VectorColumn& operator=(const VectorColumn&) = delete;
+
+    MemorySpace tier() const { return tier_; }
+    size_t rows() const { return rows_; }
+    size_t dim() const { return dim_; }
+    size_t size_bytes() const { return size_; }
+    uint64_t id() const { return id_; }
+
+    const float* host_ptr() const { return tier_ == MemorySpace::HOST ? host_.data() : nullptr; }
+#if defined(MATRIX_USE_CUDA)
+    const float* device_ptr() const { return (tier_ == MemorySpace::DEVICE) ? static_cast<const float*>(device_) : nullptr; }
+#endif
+
+    void migrate_to(MemorySpace dest) {
+        if (dest == tier_) return;
+        std::vector<float> staged = read_to_host();
+        free_current();
+        tier_ = MemorySpace::HOST;
+        host_ = std::move(staged);
+        if (dest == MemorySpace::HOST) return;
+        if (dest == MemorySpace::DEVICE) {
+#if defined(MATRIX_USE_CUDA)
+            push_device(host_);
+            host_.clear(); host_.shrink_to_fit();
+            tier_ = MemorySpace::DEVICE;
+            return;
+#else
+            std::fprintf(stderr, "VectorColumn: DEVICE tier requires a CUDA build\n");
+            std::abort();
+#endif
+        }
+        std::fprintf(stderr, "VectorColumn: unsupported destination tier\n");
+        std::abort();
+    }
+
+private:
+    std::vector<float> read_to_host() const {
+        if (tier_ == MemorySpace::HOST) return host_;
+#if defined(MATRIX_USE_CUDA)
+        if (tier_ == MemorySpace::DEVICE) {
+            std::vector<float> b(rows_ * dim_);
+            cudaMemcpy(b.data(), device_, size_, cudaMemcpyDeviceToHost);
+            return b;
+        }
+#endif
+        std::fprintf(stderr, "VectorColumn: read from unsupported tier\n");
+        std::abort();
+    }
+    void free_current() {
+#if defined(MATRIX_USE_CUDA)
+        if (tier_ == MemorySpace::DEVICE && device_) { cudaFree(device_); device_ = nullptr; }
+#endif
+    }
+#if defined(MATRIX_USE_CUDA)
+    void push_device(const std::vector<float>& b) {
+        cudaMalloc(&device_, size_);
+        cudaMemcpy(device_, b.data(), size_, cudaMemcpyHostToDevice);
+    }
+    void* device_ = nullptr;
+#endif
+
+    uint64_t id_;
+    size_t rows_;
+    size_t dim_;
+    size_t size_;
+    MemorySpace tier_;
+    std::vector<float> host_;
+};

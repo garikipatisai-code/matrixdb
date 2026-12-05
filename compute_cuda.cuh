@@ -954,6 +954,162 @@ inline void matrix_gpu_group_reduce_dev_f64(const void* keys_dev, const void* va
     matrix_gpu_group_reduce_dev_f64(keys_dev, vals_dev, n, num_groups, op, pred, has_filter, out_host, nullptr);
 }
 
+__device__ __forceinline__ bool matrix_vec_hit_better_dev(float sa, uint32_t ia, float sb, uint32_t ib) {
+    if (sa != sb) return sa > sb;
+    return ia < ib;
+}
+
+// === GPU vector top-k (fused scan + predicate + dot + topk). ADDITIVE. ===
+// Per-thread keeps local top-K (K<=32). Block merges into shared top-K, then pushes to global candidates via atomics.
+// Deadlock-free merge: staged publish to shared tmp + single-thread (threadIdx.x==0) merge, no spinlock.
+// Bounded global writes: atomicAdd(out_n) gated by cand_cap.
+__global__ void matrix_vector_topk_kernel(
+    const float* __restrict__ d_vec, size_t nrows, size_t dim,
+    const uint32_t* __restrict__ d_meta,
+    const uint32_t* __restrict__ d_excl, size_t excl_n,
+    const uint8_t* __restrict__ d_tile_bm,
+    const float* __restrict__ d_query,
+    int k, bool cosine, bool has_filter, MatrixCmp cmp, uint32_t a, uint32_t b,
+    uint32_t* out_row_ids, float* out_scores, unsigned int* out_n,
+    unsigned int cand_cap)
+{
+    const int KMAX = 32;
+    if (k <= 0) return;
+    if (k > KMAX) k = KMAX;
+
+    float tk_s[KMAX];
+    uint32_t tk_i[KMAX];
+    int tk_n = 0;
+    for (int t = 0; t < KMAX; ++t) { tk_s[t] = -INFINITY; tk_i[t] = 0xFFFFFFFFu; }
+
+    const size_t stride = (size_t)gridDim.x * blockDim.x;
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < nrows; i += stride) {
+        // exclusion / tile dirty handling (follow existing pattern: check exclusion only on dirty tiles or when no bitmap)
+        if (d_tile_bm) {
+            const size_t tile = i / 1024;
+            if (matrix_tile_dirty_dev(d_tile_bm, tile)) {
+                if (matrix_excluded_dev((uint32_t)i, d_excl, excl_n)) continue;
+            }
+            // clean tile: no exclusion check
+        } else {
+            if (matrix_excluded_dev((uint32_t)i, d_excl, excl_n)) continue;
+        }
+        if (has_filter) {
+            if (!d_meta) continue;
+            if (!matrix_pred_match_dev(d_meta[i], cmp, a, b)) continue;
+        }
+
+        // Score: dot or cosine (match CPU matrix_vector_score exactly).
+        const float* row = d_vec + i * dim;
+        float dot = 0.0f, nr = 0.0f, nq = 0.0f;
+        for (size_t d = 0; d < dim; ++d) {
+            const float rv = row[d];
+            const float qv = d_query[d];
+            dot += rv * qv;
+            nr += rv * rv;
+            nq += qv * qv;
+        }
+        float score;
+        if (!cosine) {
+            score = dot;
+        } else if (nr <= 0.0f || nq <= 0.0f) {
+            score = 0.0f;
+        } else {
+            score = dot / (sqrtf(nr) * sqrtf(nq));
+        }
+
+        // per-thread top-K insertion (keep best: score desc, row_id asc).
+        int pos = -1;
+        if (tk_n < k) {
+            pos = tk_n++;
+        } else {
+            int minp = 0;
+            for (int t = 1; t < k; ++t) {
+                if (matrix_vec_hit_better_dev(tk_s[minp], tk_i[minp], tk_s[t], tk_i[t])) minp = t; // minp better => t worse
+            }
+            if (matrix_vec_hit_better_dev(score, (uint32_t)i, tk_s[minp], tk_i[minp])) pos = minp;
+        }
+        if (pos >= 0) { tk_s[pos] = score; tk_i[pos] = (uint32_t)i; }
+    }
+
+    // block merge: single-thread (threadIdx.x==0) merges per-thread topKs from shared mem.
+    // No spinlock. All threads participate in staged publish+merge (one __syncthreads before merge after write).
+    __shared__ float bk_s[32];
+    __shared__ uint32_t bk_i[32];
+    __shared__ int bk_n;
+    __shared__ float tmp_s[32];
+    __shared__ uint32_t tmp_i[32];
+    __shared__ int tmp_n;
+    if (threadIdx.x == 0) {
+        bk_n = 0;
+        for (int t = 0; t < KMAX; ++t) { bk_s[t] = -INFINITY; bk_i[t] = 0xFFFFFFFFu; }
+    }
+    __syncthreads();
+
+    for (int src = 0; src < blockDim.x; ++src) {
+        if (threadIdx.x == src) {
+            tmp_n = tk_n;
+            for (int j = 0; j < tk_n; ++j) { tmp_s[j] = tk_s[j]; tmp_i[j] = tk_i[j]; }
+        }
+        __syncthreads(); // all threads wrote shared tmp before merge
+        if (threadIdx.x == 0) {
+            for (int j = 0; j < tmp_n; ++j) {
+                const float score = tmp_s[j];
+                const uint32_t rid = tmp_i[j];
+                int pos = -1;
+                if (bk_n < k) {
+                    pos = bk_n++;
+                } else {
+                    int minp = 0;
+                    for (int t = 1; t < k; ++t) {
+                        if (matrix_vec_hit_better_dev(bk_s[minp], bk_i[minp], bk_s[t], bk_i[t])) minp = t;
+                    }
+                    if (matrix_vec_hit_better_dev(score, rid, bk_s[minp], bk_i[minp])) pos = minp;
+                }
+                if (pos >= 0) { bk_s[pos] = score; bk_i[pos] = rid; }
+            }
+        }
+        __syncthreads(); // merge complete before next publish overwrites tmp
+    }
+
+    // block pushes merged candidates to global via atomics (bounded by cand_cap)
+    if (threadIdx.x == 0) {
+        for (int j = 0; j < bk_n; ++j) {
+            const unsigned int dst = atomicAdd(out_n, 1u);
+            if (dst < cand_cap) {
+                out_row_ids[dst] = bk_i[j];
+                out_scores[dst] = bk_s[j];
+            }
+            // else discard (OOB bound)
+        }
+    }
+}
+
+inline void matrix_gpu_vector_topk_dev(const float* d_vec, size_t nrows, size_t dim,
+                                       const uint32_t* d_meta,
+                                       const uint32_t* d_excl, size_t excl_n,
+                                       const uint8_t* d_tile_bm,
+                                       const float* d_query,
+                                       int k, bool cosine,
+                                       bool has_filter, MatrixCmp cmp, uint32_t a, uint32_t b,
+                                       uint32_t* out_row_ids, float* out_scores, unsigned int* out_n) {
+    if (k <= 0 || nrows == 0 || dim == 0) {
+        if (out_n) { unsigned int z = 0; CUDA_CHECK(cudaMemcpy(out_n, &z, sizeof(z), cudaMemcpyHostToDevice)); }
+        return;
+    }
+    if (k > 32) k = 32;
+    CUDA_CHECK(cudaMemset(out_n, 0, sizeof(unsigned int)));
+    constexpr int TPB = 256;
+    const int blocks = (int)((nrows + TPB - 1) / TPB);
+    const int grid = blocks < 1024 ? blocks : 1024;
+    const unsigned int cand_cap = (unsigned int)((size_t)grid * (size_t)k);
+    matrix_vector_topk_kernel<<<grid, TPB>>>(d_vec, nrows, dim, d_meta, d_excl, excl_n, d_tile_bm, d_query,
+                                             k, cosine, has_filter, cmp, a, b,
+                                             out_row_ids, out_scores, out_n, cand_cap);
+    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(cudaDeviceSynchronize());
+}
+
 /**
  * @brief Real CUDA GPU engine, page-ownership model. Device-resident store persists
  * across batches (it is the database). Same ComputeInterface + correctness contract

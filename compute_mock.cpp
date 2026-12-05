@@ -11,6 +11,7 @@
 #include <unordered_set>
 #include <map>
 #include <algorithm>
+#include <cmath>
 #include <limits>
 #include <memory>
 #include <string>
@@ -102,6 +103,88 @@ inline void     matrix_gpu_group_reduce_dev_i64(const void* keys, const void* va
 inline void     matrix_gpu_group_reduce_dev_f64(const void* keys, const void* vals, size_t n, uint32_t num_groups, MatrixAggOp op, MatrixPredicateF64 pred, bool has_filter, uint64_t* out_host, const uint8_t* value_nulls);
 inline void     matrix_gpu_group_reduce_dev_f64(const void* keys, const void* vals, size_t n, uint32_t num_groups, MatrixAggOp op, MatrixPredicateF64 pred, bool has_filter, uint64_t* out_host);
 #endif
+
+static inline float matrix_vector_score(const float* row, const float* q, size_t dim, bool cosine) {
+    float dot = 0.0f, nr = 0.0f, nq = 0.0f;
+    for (size_t i = 0; i < dim; ++i) { dot += row[i] * q[i]; nr += row[i] * row[i]; nq += q[i] * q[i]; }
+    if (!cosine) return dot;
+    if (nr <= 0.0f || nq <= 0.0f) return 0.0f;
+    return dot / (std::sqrt(nr) * std::sqrt(nq));
+}
+struct _VecHit { uint32_t id; float score; };
+static inline bool _vec_hit_better(const _VecHit& a, const _VecHit& b) {
+    if (a.score != b.score) return a.score > b.score;
+    return a.id < b.id;
+}
+// M8: CPU oracle 12-thread exact filtered cosine/dot top-K (K default 10).
+// meta_deltas: LWW applied over meta base (in-range). has_filter gates pred.
+static inline std::vector<VectorTopKHit> matrix_cpu_vector_topk(
+        const float* base, size_t n, size_t dim,
+        const uint32_t* meta, size_t meta_n,
+        const std::vector<ColumnDelta>& meta_deltas,
+        bool has_filter, MatrixCmp cmp, uint32_t a, uint32_t b,
+        const float* query, size_t k, bool cosine) {
+    if (k == 0) k = 10;
+    std::unordered_map<uint64_t, uint64_t> ov;
+    ov.reserve(meta_deltas.size());
+    for (const auto& d : meta_deltas) ov[d.key] = d.value; // LWW
+    auto meta_val = [&](size_t i)->uint32_t {
+        auto it = ov.find((uint64_t)i);
+        if (it != ov.end()) return (uint32_t)it->second;
+        // Base meta is row-aligned to the vector (n rows). Do not gate on meta_n:
+        // a delta-sized base (meta_n < n) would wrongly skip valid rows beyond the
+        // delta range (e.g. row 35 with base meta 5 in N=128).
+        return (i < n) ? meta[i] : 0u;
+    };
+    auto passes = [&](size_t i)->bool {
+        if (!has_filter) return true;
+        return matrix_pred_match(meta_val(i), cmp, a, b);
+    };
+
+    unsigned T = matrix_cpu_mt_threads();
+    if (n < 8192) T = 1;
+    std::vector<std::vector<_VecHit>> parts(T);
+    auto worker = [&](size_t begin, size_t end, unsigned tid) {
+        auto& local = parts[tid];
+        // Min-heap by _vec_hit_better (worst at front) so the replace step evicts the
+        // current worst candidate; comp(x,y)=better(x,y) makes the front the least-better hit.
+        auto comp = [](const _VecHit& x, const _VecHit& y){ return _vec_hit_better(x, y); };
+        std::vector<_VecHit> heap;
+        heap.clear();
+        for (size_t i = begin; i < end; ++i) {
+            if (!passes(i)) continue;
+            float sc = matrix_vector_score(base + i * dim, query, dim, cosine);
+            _VecHit h{(uint32_t)i, sc};
+            if (heap.size() < k) { heap.push_back(h); std::push_heap(heap.begin(), heap.end(), comp); }
+            else if (_vec_hit_better(h, heap.front())) { std::pop_heap(heap.begin(), heap.end(), comp); heap.back() = h; std::push_heap(heap.begin(), heap.end(), comp); }
+        }
+        local = std::move(heap);
+    };
+
+    if (T <= 1) {
+        worker(0, n, 0);
+    } else {
+        const size_t chunk = (n + (size_t)T - 1) / (size_t)T;
+        std::vector<std::thread> threads;
+        threads.reserve(T);
+        for (unsigned t = 0; t < T; ++t) {
+            size_t begin = (size_t)t * chunk;
+            if (begin >= n) { parts[t].clear(); continue; }
+            size_t end = std::min(n, begin + chunk);
+            threads.emplace_back(worker, begin, end, t);
+        }
+        for (auto& th : threads) th.join();
+    }
+
+    std::vector<_VecHit> all;
+    for (auto& p : parts) for (auto& h : p) all.push_back(h);
+    std::sort(all.begin(), all.end(), [](const _VecHit& x, const _VecHit& y){ return _vec_hit_better(x, y); });
+    if (all.size() > k) all.resize(k);
+    std::vector<VectorTopKHit> out;
+    out.reserve(all.size());
+    for (auto& h : all) out.push_back(VectorTopKHit{h.id, h.score});
+    return out;
+}
 
 class CPUMockEngine : public ComputeInterface {
 public:
@@ -325,6 +408,211 @@ public:
         return true;
     }
 #endif
+
+    // M8: load an N×D float32 vector column (HOST-resident).
+    void load_vector_column(uint64_t id, const float* data, size_t nrows, size_t dim) {
+        assert(id != 0 && "vector column id 0 is reserved");
+        assert(vector_catalog_.find(id) == vector_catalog_.end() && "vector column id already registered");
+        vector_catalog_[id] = std::make_unique<VectorColumn>(id, data, nrows, dim);
+    }
+
+    MemorySpace vector_column_tier(uint64_t id) const { return vector_catalog_.at(id)->tier(); }
+
+#if defined(MATRIX_USE_CUDA)
+    bool pin_vector_device(uint64_t col_id) {
+        auto it = vector_catalog_.find(col_id);
+        if (it == vector_catalog_.end()) return false;
+        it->second->migrate_to(MemorySpace::DEVICE);
+        return true;
+    }
+#endif
+
+    // CPU exact filtered top-K over a vector column. Meta is a U32 TieredColumn (HTAP deltas LWW).
+    std::vector<VectorTopKHit> vector_topk_cpu(uint64_t vec_id, uint64_t meta_id,
+                                               const float* query, size_t dim, size_t k, bool cosine,
+                                               bool has_filter, MatrixCmp cmp, uint32_t a, uint32_t b) {
+        VectorColumn& vc = *vector_catalog_.at(vec_id);
+        TieredColumn& mc = *catalog_.at(meta_id);
+        // Borrow to HOST if needed (CPU path). No migrate policy beyond borrow.
+        const MemorySpace vhome = vc.tier();
+        const MemorySpace mhome = mc.tier();
+        if (vhome != MemorySpace::HOST) vc.migrate_to(MemorySpace::HOST);
+        if (mhome != MemorySpace::HOST) { ++cold_borrows_; mc.migrate_to(MemorySpace::HOST); }
+        const float* base = vc.host_ptr();
+        const uint32_t* meta = reinterpret_cast<const uint32_t*>(mc.host_ptr());
+        const size_t meta_n = mc.size_bytes() / sizeof(uint32_t);
+        const size_t nrows = vc.rows();
+        const auto meta_deltas = mc.snapshot_deltas();
+        fprintf(stderr,"DBG topk_cpu nrows=%zu meta_n=%zu ndeltas=%zu meta25=%u meta35=%u\n",nrows,meta_n,meta_deltas.size(), nrows>25?meta[25]:9999, nrows>35?meta[35]:9999);
+        auto out = matrix_cpu_vector_topk(base, nrows, dim, meta, meta_n, meta_deltas,
+                                          has_filter, cmp, a, b, query, k, cosine);
+        if (mhome != MemorySpace::HOST) mc.migrate_to(mhome);
+        if (vhome != MemorySpace::HOST) vc.migrate_to(vhome);
+        return out;
+    }
+
+    // GPU-kernel path: device-resident vector top-K with HTAP delta folding (no migrate, no cold_borrows++).
+    std::vector<VectorTopKHit> vector_topk_gpu(uint64_t vec_id, uint64_t meta_id,
+                                               const float* query, size_t dim, size_t k, bool cosine,
+                                               bool has_filter, MatrixCmp cmp, uint32_t a, uint32_t b) {
+#if defined(MATRIX_USE_CUDA)
+        VectorColumn& vc = *vector_catalog_.at(vec_id);
+        TieredColumn& mc = *catalog_.at(meta_id);
+        const bool vec_dev = (vc.tier() == MemorySpace::DEVICE);
+        const bool meta_dev = (mc.tier() == MemorySpace::DEVICE);
+        if (vec_dev && (!has_filter || meta_dev)) {
+            const size_t nrows = vc.rows();
+            const size_t kcap_sz = (k == 0) ? 10 : static_cast<size_t>(k);
+            const int kcap = static_cast<int>(kcap_sz > 32 ? 32 : kcap_sz);
+            const int grid = std::min((int)((nrows + 256 - 1) / 256), 1024);
+
+            // Snapshot meta deltas LWW.
+            const auto meta_deltas = mc.snapshot_deltas();
+            std::unordered_map<uint64_t, uint64_t> ov;
+            ov.reserve(meta_deltas.size());
+            for (const auto& d : meta_deltas) ov[d.key] = d.value; // LWW
+
+            // Sorted excl in-range.
+            std::vector<uint32_t> excl;
+            excl.reserve(ov.size());
+            for (const auto& kv : ov) {
+                if (kv.first < static_cast<uint64_t>(nrows)) excl.push_back(static_cast<uint32_t>(kv.first));
+            }
+            std::sort(excl.begin(), excl.end());
+
+            // Tile bitmap.
+            const size_t bm_bytes = matrix_htap_bitmap_bytes(nrows);
+            std::vector<uint8_t> hbm(bm_bytes, 0);
+            if (!excl.empty()) matrix_htap_build_bitmap(excl.data(), excl.size(), nrows, hbm.data());
+
+            // Upload d_excl/d_bm/d_query + cand bufs (cudaError checks, fallback CPU on fail with frees).
+            uint32_t* d_excl = nullptr;
+            uint8_t* d_bm = nullptr;
+            float* d_query = nullptr;
+            uint32_t* d_out_ids = nullptr;
+            float* d_out_scores = nullptr;
+            unsigned int* d_out_n = nullptr;
+            bool ok = true;
+            cudaError_t e = cudaSuccess;
+            if (!excl.empty()) {
+                e = cudaMalloc((void**)&d_excl, excl.size() * sizeof(uint32_t));
+                if (e == cudaSuccess) e = cudaMemcpy(d_excl, excl.data(), excl.size() * sizeof(uint32_t), cudaMemcpyHostToDevice);
+                if (e != cudaSuccess) ok = false;
+            }
+            if (ok) {
+                e = cudaMalloc((void**)&d_bm, bm_bytes);
+                if (e == cudaSuccess) e = cudaMemcpy(d_bm, hbm.data(), bm_bytes, cudaMemcpyHostToDevice);
+                if (e != cudaSuccess) ok = false;
+            }
+            if (ok) {
+                e = cudaMalloc((void**)&d_query, dim * sizeof(float));
+                if (e == cudaSuccess) e = cudaMemcpy(d_query, query, dim * sizeof(float), cudaMemcpyHostToDevice);
+                if (e != cudaSuccess) ok = false;
+            }
+            const size_t cand_cap = static_cast<size_t>(grid) * static_cast<size_t>(kcap);
+            if (ok) {
+                e = cudaMalloc((void**)&d_out_ids, cand_cap * sizeof(uint32_t));
+                if (e != cudaSuccess) ok = false;
+            }
+            if (ok) {
+                e = cudaMalloc((void**)&d_out_scores, cand_cap * sizeof(float));
+                if (e != cudaSuccess) ok = false;
+            }
+            if (ok) {
+                e = cudaMalloc((void**)&d_out_n, sizeof(unsigned int));
+                if (e != cudaSuccess) ok = false;
+            }
+            if (!ok) {
+                if (d_out_n) cudaFree(d_out_n);
+                if (d_out_scores) cudaFree(d_out_scores);
+                if (d_out_ids) cudaFree(d_out_ids);
+                if (d_query) cudaFree(d_query);
+                if (d_bm) cudaFree(d_bm);
+                if (d_excl) cudaFree(d_excl);
+                return vector_topk_cpu(vec_id, meta_id, query, dim, k, cosine, has_filter, cmp, a, b);
+            }
+
+            const float* d_vec = static_cast<const float*>(vc.device_ptr());
+            const uint32_t* d_meta = (has_filter && meta_dev) ? static_cast<const uint32_t*>(mc.device_ptr()) : nullptr;
+            // Forward-declared here (defined in compute_cuda.cuh, included after this .cpp in .cu tests).
+            void matrix_gpu_vector_topk_dev(const float*, size_t, size_t,
+                                            const uint32_t*, const uint32_t*, size_t,
+                                            const uint8_t*, const float*,
+                                            int, bool, bool, MatrixCmp, uint32_t, uint32_t,
+                                            uint32_t*, float*, unsigned int*);
+            matrix_gpu_vector_topk_dev(d_vec, nrows, dim, d_meta,
+                                       (excl.empty() ? nullptr : d_excl), excl.size(), d_bm,
+                                       d_query, kcap, cosine, has_filter, cmp, a, b,
+                                       d_out_ids, d_out_scores, d_out_n);
+
+            // Copy back hn/candidates.
+            unsigned int hn = 0;
+            cudaMemcpy(&hn, d_out_n, sizeof(unsigned int), cudaMemcpyDeviceToHost);
+            if (hn > cand_cap) hn = static_cast<unsigned int>(cand_cap);
+            std::vector<uint32_t> h_ids(hn);
+            std::vector<float> h_scores(hn);
+            if (hn > 0) {
+                cudaMemcpy(h_ids.data(), d_out_ids, hn * sizeof(uint32_t), cudaMemcpyDeviceToHost);
+                cudaMemcpy(h_scores.data(), d_out_scores, hn * sizeof(float), cudaMemcpyDeviceToHost);
+            }
+
+            // CPU-fold excl rows passing pred (D2H single row only, matrix_vector_score).
+            std::vector<_VecHit> merged;
+            merged.reserve(static_cast<size_t>(hn) + excl.size());
+            for (unsigned int i = 0; i < hn; ++i) merged.push_back(_VecHit{h_ids[i], h_scores[i]});
+
+            auto meta_val = [&](uint32_t rid)->uint32_t {
+                auto it = ov.find(static_cast<uint64_t>(rid));
+                if (it != ov.end()) return static_cast<uint32_t>(it->second);
+                // Base meta fallback (mirrors CPU oracle): row-aligned to vector rows.
+                if (meta_dev) {
+                    uint32_t v = 0;
+                    cudaMemcpy(&v, static_cast<const uint32_t*>(mc.device_ptr()) + rid,
+                               sizeof(uint32_t), cudaMemcpyDeviceToHost);
+                    return v;
+                }
+                if (mc.tier() == MemorySpace::HOST) {
+                    const uint32_t* p = reinterpret_cast<const uint32_t*>(mc.host_ptr());
+                    if (p) return p[rid];
+                }
+                return 0u;
+            };
+
+            std::vector<float> rowbuf(dim);
+            for (uint32_t rid : excl) {
+                const uint32_t mval = meta_val(rid);
+                if (has_filter && !matrix_pred_match(mval, cmp, a, b)) continue;
+                cudaError_t er = cudaMemcpy(rowbuf.data(),
+                                            static_cast<const float*>(vc.device_ptr()) + static_cast<size_t>(rid) * dim,
+                                            dim * sizeof(float), cudaMemcpyDeviceToHost);
+                if (er != cudaSuccess) continue;
+                float sc = matrix_vector_score(rowbuf.data(), query, dim, cosine);
+                merged.push_back(_VecHit{rid, sc});
+            }
+
+            // Merge score-desc row-asc top-K.
+            std::sort(merged.begin(), merged.end(), [](const _VecHit& x, const _VecHit& y) {
+                if (x.score != y.score) return x.score > y.score;
+                return x.id < y.id;
+            });
+            const size_t topk = (k == 0) ? 10u : k;
+            if (merged.size() > topk) merged.resize(topk);
+
+            std::vector<VectorTopKHit> out;
+            out.reserve(merged.size());
+            for (const auto& h : merged) out.push_back(VectorTopKHit{h.id, h.score});
+
+            cudaFree(d_out_n);
+            cudaFree(d_out_scores);
+            cudaFree(d_out_ids);
+            cudaFree(d_query);
+            cudaFree(d_bm);
+            if (d_excl) cudaFree(d_excl);
+            return out;
+        }
+#endif
+        return vector_topk_cpu(vec_id, meta_id, query, dim, k, cosine, has_filter, cmp, a, b);
+    }
 
     void name_column(uint64_t id, const std::string& name) {
         assert(catalog_has(id) && "name_column: unknown column id");
@@ -2723,6 +3011,7 @@ private:
     TierManager tier_mgr_;                              // decides migrations (heat-driven)
     MigrationExecutor executor_;                        // moves the bytes per decision
     std::unordered_map<uint64_t, std::unique_ptr<TieredColumn>> catalog_; // id -> column
+    std::unordered_map<uint64_t, std::unique_ptr<VectorColumn>> vector_catalog_; // M8: id -> N×D float32 vector column
     std::unordered_map<uint64_t, MatrixType> col_types_; // id -> element type (absent ⇒ U32); DM-3a
     std::unordered_map<uint64_t, std::vector<std::string>> string_columns_; // DM-3i: separate string-column store
     std::unordered_map<uint64_t, std::vector<std::string>> string_dicts_;   // dict-encoded: code -> string (decode)

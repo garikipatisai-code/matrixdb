@@ -399,6 +399,12 @@ inline bool matrix_pred_match(uint32_t v, const MatrixPredicate& p) {
         default:                 return v >  p.a;
     }
 }
+inline bool matrix_pred_match(uint32_t v, MatrixCmp cmp, uint32_t a, uint32_t b) {
+    return matrix_pred_match(v, MatrixPredicate{cmp, a, b});
+}
+
+// M8: vector top-K result (exact). Ordered by score desc, row_id asc.
+struct VectorTopKHit { uint32_t row_id = 0; float score = 0.0f; };
 
 // Predicate-aware filtered scalar reduce — the general sibling of matrix_cpu_reduce. Same empty-set
 // sentinels (COUNT/SUM 0, MIN UINT64_MAX, MAX 0; see the MAX caveat in the design). matrix_cpu_reduce
