@@ -8,6 +8,7 @@
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <vector>
 
 static const MatrixAggOp OPS[] = {AGG_COUNT, AGG_SUM, AGG_MIN, AGG_MAX};
@@ -349,41 +350,107 @@ int main() {
 
     // --- Case 11: typed/grouped ERR-or-merge (no silent drop) ---
     {
-        std::printf("CASE11: typed/grouped with deltas => explicit ERR (no silent drop)\n");
-        // I64 scalar with deltas
-        std::vector<int64_t> bi = {1,2,3,4};
-        CPUMockEngine e;
-        e.load_scan_column_i64(20, bi.data(), bi.size());
-        e.enable_htap_sync(20);
-        e.begin(); e.txn_put(0, 9); e.commit();
-        MatrixQuery mq{}; mq.value_col = 20; mq.agg = AGG_SUM; std::vector<uint64_t> out;
-        auto st = e.execute_query(mq, out);
-        std::printf("  [case11] i64 scalar+delta status=%d (expect ERR_UNSUPPORTED_TYPE=%d)\n", (int)st, (int)MatrixQueryStatus::ERR_UNSUPPORTED_TYPE);
-        assert(st == MatrixQueryStatus::ERR_UNSUPPORTED_TYPE);
+        std::printf("CASE11: I64 scalar delta merge parity + cold_borrows==0; others ERR\n");
+        // I64 scalar with deltas: DEVICE zero-borrow merge parity vs CPU.
+        std::vector<int64_t> bi = {10, -5, 20, 7, 100, -30};
+        CPUMockEngine gpu, cpu;
+        gpu.load_scan_column_i64(20, bi.data(), bi.size());
+        cpu.load_scan_column_i64(20, bi.data(), bi.size());
+        gpu.enable_htap_sync(20); cpu.enable_htap_sync(20);
+        assert(gpu.pin_device(20));
+        // overwrite min/max-ish rows, plus OOB append (sparse)
+        struct D { uint64_t k; uint64_t v; } deltas[] = {
+            {0, (uint64_t)(int64_t)999},    // 10 -> 999
+            {1, (uint64_t)(int64_t)-200},   // -5 -> -200 (new min)
+            {4, (uint64_t)(int64_t)5},      // 100 -> 5
+            {10, (uint64_t)(int64_t)42},    // OOB append
+        };
+        for (auto &d : deltas) { gpu.begin(); gpu.txn_put(d.k, d.v); gpu.commit(); cpu.begin(); cpu.txn_put(d.k, d.v); cpu.commit(); }
+        const uint64_t b0 = gpu.stats().cold_borrows;
+        for (int k = 0; k < 4; ++k) {
+            MatrixQuery mq{}; mq.value_col = 20; mq.agg = OPS[k];
+            std::vector<uint64_t> outg, outc;
+            auto sg = gpu.execute_query(mq, outg);
+            auto sc = cpu.execute_query(mq, outc);
+            assert(sg == MatrixQueryStatus::OK && sc == MatrixQueryStatus::OK);
+            std::printf("  [case11-i64] %-5s GPU=%lld CPU=%lld %s\n", ON[k],
+                        (long long)(int64_t)outg[0], (long long)(int64_t)outc[0], outg[0]==outc[0]?"OK":"MISMATCH");
+            assert(outg[0] == outc[0]);
+        }
+        assert(gpu.column_tier(20) == MemorySpace::DEVICE);
+        assert(gpu.stats().cold_borrows == b0);
+        std::printf("  [case11-i64] cold_borrows(before=%llu after=%llu) no-migrate OK\n",
+                    (unsigned long long)b0, (unsigned long long)gpu.stats().cold_borrows);
 
-        // F64 scalar with deltas
-        std::vector<double> bf = {1.0,2.0,3.0};
-        CPUMockEngine e2;
-        e2.load_scan_column_f64(21, bf.data(), bf.size());
-        e2.enable_htap_sync(21);
-        e2.begin(); e2.txn_put(0, 9); e2.commit();
-        MatrixQuery mq2{}; mq2.value_col = 21; mq2.agg = AGG_SUM; std::vector<uint64_t> out2;
-        st = e2.execute_query(mq2, out2);
-        std::printf("  [case11] f64 scalar+delta status=%d\n", (int)st);
-        assert(st == MatrixQueryStatus::ERR_UNSUPPORTED_TYPE);
+        // F64 scalar with deltas: DEVICE zero-borrow merge parity vs CPU.
+        std::vector<double> bf = {10.0, -5.0, 20.0, 7.0, 100.0, -30.0};
+        CPUMockEngine gpu2, cpu2;
+        gpu2.load_scan_column_f64(21, bf.data(), bf.size());
+        cpu2.load_scan_column_f64(21, bf.data(), bf.size());
+        gpu2.enable_htap_sync(21); cpu2.enable_htap_sync(21);
+        assert(gpu2.pin_device(21));
+        auto fbits = [](double d) -> uint64_t { uint64_t u; std::memcpy(&u, &d, sizeof(u)); return u; };
+        struct DF { uint64_t k; double v; } delf[] = {
+            {0, 999.0},    // 10 -> 999
+            {1, -200.0},   // -5 -> -200 (new min)
+            {4, 5.0},      // 100 -> 5
+            {10, 42.0},    // OOB append
+        };
+        for (auto &d : delf) { uint64_t bv = fbits(d.v); gpu2.begin(); gpu2.txn_put(d.k, bv); gpu2.commit(); cpu2.begin(); cpu2.txn_put(d.k, bv); cpu2.commit(); }
+        const uint64_t b2 = gpu2.stats().cold_borrows;
+        for (int k = 0; k < 4; ++k) {
+            MatrixQuery mq2{}; mq2.value_col = 21; mq2.agg = OPS[k];
+            std::vector<uint64_t> outg, outc;
+            auto sg = gpu2.execute_query(mq2, outg);
+            auto sc = cpu2.execute_query(mq2, outc);
+            assert(sg == MatrixQueryStatus::OK && sc == MatrixQueryStatus::OK);
+            double gv, cv; std::memcpy(&gv, &outg[0], sizeof(gv)); std::memcpy(&cv, &outc[0], sizeof(cv));
+            std::printf("  [case11-f64] %-5s GPU=%.6g CPU=%.6g %s\n", ON[k], gv, cv, outg[0]==outc[0]?"OK":"MISMATCH");
+            assert(outg[0] == outc[0]);
+        }
+        assert(gpu2.column_tier(21) == MemorySpace::DEVICE);
+        assert(gpu2.stats().cold_borrows == b2);
+        std::printf("  [case11-f64] cold_borrows(before=%llu after=%llu) no-migrate OK\n",
+                    (unsigned long long)b2, (unsigned long long)gpu2.stats().cold_borrows);
 
-        // U32 grouped with deltas
-        std::vector<uint32_t> keys = {0,1,0,1};
-        std::vector<uint32_t> vals = {10,20,30,40};
-        CPUMockEngine e3;
-        e3.load_scan_column(30, keys.data(), keys.size());
-        e3.load_scan_column(31, vals.data(), vals.size());
-        e3.enable_htap_sync(31);
-        e3.begin(); e3.txn_put(0, 99); e3.commit();
-        MatrixQuery mq3{}; mq3.value_col = 31; mq3.key_col = 30; mq3.grouped = true; mq3.num_groups = 2; mq3.agg = AGG_SUM; std::vector<uint64_t> out3;
-        st = e3.execute_query(mq3, out3);
-        std::printf("  [case11] u32 grouped+delta status=%d\n", (int)st);
-        assert(st == MatrixQueryStatus::ERR_UNSUPPORTED_TYPE);
+        // U32 grouped with deltas (DEVICE pinned, parity vs CPU)
+        {
+            std::vector<uint32_t> keys = {0,1,0,1,0,1,0,1};
+            std::vector<uint32_t> vals = {10,20,30,40,50,60,70,80};
+            CPUMockEngine gpu3, cpu3;
+            gpu3.load_scan_column(30, keys.data(), keys.size());
+            gpu3.load_scan_column(31, vals.data(), vals.size());
+            cpu3.load_scan_column(30, keys.data(), keys.size());
+            cpu3.load_scan_column(31, vals.data(), vals.size());
+            gpu3.enable_htap_sync(31);
+            cpu3.enable_htap_sync(31);
+            assert(gpu3.pin_device(30));
+            assert(gpu3.pin_device(31));
+            const uint64_t b3 = gpu3.stats().cold_borrows;
+            // deltas: overwrite row 0 (key=0,val 10->99), row 3 (key=1,val 40->5), append-like overwrite row 7
+            gpu3.begin(); gpu3.txn_put(0, 99); gpu3.txn_put(3, 5); gpu3.txn_put(7, 7); gpu3.commit();
+            cpu3.begin(); cpu3.txn_put(0, 99); cpu3.txn_put(3, 5); cpu3.txn_put(7, 7); cpu3.commit();
+            MatrixQuery mq3{}; mq3.value_col = 31; mq3.key_col = 30; mq3.grouped = true; mq3.num_groups = 2; mq3.agg = AGG_SUM;
+            std::vector<uint64_t> outg, outc;
+            auto sg = gpu3.execute_query(mq3, outg);
+            auto sc = cpu3.execute_query(mq3, outc);
+            assert(sg == MatrixQueryStatus::OK && sc == MatrixQueryStatus::OK);
+            assert(outg.size() == 2 && outc.size() == 2);
+            std::printf("  [case11-u32-grouped-delta] GPU=[%llu,%llu] CPU=[%llu,%llu] %s\n",
+                        (unsigned long long)outg[0], (unsigned long long)outg[1],
+                        (unsigned long long)outc[0], (unsigned long long)outc[1],
+                        (outg==outc)?"OK":"MISMATCH");
+            assert(outg == outc && "U32 grouped delta GPU must match CPU");
+            // expected: group0 keys at 0,2,4,6 -> vals 99,30,50,70 = 249; group1 keys at 1,3,5,7 -> 20,5,60,7 = 92
+            assert(outg[0] == 249 && outg[1] == 92);
+            std::printf("  [case11-u32-grouped-delta] tier(val)=%d tier(key)=%d cold_borrows(before=%llu after=%llu) delta_count=%zu\n",
+                        (int)gpu3.column_tier(31), (int)gpu3.column_tier(30),
+                        (unsigned long long)b3, (unsigned long long)gpu3.stats().cold_borrows,
+                        gpu3.column_delta_count(31));
+            assert(gpu3.column_tier(31) == MemorySpace::DEVICE && "value col must remain DEVICE");
+            assert(gpu3.column_tier(30) == MemorySpace::DEVICE && "key col must remain DEVICE");
+            assert(gpu3.stats().cold_borrows == b3 && "no cold_borrows on DEVICE grouped delta merge");
+        }
     }
 
     // --- Case 12: HOST fallback semantics / CUDA fail fallback assert ---

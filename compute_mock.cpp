@@ -21,6 +21,7 @@
 #include <cassert>
 #include <cctype>
 #include <chrono>
+#include <cstring>
 #include <iostream>
 
 /**
@@ -89,12 +90,13 @@ inline std::vector<std::string> matrixparse_tokenize(const std::string& s) {
 // encoding so execute_query's DEVICE path is bit-identical to its CPU path. value_nulls=device ptr (nullable).
 inline uint64_t matrix_gpu_reduce_dev_u32(const void* d, size_t n, MatrixPredicate pred, MatrixAggOp op, bool has_filter, const uint8_t* value_nulls, const uint32_t* excl = nullptr, size_t excl_n = 0, const uint8_t* d_tile_bm = nullptr);
 inline uint64_t matrix_gpu_reduce_dev_u32(const void* d, size_t n, MatrixPredicate pred, MatrixAggOp op, bool has_filter);
+inline int64_t  matrix_gpu_reduce_dev_i64(const void* d, size_t n, MatrixPredicateI64 pred, MatrixAggOp op, bool has_filter, const uint8_t* value_nulls, const uint32_t* excl, size_t excl_n, const uint8_t* d_tile_bm);
 inline int64_t  matrix_gpu_reduce_dev_i64(const void* d, size_t n, MatrixPredicateI64 pred, MatrixAggOp op, bool has_filter, const uint8_t* value_nulls);
 inline int64_t  matrix_gpu_reduce_dev_i64(const void* d, size_t n, MatrixPredicateI64 pred, MatrixAggOp op, bool has_filter);
+inline double   matrix_gpu_reduce_dev_f64(const void* d, size_t n, MatrixPredicateF64 pred, MatrixAggOp op, bool has_filter, const uint8_t* value_nulls, const uint32_t* excl, size_t excl_n, const uint8_t* d_tile_bm);
 inline double   matrix_gpu_reduce_dev_f64(const void* d, size_t n, MatrixPredicateF64 pred, MatrixAggOp op, bool has_filter, const uint8_t* value_nulls);
 inline double   matrix_gpu_reduce_dev_f64(const void* d, size_t n, MatrixPredicateF64 pred, MatrixAggOp op, bool has_filter);
-inline void     matrix_gpu_group_reduce_dev(const void* keys, const void* vals, size_t n, uint32_t num_groups, MatrixAggOp op, MatrixPredicate pred, bool has_filter, uint64_t* out_host, const uint8_t* value_nulls);
-inline void     matrix_gpu_group_reduce_dev(const void* keys, const void* vals, size_t n, uint32_t num_groups, MatrixAggOp op, MatrixPredicate pred, bool has_filter, uint64_t* out_host);
+inline void     matrix_gpu_group_reduce_dev(const void* keys, const void* vals, size_t n, uint32_t num_groups, MatrixAggOp op, MatrixPredicate pred, bool has_filter, uint64_t* out_host, const uint8_t* value_nulls = nullptr, const uint32_t* excl = nullptr, size_t excl_n = 0, const uint8_t* d_tile_bm = nullptr);
 inline void     matrix_gpu_group_reduce_dev_i64(const void* keys, const void* vals, size_t n, uint32_t num_groups, MatrixAggOp op, MatrixPredicateI64 pred, bool has_filter, uint64_t* out_host, const uint8_t* value_nulls);
 inline void     matrix_gpu_group_reduce_dev_i64(const void* keys, const void* vals, size_t n, uint32_t num_groups, MatrixAggOp op, MatrixPredicateI64 pred, bool has_filter, uint64_t* out_host);
 inline void     matrix_gpu_group_reduce_dev_f64(const void* keys, const void* vals, size_t n, uint32_t num_groups, MatrixAggOp op, MatrixPredicateF64 pred, bool has_filter, uint64_t* out_host, const uint8_t* value_nulls);
@@ -786,6 +788,7 @@ public:
         assert(kc.size_bytes() == vc.size_bytes() && "key and value columns must be the same length");
         tier_mgr_.record_access(key_id, kc.size_bytes());
         tier_mgr_.record_access(value_id, vc.size_bytes());
+        const auto deltas = vc.snapshot_deltas();
 
 #if defined(MATRIX_USE_CUDA)
         {   // GPU-3g: both columns VRAM-resident -> GROUP BY in VRAM (null mask uploaded if present)
@@ -801,9 +804,71 @@ public:
                     if (e != cudaSuccess) { if (dnull) cudaFree(dnull); dnull = nullptr; mask_ok = false; }
                 }
                 if (mask_ok) {
-                    matrix_gpu_group_reduce_dev(kc.device_ptr(), vc.device_ptr(), gn, num_groups, op, MatrixPredicate{}, false, out.data(), dnull);
-                    if (dnull) cudaFree(dnull);
-                    return;
+                    if (deltas.empty()) {
+                        matrix_gpu_group_reduce_dev(kc.device_ptr(), vc.device_ptr(), gn, num_groups, op, MatrixPredicate{}, false, out.data(), dnull);
+                        if (dnull) cudaFree(dnull);
+                        return;
+                    }
+                    // DEVICE + deltas non-empty: LWW ov, build sorted excl in-range, build bitmap,
+                    // upload d_excl/d_bm/dnull, GPU base excl rows, CPU per-group fold deltas.
+                    // No migrate/no cold_borrows. Fallback HOST on upload fail.
+                    std::unordered_map<uint64_t, uint64_t> ov;
+                    ov.reserve(deltas.size());
+                    for (const auto& d : deltas) ov[d.key] = d.value;
+                    std::vector<uint32_t> excl;
+                    excl.reserve(ov.size());
+                    for (const auto& kv : ov) {
+                        if (kv.first < static_cast<uint64_t>(gn) &&
+                            kv.second <= (uint64_t)std::numeric_limits<uint32_t>::max())
+                            excl.push_back(static_cast<uint32_t>(kv.first));
+                    }
+                    std::sort(excl.begin(), excl.end());
+                    uint32_t* d_excl = nullptr;
+                    uint8_t* d_bm = nullptr;
+                    bool excl_ok = true;
+                    if (!excl.empty()) {
+                        cudaError_t e = cudaMalloc((void**)&d_excl, excl.size() * sizeof(uint32_t));
+                        if (e == cudaSuccess) e = cudaMemcpy(d_excl, excl.data(), excl.size() * sizeof(uint32_t), cudaMemcpyHostToDevice);
+                        if (e != cudaSuccess) { if (d_excl) cudaFree(d_excl); d_excl = nullptr; excl_ok = false; }
+                        if (excl_ok) {
+                            const size_t bm_bytes = matrix_htap_bitmap_bytes(gn);
+                            std::vector<uint8_t> hbm(bm_bytes);
+                            matrix_htap_build_bitmap(excl.data(), excl.size(), gn, hbm.data());
+                            e = cudaMalloc((void**)&d_bm, bm_bytes);
+                            if (e == cudaSuccess) e = cudaMemcpy(d_bm, hbm.data(), bm_bytes, cudaMemcpyHostToDevice);
+                            if (e != cudaSuccess) {
+                                if (d_bm) { cudaFree(d_bm); d_bm = nullptr; }
+                                if (d_excl) { cudaFree(d_excl); d_excl = nullptr; }
+                                excl_ok = false;
+                            }
+                        }
+                    }
+                    if (!excl_ok) {
+                        if (d_bm) cudaFree(d_bm);
+                        if (d_excl) cudaFree(d_excl);
+                        if (dnull) cudaFree(dnull);
+                        // excl/bitmap upload failed: fallback to HOST borrow+merge
+                    } else {
+                        matrix_gpu_group_reduce_dev(kc.device_ptr(), vc.device_ptr(), gn, num_groups, op, MatrixPredicate{}, false, out.data(), dnull, (excl.empty() ? nullptr : d_excl), excl.size(), d_bm);
+                        if (d_bm) cudaFree(d_bm);
+                        if (d_excl) cudaFree(d_excl);
+                        if (dnull) cudaFree(dnull);
+                        // CPU per-group fold deltas (pred/null aware). Overridden clears NULL.
+                        for (const auto& kv : ov) {
+                            if (kv.first >= static_cast<uint64_t>(gn)) continue;
+                            if (kv.second > (uint64_t)std::numeric_limits<uint32_t>::max()) continue;
+                            const uint32_t v = static_cast<uint32_t>(kv.second);
+                            uint32_t g = 0;
+                            cudaError_t ek = cudaMemcpy(&g, reinterpret_cast<const uint32_t*>(kc.device_ptr()) + static_cast<size_t>(kv.first), sizeof(uint32_t), cudaMemcpyDeviceToHost);
+                            if (ek != cudaSuccess) continue;
+                            if (g >= num_groups) continue;
+                            if (op == AGG_SUM) out[g] += v;
+                            else if (op == AGG_MIN) { if (v < out[g]) out[g] = v; }
+                            else if (op == AGG_MAX) { if (v > out[g]) out[g] = v; }
+                            else /* COUNT/default */ out[g] += 1;
+                        }
+                        return;
+                    }
                 }
                 // mask upload failed -> fall through to HOST path
             }
@@ -815,7 +880,25 @@ public:
         const uint32_t* vals = reinterpret_cast<const uint32_t*>(vc.host_ptr());
         const size_t n = kc.size_bytes() / sizeof(uint32_t);
         out.resize(num_groups);   // matrix_cpu_group_reduce initializes every slot per op (MIN sentinel ≠ 0)
-        matrix_cpu_group_reduce(keys, vals, n, num_groups, op, out.data(), value_nulls(value_id, n));
+        if (deltas.empty()) {
+            matrix_cpu_group_reduce(keys, vals, n, num_groups, op, out.data(), value_nulls(value_id, n));
+        } else {
+            // HOST merge: apply LWW deltas to temp copy, clear NULL on overridden rows.
+            std::vector<uint32_t> vcopy(vals, vals + n);
+            std::vector<uint8_t> ncopy;
+            const uint8_t* nsrc = value_nulls(value_id, n);
+            if (nsrc) ncopy.assign(nsrc, nsrc + n);
+            std::unordered_map<uint64_t, uint64_t> ov;
+            ov.reserve(deltas.size());
+            for (const auto& d : deltas) ov[d.key] = d.value;
+            for (const auto& kv : ov) {
+                if (kv.first >= n) continue;
+                if (kv.second > (uint64_t)std::numeric_limits<uint32_t>::max()) continue;
+                vcopy[static_cast<size_t>(kv.first)] = static_cast<uint32_t>(kv.second);
+                if (!ncopy.empty()) ncopy[static_cast<size_t>(kv.first)] = 0;
+            }
+            matrix_cpu_group_reduce(keys, vcopy.data(), n, num_groups, op, out.data(), ncopy.empty() ? nullptr : ncopy.data());
+        }
         if (vh != MemorySpace::HOST) vc.migrate_to(vh);       // return borrows
         if (kh != MemorySpace::HOST) kc.migrate_to(kh);
     }
@@ -970,6 +1053,7 @@ public:
         assert(kc.size_bytes() == vc.size_bytes() && "key and value columns must be the same length");
         tier_mgr_.record_access(key_id, kc.size_bytes());
         tier_mgr_.record_access(value_id, vc.size_bytes());
+        const auto deltas = vc.snapshot_deltas();
 #if defined(MATRIX_USE_CUDA)
         {   // GPU-3g: both columns VRAM-resident -> filtered GROUP BY in VRAM (null mask uploaded if present)
             const size_t gn = kc.size_bytes() / sizeof(uint32_t);
@@ -984,9 +1068,72 @@ public:
                     if (e != cudaSuccess) { if (dnull) cudaFree(dnull); dnull = nullptr; mask_ok = false; }
                 }
                 if (mask_ok) {
-                    matrix_gpu_group_reduce_dev(kc.device_ptr(), vc.device_ptr(), gn, num_groups, op, pred, true, out.data(), dnull);
-                    if (dnull) cudaFree(dnull);
-                    return;
+                    if (deltas.empty()) {
+                        matrix_gpu_group_reduce_dev(kc.device_ptr(), vc.device_ptr(), gn, num_groups, op, pred, true, out.data(), dnull);
+                        if (dnull) cudaFree(dnull);
+                        return;
+                    }
+                    // DEVICE + deltas non-empty: LWW ov, build sorted excl in-range, build bitmap,
+                    // upload d_excl/d_bm/dnull, GPU base excl rows, CPU per-group fold deltas.
+                    // No migrate/no cold_borrows. Fallback HOST on upload fail.
+                    std::unordered_map<uint64_t, uint64_t> ov;
+                    ov.reserve(deltas.size());
+                    for (const auto& d : deltas) ov[d.key] = d.value;
+                    std::vector<uint32_t> excl;
+                    excl.reserve(ov.size());
+                    for (const auto& kv : ov) {
+                        if (kv.first < static_cast<uint64_t>(gn) &&
+                            kv.second <= (uint64_t)std::numeric_limits<uint32_t>::max())
+                            excl.push_back(static_cast<uint32_t>(kv.first));
+                    }
+                    std::sort(excl.begin(), excl.end());
+                    uint32_t* d_excl = nullptr;
+                    uint8_t* d_bm = nullptr;
+                    bool excl_ok = true;
+                    if (!excl.empty()) {
+                        cudaError_t e = cudaMalloc((void**)&d_excl, excl.size() * sizeof(uint32_t));
+                        if (e == cudaSuccess) e = cudaMemcpy(d_excl, excl.data(), excl.size() * sizeof(uint32_t), cudaMemcpyHostToDevice);
+                        if (e != cudaSuccess) { if (d_excl) cudaFree(d_excl); d_excl = nullptr; excl_ok = false; }
+                        if (excl_ok) {
+                            const size_t bm_bytes = matrix_htap_bitmap_bytes(gn);
+                            std::vector<uint8_t> hbm(bm_bytes);
+                            matrix_htap_build_bitmap(excl.data(), excl.size(), gn, hbm.data());
+                            e = cudaMalloc((void**)&d_bm, bm_bytes);
+                            if (e == cudaSuccess) e = cudaMemcpy(d_bm, hbm.data(), bm_bytes, cudaMemcpyHostToDevice);
+                            if (e != cudaSuccess) {
+                                if (d_bm) { cudaFree(d_bm); d_bm = nullptr; }
+                                if (d_excl) { cudaFree(d_excl); d_excl = nullptr; }
+                                excl_ok = false;
+                            }
+                        }
+                    }
+                    if (!excl_ok) {
+                        if (d_bm) cudaFree(d_bm);
+                        if (d_excl) cudaFree(d_excl);
+                        if (dnull) cudaFree(dnull);
+                        // excl/bitmap upload failed: fallback to HOST borrow+merge
+                    } else {
+                        matrix_gpu_group_reduce_dev(kc.device_ptr(), vc.device_ptr(), gn, num_groups, op, pred, true, out.data(), dnull, (excl.empty() ? nullptr : d_excl), excl.size(), d_bm);
+                        if (d_bm) cudaFree(d_bm);
+                        if (d_excl) cudaFree(d_excl);
+                        if (dnull) cudaFree(dnull);
+                        // CPU per-group fold deltas (pred/null aware). Overridden clears NULL.
+                        for (const auto& kv : ov) {
+                            if (kv.first >= static_cast<uint64_t>(gn)) continue;
+                            if (kv.second > (uint64_t)std::numeric_limits<uint32_t>::max()) continue;
+                            const uint32_t v = static_cast<uint32_t>(kv.second);
+                            if (!matrix_pred_match(v, pred)) continue;
+                            uint32_t g = 0;
+                            cudaError_t ek = cudaMemcpy(&g, reinterpret_cast<const uint32_t*>(kc.device_ptr()) + static_cast<size_t>(kv.first), sizeof(uint32_t), cudaMemcpyDeviceToHost);
+                            if (ek != cudaSuccess) continue;
+                            if (g >= num_groups) continue;
+                            if (op == AGG_SUM) out[g] += v;
+                            else if (op == AGG_MIN) { if (v < out[g]) out[g] = v; }
+                            else if (op == AGG_MAX) { if (v > out[g]) out[g] = v; }
+                            else /* COUNT/default */ out[g] += 1;
+                        }
+                        return;
+                    }
                 }
                 // mask upload failed -> fall through to HOST path
             }
@@ -998,7 +1145,25 @@ public:
         const uint32_t* vals = reinterpret_cast<const uint32_t*>(vc.host_ptr());
         const size_t n = kc.size_bytes() / sizeof(uint32_t);
         out.resize(num_groups);
-        matrix_cpu_group_reduce_pred(keys, vals, n, num_groups, op, pred, out.data(), value_nulls(value_id, n));
+        if (deltas.empty()) {
+            matrix_cpu_group_reduce_pred(keys, vals, n, num_groups, op, pred, out.data(), value_nulls(value_id, n));
+        } else {
+            // HOST merge: apply LWW deltas to temp copy, clear NULL on overridden rows.
+            std::vector<uint32_t> vcopy(vals, vals + n);
+            std::vector<uint8_t> ncopy;
+            const uint8_t* nsrc = value_nulls(value_id, n);
+            if (nsrc) ncopy.assign(nsrc, nsrc + n);
+            std::unordered_map<uint64_t, uint64_t> ov;
+            ov.reserve(deltas.size());
+            for (const auto& d : deltas) ov[d.key] = d.value;
+            for (const auto& kv : ov) {
+                if (kv.first >= n) continue;
+                if (kv.second > (uint64_t)std::numeric_limits<uint32_t>::max()) continue;
+                vcopy[static_cast<size_t>(kv.first)] = static_cast<uint32_t>(kv.second);
+                if (!ncopy.empty()) ncopy[static_cast<size_t>(kv.first)] = 0;
+            }
+            matrix_cpu_group_reduce_pred(keys, vcopy.data(), n, num_groups, op, pred, out.data(), ncopy.empty() ? nullptr : ncopy.data());
+        }
         if (vh != MemorySpace::HOST) vc.migrate_to(vh);
         if (kh != MemorySpace::HOST) kc.migrate_to(kh);
     }
@@ -1695,9 +1860,7 @@ private:
                                       MatrixPredicateI64{q.cmp, q.lo_i64, q.hi_i64}, q.has_filter, out);
                 return MatrixQueryStatus::OK;
             }
-            // No silent drop: I64 scalar + pending deltas not merged.
-            if (catalog_.at(q.value_col)->delta_count() != 0) return MatrixQueryStatus::ERR_UNSUPPORTED_TYPE;
-            if (null_masks_.count(q.value_col)) { out.assign(1, scalar_aggregate_nullable(q)); return MatrixQueryStatus::OK; }
+            // I64 scalar: scan_tiered_column_i64 handles null mask, deltas, and DEVICE merge.
             out.assign(1, static_cast<uint64_t>(
                 scan_tiered_column_i64(q.value_col, MatrixPredicateI64{q.cmp, q.lo_i64, q.hi_i64}, q.agg, q.has_filter)));
             return MatrixQueryStatus::OK;
@@ -1716,9 +1879,7 @@ private:
                                       MatrixPredicateF64{q.cmp, q.lo_f64, q.hi_f64}, q.has_filter, out);
                 return MatrixQueryStatus::OK;
             }
-            // No silent drop: F64 scalar + pending deltas not merged.
-            if (catalog_.at(q.value_col)->delta_count() != 0) return MatrixQueryStatus::ERR_UNSUPPORTED_TYPE;
-            if (null_masks_.count(q.value_col)) { out.assign(1, scalar_aggregate_nullable(q)); return MatrixQueryStatus::OK; }
+            // F64 scalar: scan_tiered_column_f64 handles null mask, deltas, and DEVICE merge.
             out.assign(1, matrix_bit_cast<uint64_t>(
                 scan_tiered_column_f64(q.value_col, MatrixPredicateF64{q.cmp, q.lo_f64, q.hi_f64}, q.agg, q.has_filter)));
             return MatrixQueryStatus::OK;
@@ -1732,8 +1893,6 @@ private:
             // Reject it — typed-key grouping lands in DM-3b. (value_col is already known U32 here.)
             if (column_type(q.key_col) != MatrixType::U32) return MatrixQueryStatus::ERR_UNSUPPORTED_TYPE;
             if (q.num_groups > max_query_groups_) return MatrixQueryStatus::ERR_TOO_MANY_GROUPS;
-            // No silent drop: grouped U32 + pending deltas not merged.
-            if (catalog_.at(q.value_col)->delta_count() != 0) return MatrixQueryStatus::ERR_UNSUPPORTED_TYPE;
             if (q.has_filter) grouped_aggregate_pred(q.key_col, q.value_col, q.num_groups, q.agg, MatrixPredicate{q.cmp, q.threshold, q.upper}, out);
             else              grouped_aggregate(q.key_col, q.value_col, q.num_groups, q.agg, out);
         } else {
@@ -2036,6 +2195,144 @@ private:
         return cnt;
     }
 
+    // Merge I64 ColumnDeltas (LWW) into a scalar aggregate result. Mirror of U32 merged path.
+    // In-range overrides exclude base row (overridden clears NULL). OOB deltas folded on CPU.
+    int64_t scan_tiered_column_i64_merged(const int64_t* vals, size_t nvals, const uint8_t* nulls,
+                                          const std::vector<ColumnDelta>& deltas,
+                                          MatrixPredicateI64 pred, MatrixAggOp op, bool has_filter) {
+        std::unordered_map<uint64_t, uint64_t> ov;
+        ov.reserve(deltas.size());
+        for (const auto& d : deltas) ov[d.key] = d.value; // LWW
+        auto matches = [&](int64_t x) -> bool { return !has_filter || matrix_pred_match_i64(x, pred); };
+        auto base_is_null = [&](size_t i) -> bool { return nulls && nulls[i] != 0; };
+
+        std::vector<uint8_t> tile_bm(matrix_htap_bitmap_bytes(nvals), 0);
+        for (const auto& kv : ov) {
+            if (kv.first < static_cast<uint64_t>(nvals) && kv.first <= (uint64_t)std::numeric_limits<uint32_t>::max()) {
+                const size_t tile = static_cast<size_t>(kv.first) / MATRIX_HTAP_TILE_ROWS;
+                tile_bm[tile >> 3] |= static_cast<uint8_t>(1u << (tile & 7));
+            }
+        }
+        int64_t sum = 0, minv = INT64_MAX, maxv = INT64_MIN;
+        uint64_t cnt = 0;
+        bool has = false;
+        const size_t n_tiles = (nvals + MATRIX_HTAP_TILE_ROWS - 1) / MATRIX_HTAP_TILE_ROWS;
+        for (size_t t = 0; t < n_tiles; ++t) {
+            const size_t base = t * MATRIX_HTAP_TILE_ROWS;
+            const size_t end = std::min(nvals, base + MATRIX_HTAP_TILE_ROWS);
+            const bool dirty = ((tile_bm[t >> 3] >> (t & 7)) & 1u) != 0;
+            if (!dirty) {
+                for (size_t i = base; i < end; ++i) {
+                    if (base_is_null(i)) continue;
+                    const int64_t v = vals[i];
+                    if (!matches(v)) continue;
+                    if (op == AGG_SUM) sum += v;
+                    else if (op == AGG_COUNT) cnt += 1;
+                    else if (op == AGG_MIN) { if (!has || v < minv) minv = v; has = true; }
+                    else if (op == AGG_MAX) { if (!has || v > maxv) maxv = v; has = true; }
+                }
+            } else {
+                for (size_t i = base; i < end; ++i) {
+                    auto it = ov.find(static_cast<uint64_t>(i));
+                    const bool overridden = (it != ov.end());
+                    if (!overridden && base_is_null(i)) continue;
+                    const int64_t v = overridden ? static_cast<int64_t>(it->second) : vals[i];
+                    if (!matches(v)) continue;
+                    if (op == AGG_SUM) sum += v;
+                    else if (op == AGG_COUNT) cnt += 1;
+                    else if (op == AGG_MIN) { if (!has || v < minv) minv = v; has = true; }
+                    else if (op == AGG_MAX) { if (!has || v > maxv) maxv = v; has = true; }
+                }
+            }
+        }
+        // OOB append deltas (keys >= nvals).
+        for (const auto& kv : ov) {
+            if (kv.first < static_cast<uint64_t>(nvals)) continue;
+            if (kv.first > (uint64_t)std::numeric_limits<uint32_t>::max()) continue; // guard huge key (bitmap/excl uses u32)
+            const int64_t v = static_cast<int64_t>(kv.second);
+            if (!matches(v)) continue;
+            if (op == AGG_SUM) sum += v;
+            else if (op == AGG_COUNT) cnt += 1;
+            else if (op == AGG_MIN) { if (!has || v < minv) minv = v; has = true; }
+            else if (op == AGG_MAX) { if (!has || v > maxv) maxv = v; has = true; }
+        }
+        if (op == AGG_SUM) return sum;
+        if (op == AGG_COUNT) return static_cast<int64_t>(cnt);
+        if (op == AGG_MIN) return has ? minv : INT64_MAX;
+        if (op == AGG_MAX) return has ? maxv : INT64_MIN;
+        return static_cast<int64_t>(cnt);
+    }
+
+    // Merge F64 ColumnDeltas (LWW) into a scalar aggregate result. Mirror of I64 merged path.
+    // Delta values are double bit patterns (uint64_t transport). In-range overrides exclude base row
+    // (overridden clears NULL). OOB deltas folded on CPU. NaN semantics follow matrix_pred_match_f64/IEEE.
+    double scan_tiered_column_f64_merged(const double* vals, size_t nvals, const uint8_t* nulls,
+                                         const std::vector<ColumnDelta>& deltas,
+                                         MatrixPredicateF64 pred, MatrixAggOp op, bool has_filter) {
+        std::unordered_map<uint64_t, uint64_t> ov;
+        ov.reserve(deltas.size());
+        for (const auto& d : deltas) ov[d.key] = d.value; // LWW
+        auto matches = [&](double x) -> bool { return !has_filter || matrix_pred_match_f64(x, pred); };
+        auto base_is_null = [&](size_t i) -> bool { return nulls && nulls[i] != 0; };
+        auto u64_to_f64 = [](uint64_t u) -> double { double v; std::memcpy(&v, &u, sizeof(v)); return v; };
+
+        std::vector<uint8_t> tile_bm(matrix_htap_bitmap_bytes(nvals), 0);
+        for (const auto& kv : ov) {
+            if (kv.first < static_cast<uint64_t>(nvals) && kv.first <= (uint64_t)std::numeric_limits<uint32_t>::max()) {
+                const size_t tile = static_cast<size_t>(kv.first) / MATRIX_HTAP_TILE_ROWS;
+                tile_bm[tile >> 3] |= static_cast<uint8_t>(1u << (tile & 7));
+            }
+        }
+        double sum = 0.0, minv = std::numeric_limits<double>::infinity(), maxv = -std::numeric_limits<double>::infinity();
+        uint64_t cnt = 0;
+        bool has = false;
+        const size_t n_tiles = (nvals + MATRIX_HTAP_TILE_ROWS - 1) / MATRIX_HTAP_TILE_ROWS;
+        for (size_t t = 0; t < n_tiles; ++t) {
+            const size_t base = t * MATRIX_HTAP_TILE_ROWS;
+            const size_t end = std::min(nvals, base + MATRIX_HTAP_TILE_ROWS);
+            const bool dirty = ((tile_bm[t >> 3] >> (t & 7)) & 1u) != 0;
+            if (!dirty) {
+                for (size_t i = base; i < end; ++i) {
+                    if (base_is_null(i)) continue;
+                    const double v = vals[i];
+                    if (!matches(v)) continue;
+                    if (op == AGG_SUM) sum += v;
+                    else if (op == AGG_COUNT) cnt += 1;
+                    else if (op == AGG_MIN) { if (!has || v < minv) minv = v; has = true; }
+                    else if (op == AGG_MAX) { if (!has || v > maxv) maxv = v; has = true; }
+                }
+            } else {
+                for (size_t i = base; i < end; ++i) {
+                    auto it = ov.find(static_cast<uint64_t>(i));
+                    const bool overridden = (it != ov.end());
+                    if (!overridden && base_is_null(i)) continue;
+                    const double v = overridden ? u64_to_f64(it->second) : vals[i];
+                    if (!matches(v)) continue;
+                    if (op == AGG_SUM) sum += v;
+                    else if (op == AGG_COUNT) cnt += 1;
+                    else if (op == AGG_MIN) { if (!has || v < minv) minv = v; has = true; }
+                    else if (op == AGG_MAX) { if (!has || v > maxv) maxv = v; has = true; }
+                }
+            }
+        }
+        // OOB append deltas (keys >= nvals).
+        for (const auto& kv : ov) {
+            if (kv.first < static_cast<uint64_t>(nvals)) continue;
+            if (kv.first > (uint64_t)std::numeric_limits<uint32_t>::max()) continue; // guard huge key (bitmap/excl uses u32)
+            const double v = u64_to_f64(kv.second);
+            if (!matches(v)) continue;
+            if (op == AGG_SUM) sum += v;
+            else if (op == AGG_COUNT) cnt += 1;
+            else if (op == AGG_MIN) { if (!has || v < minv) minv = v; has = true; }
+            else if (op == AGG_MAX) { if (!has || v > maxv) maxv = v; has = true; }
+        }
+        if (op == AGG_SUM) return sum;
+        if (op == AGG_COUNT) return static_cast<double>(cnt);
+        if (op == AGG_MIN) return has ? minv : std::numeric_limits<double>::infinity();
+        if (op == AGG_MAX) return has ? maxv : -std::numeric_limits<double>::infinity();
+        return static_cast<double>(cnt);
+    }
+
     uint64_t scan_tiered_column(uint64_t col_id, MatrixPredicate pred, MatrixAggOp op, bool has_filter = true) {
         auto it = catalog_.find(col_id);
         if (it == catalog_.end()) {
@@ -2178,11 +2475,13 @@ private:
     // borrow-to-HOST-and-return as scan_tiered_column: record heat, pull a COLD column to RAM, reinterpret
     // the raw bytes as int64, reduce by op (filtered when has_filter, else over all), return the borrow to
     // its home tier, and drive the shared rebalance cadence (int64 scans now count too — DM-3a follow-up).
+    // M6 Step3: delta-aware (LWW, sparse OOB, INT64 sentinels) with DEVICE zero-borrow merge.
     int64_t scan_tiered_column_i64(uint64_t col_id, MatrixPredicateI64 pred, MatrixAggOp op, bool has_filter = false) {
         TieredColumn& col = *catalog_.at(col_id);
         tier_mgr_.record_access(col_id, col.size_bytes());
+        const auto deltas = col.snapshot_deltas();
 #if defined(MATRIX_USE_CUDA)
-        if (col.tier() == MemorySpace::DEVICE) {                    // GPU-3: reduce in VRAM, no borrow-down
+        if (col.tier() == MemorySpace::DEVICE) {
             const size_t nvals = col.size_bytes() / sizeof(int64_t);
             const uint8_t* hnull = value_nulls(col_id, nvals);
             uint8_t* dnull = nullptr;
@@ -2193,12 +2492,78 @@ private:
                 if (e != cudaSuccess) { if (dnull) cudaFree(dnull); dnull = nullptr; mask_ok = false; }
             }
             if (mask_ok) {
-                const int64_t result = matrix_gpu_reduce_dev_i64(col.device_ptr(), nvals, pred, op, has_filter, dnull);
-                if (dnull) cudaFree(dnull);
-                maybe_rebalance();
-                return result;
+                if (deltas.empty()) {
+                    const int64_t result = matrix_gpu_reduce_dev_i64(col.device_ptr(), nvals, pred, op, has_filter, dnull);
+                    if (dnull) cudaFree(dnull);
+                    maybe_rebalance();
+                    return result;
+                }
+                // Zero-borrow DEVICE delta merge: LWW fold -> excl/bitmap -> GPU base -> CPU fold deltas.
+                std::unordered_map<uint64_t, uint64_t> ov;
+                ov.reserve(deltas.size());
+                for (const auto& d : deltas) ov[d.key] = d.value;
+                std::vector<uint32_t> excl;
+                excl.reserve(ov.size());
+                for (const auto& kv : ov) {
+                    if (kv.first < static_cast<uint64_t>(nvals) &&
+                        kv.first <= (uint64_t)std::numeric_limits<uint32_t>::max())
+                        excl.push_back(static_cast<uint32_t>(kv.first));
+                }
+                std::sort(excl.begin(), excl.end());
+                uint32_t* d_excl = nullptr;
+                uint8_t* d_bm = nullptr;
+                bool excl_ok = true;
+                if (!excl.empty()) {
+                    cudaError_t e = cudaMalloc((void**)&d_excl, excl.size() * sizeof(uint32_t));
+                    if (e == cudaSuccess) e = cudaMemcpy(d_excl, excl.data(), excl.size() * sizeof(uint32_t), cudaMemcpyHostToDevice);
+                    if (e != cudaSuccess) { if (d_excl) cudaFree(d_excl); d_excl = nullptr; excl_ok = false; }
+                    if (excl_ok) {
+                        const size_t bm_bytes = matrix_htap_bitmap_bytes(nvals);
+                        std::vector<uint8_t> hbm(bm_bytes);
+                        matrix_htap_build_bitmap(excl.data(), excl.size(), nvals, hbm.data());
+                        e = cudaMalloc((void**)&d_bm, bm_bytes);
+                        if (e == cudaSuccess) e = cudaMemcpy(d_bm, hbm.data(), bm_bytes, cudaMemcpyHostToDevice);
+                        if (e != cudaSuccess) {
+                            if (d_bm) { cudaFree(d_bm); d_bm = nullptr; }
+                            if (d_excl) { cudaFree(d_excl); d_excl = nullptr; }
+                            excl_ok = false;
+                        }
+                    }
+                }
+                if (!excl_ok) {
+                    if (d_bm) cudaFree(d_bm);
+                    if (d_excl) cudaFree(d_excl);
+                    if (dnull) cudaFree(dnull);
+                    // excl/bitmap upload failed: fallback to HOST borrow+merge
+                } else {
+                    const int64_t base_res = matrix_gpu_reduce_dev_i64(col.device_ptr(), nvals, pred, op, has_filter, dnull, (excl.empty() ? nullptr : d_excl), excl.size(), d_bm);
+                    if (d_bm) cudaFree(d_bm);
+                    if (d_excl) cudaFree(d_excl);
+                    if (dnull) cudaFree(dnull);
+
+                    auto matches = [&](int64_t x) -> bool { return !has_filter || matrix_pred_match_i64(x, pred); };
+                    int64_t d_sum = 0, d_min = INT64_MAX, d_max = INT64_MIN;
+                    uint64_t d_cnt = 0;
+                    bool d_has = false;
+                    for (const auto& kv : ov) {
+                        if (kv.first > (uint64_t)std::numeric_limits<uint32_t>::max()) continue; // guard huge key (excl/bitmap is u32)
+                        const int64_t v = static_cast<int64_t>(kv.second);
+                        if (!matches(v)) continue;
+                        if (op == AGG_SUM) d_sum += v;
+                        else if (op == AGG_MIN) { if (!d_has || v < d_min) d_min = v; d_has = true; }
+                        else if (op == AGG_MAX) { if (!d_has || v > d_max) d_max = v; d_has = true; }
+                        else d_cnt += 1;
+                    }
+                    int64_t result = base_res;
+                    if (op == AGG_SUM) result = base_res + d_sum;
+                    else if (op == AGG_MIN) { result = (!d_has) ? base_res : ((base_res < d_min) ? base_res : d_min); }
+                    else if (op == AGG_MAX) { if (d_has) result = (base_res > d_max) ? base_res : d_max; else result = base_res; }
+                    else result = static_cast<int64_t>(static_cast<uint64_t>(base_res) + d_cnt);
+                    maybe_rebalance();
+                    return result;
+                }
             }
-            // mask upload failed -> fall through to HOST path
+            // Mask/excl upload failed: fall through to HOST borrow + merge.
         }
 #endif
         const MemorySpace home = col.tier();
@@ -2206,9 +2571,14 @@ private:
         const int64_t* vals = reinterpret_cast<const int64_t*>(col.host_ptr());
         const size_t nvals = col.size_bytes() / sizeof(int64_t);
         const uint8_t* nulls = value_nulls(col_id, nvals);
-        const int64_t result = has_filter ? matrix_cpu_reduce_pred_i64(vals, nvals, pred, op, nulls)
-                                          : (nulls ? matrix_cpu_reduce_all_i64_nullable(vals, nvals, op, nulls)
-                                                   : matrix_cpu_reduce_all_i64(vals, nvals, op));
+        int64_t result;
+        if (!deltas.empty()) {
+            result = scan_tiered_column_i64_merged(vals, nvals, nulls, deltas, pred, op, has_filter);
+        } else {
+            result = has_filter ? matrix_cpu_reduce_pred_i64(vals, nvals, pred, op, nulls)
+                                : (nulls ? matrix_cpu_reduce_all_i64_nullable(vals, nvals, op, nulls)
+                                         : matrix_cpu_reduce_all_i64(vals, nvals, op));
+        }
         if (home != MemorySpace::HOST) col.migrate_to(home);
         maybe_rebalance();
         return result;
@@ -2218,11 +2588,13 @@ private:
     // scan_tiered_column_i64: record heat, pull a COLD column to RAM, reinterpret the raw bytes as
     // double, reduce by op (filtered when has_filter, else over all), return the borrow to its home
     // tier, and drive the shared rebalance cadence.
+    // Delta-aware (LWW, sparse OOB, F64 bit-pattern values) with DEVICE zero-borrow merge.
     double scan_tiered_column_f64(uint64_t col_id, MatrixPredicateF64 pred, MatrixAggOp op, bool has_filter = false) {
         TieredColumn& col = *catalog_.at(col_id);
         tier_mgr_.record_access(col_id, col.size_bytes());
+        const auto deltas = col.snapshot_deltas();
 #if defined(MATRIX_USE_CUDA)
-        if (col.tier() == MemorySpace::DEVICE) {                    // GPU-3: reduce in VRAM, no borrow-down
+        if (col.tier() == MemorySpace::DEVICE) {
             const size_t nvals = col.size_bytes() / sizeof(double);
             const uint8_t* hnull = value_nulls(col_id, nvals);
             uint8_t* dnull = nullptr;
@@ -2233,12 +2605,79 @@ private:
                 if (e != cudaSuccess) { if (dnull) cudaFree(dnull); dnull = nullptr; mask_ok = false; }
             }
             if (mask_ok) {
-                const double result = matrix_gpu_reduce_dev_f64(col.device_ptr(), nvals, pred, op, has_filter, dnull);
-                if (dnull) cudaFree(dnull);
-                maybe_rebalance();
-                return result;
+                if (deltas.empty()) {
+                    const double result = matrix_gpu_reduce_dev_f64(col.device_ptr(), nvals, pred, op, has_filter, dnull);
+                    if (dnull) cudaFree(dnull);
+                    maybe_rebalance();
+                    return result;
+                }
+                // Zero-borrow DEVICE delta merge: LWW fold -> excl/bitmap -> GPU base -> CPU fold deltas.
+                std::unordered_map<uint64_t, uint64_t> ov;
+                ov.reserve(deltas.size());
+                for (const auto& d : deltas) ov[d.key] = d.value;
+                std::vector<uint32_t> excl;
+                excl.reserve(ov.size());
+                for (const auto& kv : ov) {
+                    if (kv.first < static_cast<uint64_t>(nvals) &&
+                        kv.first <= (uint64_t)std::numeric_limits<uint32_t>::max())
+                        excl.push_back(static_cast<uint32_t>(kv.first));
+                }
+                std::sort(excl.begin(), excl.end());
+                uint32_t* d_excl = nullptr;
+                uint8_t* d_bm = nullptr;
+                bool excl_ok = true;
+                if (!excl.empty()) {
+                    cudaError_t e = cudaMalloc((void**)&d_excl, excl.size() * sizeof(uint32_t));
+                    if (e == cudaSuccess) e = cudaMemcpy(d_excl, excl.data(), excl.size() * sizeof(uint32_t), cudaMemcpyHostToDevice);
+                    if (e != cudaSuccess) { if (d_excl) cudaFree(d_excl); d_excl = nullptr; excl_ok = false; }
+                    if (excl_ok) {
+                        const size_t bm_bytes = matrix_htap_bitmap_bytes(nvals);
+                        std::vector<uint8_t> hbm(bm_bytes);
+                        matrix_htap_build_bitmap(excl.data(), excl.size(), nvals, hbm.data());
+                        e = cudaMalloc((void**)&d_bm, bm_bytes);
+                        if (e == cudaSuccess) e = cudaMemcpy(d_bm, hbm.data(), bm_bytes, cudaMemcpyHostToDevice);
+                        if (e != cudaSuccess) {
+                            if (d_bm) { cudaFree(d_bm); d_bm = nullptr; }
+                            if (d_excl) { cudaFree(d_excl); d_excl = nullptr; }
+                            excl_ok = false;
+                        }
+                    }
+                }
+                if (!excl_ok) {
+                    if (d_bm) cudaFree(d_bm);
+                    if (d_excl) cudaFree(d_excl);
+                    if (dnull) cudaFree(dnull);
+                    // excl/bitmap upload failed: fallback to HOST borrow+merge
+                } else {
+                    const double base_res = matrix_gpu_reduce_dev_f64(col.device_ptr(), nvals, pred, op, has_filter, dnull, (excl.empty() ? nullptr : d_excl), excl.size(), d_bm);
+                    if (d_bm) cudaFree(d_bm);
+                    if (d_excl) cudaFree(d_excl);
+                    if (dnull) cudaFree(dnull);
+
+                    auto u64_to_f64 = [](uint64_t u) -> double { double v; std::memcpy(&v, &u, sizeof(v)); return v; };
+                    auto matches = [&](double x) -> bool { return !has_filter || matrix_pred_match_f64(x, pred); };
+                    double d_sum = 0.0, d_min = std::numeric_limits<double>::infinity(), d_max = -std::numeric_limits<double>::infinity();
+                    uint64_t d_cnt = 0;
+                    bool d_has = false;
+                    for (const auto& kv : ov) {
+                        if (kv.first > (uint64_t)std::numeric_limits<uint32_t>::max()) continue; // guard huge key (excl/bitmap is u32)
+                        const double v = u64_to_f64(kv.second);
+                        if (!matches(v)) continue;
+                        if (op == AGG_SUM) d_sum += v;
+                        else if (op == AGG_MIN) { if (!d_has || v < d_min) d_min = v; d_has = true; }
+                        else if (op == AGG_MAX) { if (!d_has || v > d_max) d_max = v; d_has = true; }
+                        else d_cnt += 1;
+                    }
+                    double result = base_res;
+                    if (op == AGG_SUM) result = base_res + d_sum;
+                    else if (op == AGG_MIN) { result = (!d_has) ? base_res : ((base_res < d_min) ? base_res : d_min); }
+                    else if (op == AGG_MAX) { if (d_has) result = (base_res > d_max) ? base_res : d_max; else result = base_res; }
+                    else result = base_res + static_cast<double>(d_cnt);
+                    maybe_rebalance();
+                    return result;
+                }
             }
-            // mask upload failed -> fall through to HOST path
+            // Mask/excl upload failed: fall through to HOST borrow + merge.
         }
 #endif
         const MemorySpace home = col.tier();
@@ -2246,9 +2685,14 @@ private:
         const double* vals = reinterpret_cast<const double*>(col.host_ptr());
         const size_t nvals = col.size_bytes() / sizeof(double);
         const uint8_t* nulls = value_nulls(col_id, nvals);
-        const double result = has_filter ? matrix_cpu_reduce_pred_f64(vals, nvals, pred, op, nulls)
-                                         : (nulls ? matrix_cpu_reduce_all_f64_nullable(vals, nvals, op, nulls)
-                                                  : matrix_cpu_reduce_all_f64(vals, nvals, op));
+        double result;
+        if (!deltas.empty()) {
+            result = scan_tiered_column_f64_merged(vals, nvals, nulls, deltas, pred, op, has_filter);
+        } else {
+            result = has_filter ? matrix_cpu_reduce_pred_f64(vals, nvals, pred, op, nulls)
+                                : (nulls ? matrix_cpu_reduce_all_f64_nullable(vals, nvals, op, nulls)
+                                         : matrix_cpu_reduce_all_f64(vals, nvals, op));
+        }
         if (home != MemorySpace::HOST) col.migrate_to(home);
         maybe_rebalance();
         return result;

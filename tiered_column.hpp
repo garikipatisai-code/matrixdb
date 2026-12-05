@@ -155,6 +155,63 @@ public:
         }
         return deltas_.size();
     }
+    // Fold pending I64 deltas into the HOST base (LWW), then clear deltas.
+    // In-range keys overwrite base cells. OOB keys are kept as sparse deltas (no gap materialization).
+    // Keys that cannot address an in-range int64 row (overflow / absurd) are skipped+counted when OOB store is full.
+    // Values are raw int64 bit patterns (uint64_t transport). Requires HOST.
+    size_t compact_i64_deltas() {
+        std::lock_guard<std::mutex> lk(delta_mu_);
+        if (deltas_.empty()) return 0;
+        if (tier_ != MemorySpace::HOST) return deltas_.size();
+        std::unordered_map<uint64_t, uint64_t> ov;
+        ov.reserve(deltas_.size());
+        for (const auto& d : deltas_) ov[d.key] = d.value; // LWW
+        deltas_.clear();
+        const size_t nvals = size_ / sizeof(int64_t);
+        int64_t* base = reinterpret_cast<int64_t*>(host_.data());
+        for (const auto& kv : ov) {
+            if (kv.first < static_cast<uint64_t>(nvals)) {
+                base[kv.first] = static_cast<int64_t>(kv.second);
+            } else {
+                // Sparse OOB: keep as delta (no base extension / no gap materialization).
+                if (deltas_.size() < MAX_DELTAS) {
+                    deltas_.push_back(ColumnDelta{kv.first, kv.second});
+                } else {
+                    ++compact_skipped_;
+                }
+            }
+        }
+        return deltas_.size();
+    }
+    // Fold pending F64 deltas into the HOST base (LWW), then clear deltas.
+    // In-range keys overwrite base cells. OOB keys are kept as sparse deltas (no gap materialization).
+    // Values are raw double bit patterns (uint64_t transport, bit_cast). Requires HOST.
+    size_t compact_f64_deltas() {
+        std::lock_guard<std::mutex> lk(delta_mu_);
+        if (deltas_.empty()) return 0;
+        if (tier_ != MemorySpace::HOST) return deltas_.size();
+        std::unordered_map<uint64_t, uint64_t> ov;
+        ov.reserve(deltas_.size());
+        for (const auto& d : deltas_) ov[d.key] = d.value; // LWW
+        deltas_.clear();
+        const size_t nvals = size_ / sizeof(double);
+        double* base = reinterpret_cast<double*>(host_.data());
+        for (const auto& kv : ov) {
+            if (kv.first < static_cast<uint64_t>(nvals)) {
+                double v;
+                std::memcpy(&v, &kv.second, sizeof(v)); // bit_cast<uint64_t,double>
+                base[kv.first] = v;
+            } else {
+                // Sparse OOB: keep as delta (no base extension / no gap materialization).
+                if (deltas_.size() < MAX_DELTAS) {
+                    deltas_.push_back(ColumnDelta{kv.first, kv.second});
+                } else {
+                    ++compact_skipped_;
+                }
+            }
+        }
+        return deltas_.size();
+    }
     uint64_t compact_skipped() const {
         std::lock_guard<std::mutex> lk(delta_mu_);
         return compact_skipped_;

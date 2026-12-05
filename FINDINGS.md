@@ -348,3 +348,13 @@ the algorithm.
 
 *Living document — append as the engine matures. Numbers are snapshots; the lessons are
 the durable part.*
+
+## 10. 2026-12-05 M6 Step3 typed+grouped zero-borrow (GPU-verified, Quadro P2200 CC6.1)
+
+- **What:** U32 grouped zero-borrow done (I64/F64 scalar zero-borrow done Step3-partial; typed grouped ERR-open). Grouped U32 path uses sorted exclusion list on device + CPU delta fold, no HOST migrate/cold_borrows++ on the grouped zero-borrow path.
+- **Bench (256MB U32, 64M, 1000 deltas, 500 overwrites+500 appends, excl=500, `--htap-bench`):**
+  - BEFORE (M6 Step2, post dirty-tile skip): HOST 10.741 ms 24.99 GB/s, DEVICE 2.169 ms 123.74 GB/s, speedup 4.95x, correctness MATCH.
+  - NOW (M6 Step3): HOST 10.538 ms 25.47 GB/s, DEVICE 2.913 ms 92.14 GB/s, speedup 3.62x, correctness MATCH.
+  - **Note:** DEVICE dip (grouped excl params + measurement variance, not claimed as improvement). Correctness preserved (MATCH).
+- **Verification:** `test_gpu_catalog` ALL PASS (TGC_EXIT:0), `test_gpu_catalog_grouped` ALL PASS (TGCG_EXIT:0), `test_gpu_htap_sync` ALL PASS (TGH_EXIT:0).
+- **Open:** typed grouped ERR-open; host bind/drain; close run_tests timeout/SAN.
