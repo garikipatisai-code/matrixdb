@@ -68,10 +68,28 @@ def pct(v, p):
 def median(v):
     return pct(v, 50)
 
+def detect_sm_arch():
+    # Portable CUDA arch selection: env override, then nvidia-smi, then P2200 default.
+    env = os.environ.get("MATRIXDB_SM")
+    if env:
+        return env.strip()
+    try:
+        r = subprocess.run(
+            ["nvidia-smi", "--query-gpu=compute_cap", "--format=csv,noheader"],
+            capture_output=True, text=True, timeout=10)
+        if r.returncode == 0 and r.stdout.strip():
+            first = r.stdout.strip().splitlines()[0].strip()
+            if first:
+                return "sm_" + first.replace(".", "")
+    except Exception:
+        pass
+    return "sm_61"
+
 def ensure_runner():
     if os.path.exists(RUNNER_BIN):
         return
-    cmd = ["nvcc", "-O3", "-std=c++17", "-arch=sm_61", "-DMATRIX_USE_CUDA", RUNNER_SRC, "-o", RUNNER_BIN]
+    arch = detect_sm_arch()
+    cmd = ["nvcc", "-O3", "-std=c++17", "-arch=" + arch, "-DMATRIX_USE_CUDA", RUNNER_SRC, "-o", RUNNER_BIN]
     print("BUILD:", " ".join(cmd))
     r = subprocess.run(cmd, capture_output=True, text=True)
     if r.returncode != 0:
