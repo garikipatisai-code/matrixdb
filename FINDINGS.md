@@ -382,3 +382,22 @@ the durable part.*
   python3 bench_vs_duckdb.py --smoke        # 1M quick sanity
   ```
 - **Caveats:** resident VRAM (data pre-loaded on device; not an end-to-end ingest-to-query claim), U32 scope only (I64/F64 scalar zero-borrow done, typed grouped ERR-open per M6), DuckDB in-memory warm threads=12 (fair warm comparison), P0 clocks, single-card P2200. Speedup reflects GPU-resident scan + zero-borrow delta merge vs DuckDB's CPU scan; not a general SQL/transaction claim.
+
+## 12. 2026-12-05 M8 Step3 hybrid GPU vector + live metadata (GPU-verified, Quadro P2200 CC6.1)
+
+- **What:** Hybrid GPU vector top-K over a float32 vector column joined with a live (delta-mutated) U32 metadata column. Vector scoring is dot-product (K=10); metadata predicate (none / LE49 / EQ5) filters candidates. GPU path keeps vectors + metadata resident (pinned DEVICE) and merges live deltas with zero borrow; CPU path is the oracle. Three selectivities: 100% (no filter), 50% (LE49), 10% (EQ5).
+- **Bench (1M x 128 f32 = 512 MB vector + 1M U32 = 4 MB metadata; 1000 deltas rows 0..999, K=10, 2 warmups, median/p99 x10, `bench_vector_htap.cu`):**
+
+| Selectivity | CPU med/p99 (ms) | CPU GB/s | GPU med/p99 (ms) | GPU GB/s | Speedup | MATCH |
+|---|---:|---:|---:|---:|---:|---:|
+| 100% (no filter) | 638.086 / 655.078 | 0.80 | 39.815 / 42.194 | 12.86 | 16.03x | YES |
+| 50% (LE49) | 627.857 / 643.269 | 0.82 | 16.401 / 18.354 | 31.22 | 38.28x | YES |
+| 10% (EQ5) | 620.340 / 627.627 | 0.83 | 2.864 / 3.546 | 178.77 | 216.59x | YES |
+
+- **Zero-borrow:** cold_borrows unchanged per path (12→12 / 24→24 / 36→36); GPU top-K runs over pinned vector + metadata with no HOST migrate. Exact match GPU==CPU on all three selectivities (MATCH YES).
+- **Repro:**
+  ```sh
+  nvcc -O3 -std=c++17 -arch=sm_61 -DMATRIX_USE_CUDA bench_vector_htap.cu -o /tmp/bvht && /tmp/bvht
+  nvcc -O3 -std=c++17 -arch=sm_61 -DMATRIX_USE_CUDA test_gpu_vector_htap.cu -o /tmp/tvht && /tmp/tvht
+  ```
+- **Caveats:** (1) 1000-overwrite deviation — all 1000 deltas overwrite rows 0..999 (no vector append API exists; scalar append/OOB path proven in M5), unlike M6/M7 (500 overwrites + 500 appends). (2) Resident VRAM (vector+metadata pre-pinned; not an end-to-end ingest-to-query claim). (3) U32 metadata filter only; vector float32; dot-product scoring; K=10. (4) CPU borrow is counted separately from the GPU zero-borrow check (cold_borrows delta measured across the GPU path). (5) P0 warmed (2 untimed warmups); single-card P2200 CC6.1, nvcc 12.4.

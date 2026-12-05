@@ -46,6 +46,26 @@ Head-to-head on a ThinkStation P330 (12-thread CPU, Quadro P2200 CC6.1, nvcc 12.
 
 Parity (exact): W1 `sum=103079217135330829 cnt=32000000`; W2 `sum=103080032118792597 cnt=32000253`; W3 `group_total=137440040407833434`. Repro: `python3 -m venv /tmp/opencode/m7venv && /tmp/opencode/m7venv/bin/pip install duckdb && nvcc -O3 -std=c++17 -arch=sm_61 -DMATRIX_USE_CUDA bench_htap_duckdb.cu -o /tmp/opencode/bench_htap_duckdb && python3 bench_vs_duckdb.py` (`--smoke` for 1M quick). Caveats: resident VRAM, U32 scope (I64/F64 scalar done, typed grouped ERR-open), DuckDB in-mem warm fair, P0 clocks, single-card P2200.
 
+## Hybrid GPU Vector + Live Metadata
+
+GPU top-K over a resident float32 vector column joined with a live (delta-mutated) U32 metadata
+column — dot-product scoring, K=10, metadata predicate (none / LE49 / EQ5). Vectors + metadata
+pinned in VRAM; live deltas merged with **zero borrow** (`cold_borrows` unchanged per path);
+GPU results **exact match** vs CPU oracle. P2200 CC6.1, nvcc 12.4, 1M x 128 f32 (512 MB) +
+1M U32 (4 MB), 1000 in-range overwrites (rows 0..999), 2 warmups, median/p99 x10.
+
+| Selectivity | CPU med/p99 (ms) | CPU GB/s | GPU med/p99 (ms) | GPU GB/s | Speedup |
+|---|---:|---:|---:|---:|---:|
+| 100% (no filter) | 638.086 / 655.078 | 0.80 | 39.815 / 42.194 | 12.86 | 16.03x |
+| 50% (LE49) | 627.857 / 643.269 | 0.82 | 16.401 / 18.354 | 31.22 | 38.28x |
+| 10% (EQ5) | 620.340 / 627.627 | 0.83 | 2.864 / 3.546 | 178.77 | 216.59x |
+
+Repro: `nvcc -O3 -std=c++17 -arch=sm_61 -DMATRIX_USE_CUDA bench_vector_htap.cu -o /tmp/bvht && /tmp/bvht`
+(`nvcc ... test_gpu_vector_htap.cu -o /tmp/tvht && /tmp/tvht` for the GPU cross-check gate).
+Caveats: resident VRAM (pre-pinned, not end-to-end ingest); U32 metadata filter + float32 vector only;
+1000-overwrite deviation (no vector append API; scalar append/OOB proven M5); CPU borrow counted
+separately from the GPU zero-borrow check.
+
 ## What it does now
 
 A real analytical engine, not just a count-scan demo — the CPU surface is feature-complete and the
