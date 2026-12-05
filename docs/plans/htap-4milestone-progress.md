@@ -33,3 +33,14 @@
 - L4-10M QUEUED: 10M x128 (FP16 2.56 GB / INT8 1.28 GB) NOT RUN — needs Colab (colab-mcp absent); sub-5 ms claim UNVERIFIED; no L4 numbers invented.
 - Remaining hardening (security review, non-blocking): size_t mand/int8 sigs; CUDA_CHECK on M10 mallocs; dict 1M cap/checked cast; DevicePtr wrapper.
 - Canonical: docs/METRICS_LEDGER.md §M10.1-P2200-1M; FINDINGS.md §15. No code changes in this docs append.
+
+## M11 WAL + Compactor (2026-12-05, docs append) — VERIFIED
+
+- M11 VERIFIED (P2200 CC6.1 sm_61 nvcc 12.4): durable HTAP — fsync'd WAL (LSN replay, torn-tail truncate) + freeze-swap compactor (CUDA scatter fold, zero base borrow). 64M U32 (256 MB), 1M×128 FP16 (512 MB), 50k live mutations, 10 windows, bench pre-util 8%, 20 MATCH=YES. Commits 89e7567 (T1 WAL), b196c56 (T2 compactor), 2f42d01 (T3 crash/stress), 9b4f737 (bound 4×threshold); prior 78b01e7.
+- Tests exit 0: /tmp/tm11 ALL M11 WAL COMPACTION PASS — torn-tail 5k (replayed=5000 truncated=13 oracle match); compaction 10k LWW (applied 9514 deltas0 tier DEVICE); stress 50k (maxdelta=2151 checkpoint=50000 final_match; range 1513–5951, bound 8000=4×threshold); MERGE-VIEW MATCH sampled=391; regressions tght +8 / tvht / tm10 ALL PASS. /tmp/t1wal PASS replayed=5000 truncated=27 checkpoint_ok (RED baseline replayed=2500/truncated=90027); /tmp/tm11t2 PASS applied=9514 oracle_match borrows=0.
+- Bench exit 0: WAL SYNC 581,192 ops/s (50k, 86.0 ms); GROUP 2,369,792 ops/s (50k, 21.1 ms); REPLAY 22.5 ms replayed=50000 (/tmp likely tmpfs — caveat). OFF: SCAN 24.365→19.843 ms, VEC 32.226→26.102 MATCH=YES, final deltas=50000. ON: SCAN 3.209/2.713/2.661/2.658/2.663/2.949/2.691/2.704/2.670/2.689 ms flat; VEC 25.5–28.1 MATCH=YES; WRITE-ON per-window 6.987/5.006/6.091/5.171/3.960/4.871/5.649/5.590/5.605/5.590 ms per 5k (gated window pacing, not free-run); LEAK-ON quiescent=YES leak=0 n=67108864; finals deltas=0 checkpoint=50000 borrows=0 maxdelta=0.
+- Hardening (recorded): WAL mutex+fflush+checked writes+atomic mkstemp+rename+dir-fsync, magic verify, pending CRC; compactor OOB nrows filter + hold-checkpoint + re-inject return checks, error-path flight re-inject, tile-cap realloc, commit-before-truncate, n==0 guard; witnesses fail-loud atomics + merge-equality + tile asserts + quiescent leak.
+- Critics: code PARTIAL (all listed remainders then fixed; final tm11+bench green); security PASS-with-debt (F1/F3 fixed in batch; F2 recorded debt; F1 re-check done).
+- Remaining debt: engine fallback clear_deltas at compute_mock.cpp:3115 (F2, needs own spec); bench window pacing not free-run throughput; no TSan; L4 10M queued (Colab tools absent).
+- M12 QUEUED (Parquet/Arrow + HTTP + Python SDK). L4 10M still queued-blocked (colab-mcp absent); sub-5 ms claim UNVERIFIED; no L4 numbers invented.
+- Canonical: docs/METRICS_LEDGER.md §M11-WAL-P2200-64M; FINDINGS.md §16. No code changes in this docs append. No commit (separate step).

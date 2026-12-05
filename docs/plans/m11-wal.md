@@ -92,7 +92,7 @@ flowchart TD
 ## Decisions
 | id | decision | choice | Y-statement |
 |----|----------|--------|-------------|
-| D1 | WAL record shape | A — mandated `[len][crc32][payload]` format | Y: reusing the proven `cold_store.hpp` wire form avoids a fork and keeps replay/CRC battle-tested. |
+| D1 | WAL record shape | A — mandated `[len][crc32][payload]` format | Y: reusing the proven `cold_store.hpp` wire form avoids a fork and keeps replay/CRC battle-tested. format diverged (fixed-36B) because LSN-order + torn-tail scan needs fixed stride; CRC32 reused from cold_store.hpp:33 by pointer. |
 | D2 | Scatter fold scope | A — only when all three (base DEVICE, frozen present, tiles dirty) hold | Y: gating on all three skips the scatter when nothing is dirty, so we pay copy cost only when it is needed. |
 | D3 | Compaction trigger | A — spec-mandated freeze-swap | Y: freeze-swap gives readers a stable inflight snapshot, so compaction never blocks or races a live read. |
 

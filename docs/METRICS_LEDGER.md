@@ -148,3 +148,21 @@ b1c7dd7, 387853d, 52cdfd7, 3bcb057, 690da12, 004a18d, f25abde, 0d0ff2a, ed600ae,
 - **Remaining hardening (security review, non-blocking):** size_t mand/int8 sigs; CUDA_CHECK on M10 mallocs; dict 1M cap/checked cast; DevicePtr wrapper. L4 10M run queued (needs Colab).
 - **Critics:** code CLOSE (fix batch); security PASS-with-debt (0 traced exploits).
 - **Caveats:** shared-GPU variance (r8 contention exhibit); fused-10% fixed-cost floor (FP16 −6% vs FP32F); AND-INT8 history 0.50→1.00 was a scale-inversion bug artifact, not a regression; resident VRAM (pre-pinned, not end-to-end ingest); 1000 in-range mutations; single-card P2200 CC6.1. L4 10M UNVERIFIED — no L4 numbers invented.
+
+---
+
+## M11-WAL-P2200-64M — Durable HTAP: WAL + freeze-swap compactor (GPU-verified, Quadro P2200 CC6.1)
+
+- **HW/config:** Quadro P2200 CC6.1 5 GB sm_61, nvcc 12.4; 64M U32 `SCAN_N=67,108,864` (256 MB), 1M×128 FP16 vectors (512 MB), 50k live mutations, 10 windows (5k each); bench pre-util 8%, 20 MATCH=YES; commits 89e7567 (T1 WAL), b196c56 (T2 compactor), 2f42d01 (T3 crash/stress), 9b4f737 (bound 4×threshold); prior 78b01e7.
+- **Tests (exit 0):** `/tmp/tm11` ALL M11 WAL COMPACTION PASS — torn-tail 5k (replayed=5000 truncated=13 oracle match); compaction 10k LWW (applied 9514 deltas0 tier DEVICE); stress 50k (maxdelta=2151 checkpoint=50000 final_match; maxdelta range across runs 1513–5951, bound 8000 = 4×threshold); MERGE-VIEW MATCH sampled=391; regressions tght +8 / tvht / tm10 ALL PASS.
+- **T1/T2 harnesses:** `/tmp/t1wal` PASS replayed=5000 truncated=27 checkpoint_ok (RED baseline: replayed=2500 / truncated=90027); `/tmp/tm11t2` PASS applied=9514 oracle_match borrows=0.
+- **Bench (exit 0, pre-util 8%, 20 MATCH=YES):**
+  - WAL SYNC: **581,192 ops/s** (50k, 86.0 ms).
+  - GROUP: **2,369,792 ops/s** (50k, 21.1 ms).
+  - REPLAY: **22.5 ms** replayed=50000 (caveat: /tmp likely tmpfs — replay timing not disk-representative).
+- **OFF (compactor off, deltas ramp 5000→50000):** SCAN w0 **24.365 ms** → w9 **19.843 ms**; VEC **32.226 → 26.102 ms** MATCH=YES; final deltas=50000.
+- **ON (compactor on):** SCAN **3.209 / 2.713 / 2.661 / 2.658 / 2.663 / 2.949 / 2.691 / 2.704 / 2.670 / 2.689 ms** flat; VEC **25.5–28.1 ms** MATCH=YES; WRITE ON per-window **6.987 / 5.006 / 6.091 / 5.171 / 3.960 / 4.871 / 5.649 / 5.590 / 5.605 / 5.590 ms** per 5k (gated window pacing, not free-run rate); LEAK-ON quiescent=YES leak=0 n=67108864; finals deltas=0 checkpoint=50000 borrows=0 maxdelta=0.
+- **Hardening (recorded):** WAL mutex + fflush + checked writes + atomic mkstemp + rename + dir-fsync, magic verify, pending CRC; compactor OOB nrows filter + hold-checkpoint + re-inject return checks, error-path flight re-inject, tile-cap realloc, commit-before-truncate, n==0 guard; witnesses fail-loud atomics + merge-equality + tile asserts + quiescent leak.
+- **Critics:** code PARTIAL (all listed remainders then fixed; final tm11 + bench green); security PASS-with-debt (F1/F3 fixed in batch; F2 recorded debt; F1 re-check done).
+- **Remaining debt:** engine fallback `clear_deltas` at `compute_mock.cpp:3115` (F2, needs own spec); bench window pacing is not free-run throughput; no TSan; L4 10M queued (Colab tools absent).
+- **Caveats:** REPLAY 22.5 ms on /tmp likely tmpfs (not disk-representative); WRITE-ON per-window is gated window pacing, not free-run throughput; bench pre-util 8% (shared-GPU variance); resident VRAM (pre-pinned, not end-to-end ingest); 50k in-range mutations; single-card P2200 CC6.1; engine fallback clear_deltas (F2) recorded as debt. L4 10M UNVERIFIED — no L4 numbers invented.

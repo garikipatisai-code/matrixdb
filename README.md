@@ -74,6 +74,10 @@ P2200 1M x128 (512 MB vector + 4 MB U32 meta, 1000 deltas, K=10, 2 warmups, medi
 
 P2200 1M x128 (512 MB vector + 4 MB U32 meta, 1000 live mutations, K=10, 2 warmups, median/p99 x10): all M10 critic debts cleared — 1-pass fused FP16/INT8/M-AND (no temp buffer, mask+AND before load), DictString wired, non-vacuous borrows, MATCH+recall on every branch. Legacy FP32 speedup **15.84x / 39.71x / 222.39x** (100/50/10%); FP16 **23.52 / 8.12 / 2.56 ms**; INT8 **21.29 / 7.78 / 2.52 ms**; multi-col AND **3.34 / 3.09 / 3.06 ms** recall 1.00. Gates exit 0 (tm10/tght/tvht, sm_61). L4 10M queued (needs Colab) — sub-5 ms claim UNVERIFIED. Commit fcbe84c; prior fef401a. Canonical numbers: docs/METRICS_LEDGER.md §M10.1-P2200-1M.
 
+## M11 WAL + compactor (P2200 64M, 2026-12-05)
+
+Durable HTAP — fsync'd WAL (LSN replay, torn-tail truncate) + freeze-swap compactor (CUDA scatter fold, zero base borrow). P2200 CC6.1 sm_61 nvcc 12.4, 64M U32 (256 MB), 1M×128 FP16 (512 MB), 50k live mutations, 10 windows, bench pre-util 8%, 20 MATCH=YES. WAL SYNC **581k ops/s** (86.0 ms), GROUP **2.37M ops/s** (21.1 ms), REPLAY **22.5 ms** (/tmp tmpfs caveat). Compactor **ON** keeps scan flat **~2.66 ms** and deltas bounded **0** (checkpoint=50000, borrows=0) vs **OFF** scan ramp **19.8–24.4 ms** and 50000 un-folded deltas. Gates exit 0 (tm11 ALL M11 WAL COMPACTION PASS / tght +8 / tvht / tm10). Commits 89e7567, b196c56, 2f42d01, 9b4f737. Debt: engine fallback clear_deltas (compute_mock.cpp:3115, F2); window-paced not free-run; no TSan; L4 10M queued. Canonical numbers: docs/METRICS_LEDGER.md §M11-WAL-P2200-64M.
+
 ## 3-GPU scaling (T4 + L4 verified)
 
 Cross-GPU reproduction of the M7 DuckDB head-to-head and the M8 hybrid vector top-K, via the

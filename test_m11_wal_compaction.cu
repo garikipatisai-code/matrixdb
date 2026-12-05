@@ -17,6 +17,9 @@
 #include <cstdint>
 #include <cstdlib>
 #include <vector>
+#include <atomic>
+#include <thread>
+#include <chrono>
 
 static bool feq(float a, float b, float eps=1e-4f){ return std::fabs(a-b) <= eps; }
 
@@ -58,6 +61,7 @@ static void case1_torn_tail() {
             uint64_t row = static_cast<uint64_t>(std::rand()) % N;
             uint64_t val = static_cast<uint64_t>(BASE + k);
             uint64_t lsn = wal.append(/*col=*/1, row, val);
+            assert(lsn != 0); // fail-loud: append must return a valid LSN
             (void)lsn;
             col.append_delta(row, val);
             oracle[row] = static_cast<uint32_t>(val);
@@ -197,6 +201,7 @@ static void case2_compaction() {
         uint64_t row = static_cast<uint64_t>(std::rand()) % N;
         uint64_t val = static_cast<uint64_t>(BASE + k);
         uint64_t lsn = wal2.append(1, row, val);
+        assert(lsn != 0); // fail-loud: append must return a valid LSN
         col.append_delta(row, val);
         comp.note(lsn);
         comp.notify();
@@ -211,7 +216,7 @@ static void case2_compaction() {
     // Deterministic: compact_once loop until delta_count==0.
     int passes = 0;
     while (col.delta_count() > 0) {
-        Compactor::Result r = comp.compact_once(d_base);
+        Compactor::Result r = comp.compact_once(d_base, N);
         assert(r.ok);
         ++passes;
         assert(passes < 100); // safety
@@ -282,7 +287,7 @@ static void case2_compaction() {
 // CASE3: 3-thread stress — writer 50k GROUP_COMMIT + compactor(2000,50ms) + GPU reader.
 // Invariants: zero crashes, bounded deltas (<6000), exact final device==LWW oracle,
 // delta_count==0, checkpoint==50000, FP16 top-K exact. Stress IS the test (TSan oos).
-static void case3_stress() {
+static int case3_stress() {
     std::printf("CASE3: 3-thread stress writer50k+compactor+GPUreader\n");
     const size_t N = 200000;
     const char* wpath = "/tmp/m11s.log";
@@ -345,8 +350,9 @@ static void case3_stress() {
 
     std::atomic<size_t> maxdelta{0};
     auto bump = [&](size_t dc) { size_t p = maxdelta.load(); while (dc > p && !maxdelta.compare_exchange_weak(p, dc)) {} };
+    std::atomic<bool> wfail{false}; // fail-loud: any writer-side failure trips this
 
-    comp.start(d_base);
+    comp.start(d_base, N);
 
     std::thread writer([&] {
         std::srand(33);
@@ -354,18 +360,23 @@ static void case3_stress() {
             uint64_t row = static_cast<uint64_t>(std::rand()) % N;
             uint64_t val = static_cast<uint64_t>(BASE + k);
             uint64_t lsn = wal.append(1, row, val);
-            col.append_delta(row, val);
+            if (lsn == 0) { wfail.store(true, std::memory_order_relaxed); return; }
+            if (!col.append_delta(row, val)) {
+                comp.compact_once(d_base, N);
+                if (!col.append_delta(row, val)) { wfail.store(true, std::memory_order_relaxed); return; }
+            }
             comp.note(lsn);
             comp.notify();
             oracle[row] = static_cast<uint32_t>(val);
-            if ((k + 1) % 500 == 0) wal.commit();
+            if ((k + 1) % 500 == 0) { if (!wal.commit()) { wfail.store(true, std::memory_order_relaxed); return; } }
             bump(col.delta_count());
         }
-        wal.commit();
+        if (!wal.commit()) { wfail.store(true, std::memory_order_relaxed); return; }
     });
 
     std::thread reader([&] {
         std::vector<VectorTopKHit> out(cand);
+        bool tile_checked = false;
         for (int it = 0; it < 40; ++it) {
             uint32_t s0 = 0;
             cudaMemcpy(&s0, d_base, sizeof(uint32_t), cudaMemcpyDeviceToHost); // device readback sample
@@ -373,6 +384,16 @@ static void case3_stress() {
             Compactor::View v = comp.snapshot_view(); // merge sanity (flight+active)
             for (const auto& d : v.flight) assert(d.key < N);
             for (const auto& d : v.active) assert(d.key < N);
+            // Tile-bitmap witness: after the first compaction the bitmap is non-empty and a
+            // folded row's tile reads back set via m11_tile_test.
+            if (!tile_checked && comp.checkpoint_lsn() > 0) {
+                std::vector<uint8_t> bm = comp.tile_bitmap();
+                assert(!bm.empty());
+                bool any = false;
+                for (size_t r = 0; r < N && !any; r += 512) any = m11_tile_test(bm, r);
+                assert(any);
+                tile_checked = true;
+            }
             bump(col.delta_count());
             if (it % 5 == 0) assert_topk(gpu_topk(out), cpu_ref, "CASE3-FP16-iter");
         }
@@ -380,12 +401,27 @@ static void case3_stress() {
 
     writer.join();
     reader.join();
+    if (wfail.load(std::memory_order_relaxed)) { std::printf("CASE3 WRITER FAIL\n"); return 1; }
+
+    // Post-join merge-equality witness (race-free): writer is done, so the LWW oracle is
+    // stable. Fold base (device readback) + flight + active over sampled rows and assert
+    // equality against the oracle. This replaces the in-reader assert that raced the writer.
+    {
+        Compactor::View v = comp.snapshot_view();
+        std::vector<uint32_t> brow(N);
+        cudaMemcpy(brow.data(), d_base, N * sizeof(uint32_t), cudaMemcpyDeviceToHost);
+        for (const auto& d : v.flight) brow[d.key] = static_cast<uint32_t>(d.value);
+        for (const auto& d : v.active) brow[d.key] = static_cast<uint32_t>(d.value);
+        size_t sampled = 0;
+        for (size_t r = 0; r < N; r += 512) { assert(brow[r] == oracle[r]); ++sampled; }
+        std::printf("M11-MERGE-VIEW MATCH sampled=%zu\n", sampled);
+    }
     comp.stop();
 
     // Flush remainder single-threaded (worker joined).
     int passes = 0;
     while (col.delta_count() > 0) {
-        Compactor::Result r = comp.compact_once(d_base);
+        Compactor::Result r = comp.compact_once(d_base, N);
         assert(r.ok);
         ++passes; assert(passes < 100000);
     }
@@ -396,8 +432,9 @@ static void case3_stress() {
     // forces one more non-empty pass; noted_max_ is already WRITES after join, so the
     // device stays exact and checkpoint lands on WRITES.
     if (comp.checkpoint_lsn() != WRITES) {
+        // TEST-ONLY drain nudge (prod engine path compute_mock.cpp:3097-3122 unaffected)
         col.append_delta(0, oracle[0]);
-        Compactor::Result r = comp.compact_once(d_base);
+        Compactor::Result r = comp.compact_once(d_base, N);
         assert(r.ok);
     }
     assert(comp.checkpoint_lsn() == WRITES);
@@ -420,12 +457,13 @@ static void case3_stress() {
     assert(md < 8000); // bounded: threshold 2000 + in-flight + writer burst
     std::printf("M11-T3-STRESS PASS final_match deltas_bounded maxdelta=%zu checkpoint=%llu\n",
                 md, (unsigned long long)WRITES);
+    return 0;
 }
 
 int main() {
     case1_torn_tail();
     case2_compaction();
-    case3_stress();
+    if (case3_stress()) return 1;
     std::printf("ALL M11 WAL COMPACTION PASS\n");
     return 0;
 }

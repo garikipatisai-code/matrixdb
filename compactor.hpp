@@ -46,6 +46,7 @@ public:
         bool ok = true;
         std::string error;
         size_t applied = 0;      // unique keys scattered this pass
+        size_t oob_kept = 0;     // out-of-range keys kept as deltas (not scattered)
         uint64_t checkpoint = 0; // lsn now covered by the base
     };
     // Consistent reader view. Merge order: base -> flight -> active (LWW). Re-applying
@@ -81,7 +82,8 @@ public:
     }
 
     // Freeze-swap one compaction pass. d_base_dev: device u32 base (row-indexed).
-    Result compact_once(uint32_t* d_base_dev) {
+    // nrows: base row count; folded keys >= nrows are kept as sparse deltas (no OOB scatter).
+    Result compact_once(uint32_t* d_base_dev, size_t nrows) {
         std::lock_guard<std::mutex> cm(compact_mu_); // serialize the whole swap
 
         std::vector<ColumnDelta> flight;
@@ -95,7 +97,7 @@ public:
         if (flight.empty()) {
             std::lock_guard<std::mutex> g(mu_);
             in_flight_.clear();
-            return Result{true, "", 0, checkpoint_lsn_};
+            return Result{true, "", 0, 0, checkpoint_lsn_};
         }
 
         // (3) Host-side keep-last fold: iterate in order, map[k]=v (last wins).
@@ -106,29 +108,43 @@ public:
         std::vector<uint64_t> hv;
         hk.reserve(last.size());
         hv.reserve(last.size());
-        for (const auto& kv : last) { hk.push_back(kv.first); hv.push_back(kv.second); }
+        size_t oob_kept = 0;
+        for (const auto& kv : last) {
+            if (kv.first >= nrows) {          // OOB: keep as sparse delta (matches tiered_column keep-OOB-as-delta)
+                if (!col_.append_delta(kv.first, kv.second)) return Result{false, "delta cap full on re-inject", 0, oob_kept, checkpoint_lsn_};
+                ++oob_kept;
+                continue;
+            }
+            hk.push_back(kv.first); hv.push_back(kv.second);
+        }
         const size_t n = hk.size();
 
-        // (4) Upload + scatter (outside mu_).
-        uint64_t* dk = nullptr;
-        uint64_t* dv = nullptr;
-        cudaError_t e = cudaMalloc(reinterpret_cast<void**>(&dk), n * sizeof(uint64_t));
-        if (e == cudaSuccess) e = cudaMalloc(reinterpret_cast<void**>(&dv), n * sizeof(uint64_t));
-        if (e == cudaSuccess)
-            e = cudaMemcpy(dk, hk.data(), n * sizeof(uint64_t), cudaMemcpyHostToDevice);
-        if (e == cudaSuccess)
-            e = cudaMemcpy(dv, hv.data(), n * sizeof(uint64_t), cudaMemcpyHostToDevice);
-        if (e == cudaSuccess) {
-            matrix_scatter_lww_u32<<<(n + 255) / 256, 256>>>(d_base_dev, dk, dv, n);
-            e = cudaGetLastError();
-        }
-        if (e == cudaSuccess) e = cudaDeviceSynchronize();
-        if (dk) cudaFree(dk);
-        if (dv) cudaFree(dv);
-        if (e != cudaSuccess) {
-            std::lock_guard<std::mutex> g(mu_);
-            in_flight_.clear();
-            return Result{false, cudaGetErrorString(e), 0, checkpoint_lsn_};
+        // (4) Upload + scatter (outside mu_). Skipped entirely when n==0 (all rows
+        // OOB): no cudaMalloc(0)/H2D/launch — the OOB guard below handles that case.
+        if (n > 0) {
+            uint64_t* dk = nullptr;
+            uint64_t* dv = nullptr;
+            cudaError_t e = cudaMalloc(reinterpret_cast<void**>(&dk), n * sizeof(uint64_t));
+            if (e == cudaSuccess) e = cudaMalloc(reinterpret_cast<void**>(&dv), n * sizeof(uint64_t));
+            if (e == cudaSuccess)
+                e = cudaMemcpy(dk, hk.data(), n * sizeof(uint64_t), cudaMemcpyHostToDevice);
+            if (e == cudaSuccess)
+                e = cudaMemcpy(dv, hv.data(), n * sizeof(uint64_t), cudaMemcpyHostToDevice);
+            if (e == cudaSuccess) {
+                matrix_scatter_lww_u32<<<(n + 255) / 256, 256>>>(d_base_dev, dk, dv, n);
+                e = cudaGetLastError();
+            }
+            if (e == cudaSuccess) e = cudaDeviceSynchronize();
+            if (dk) cudaFree(dk);
+            if (dv) cudaFree(dv);
+            if (e != cudaSuccess) {
+                // M-4: re-inject the extracted flight as deltas before clearing; no
+                // checkpoint advance, no truncate. Re-applying is LWW-idempotent.
+                for (const auto& d : flight) { if (!col_.append_delta(d.key, d.value)) return Result{false, "delta cap full on re-inject", 0, oob_kept, checkpoint_lsn_}; }
+                std::lock_guard<std::mutex> g(mu_);
+                in_flight_.clear();
+                return Result{false, cudaGetErrorString(e), 0, 0, checkpoint_lsn_};
+            }
         }
 
         // (5) Tile update under mu_ (mu_ -> delta_mu_): set scattered tiles, then clear
@@ -143,8 +159,19 @@ public:
                 size_t t = static_cast<size_t>(k >> 10);
                 if (!active_tiles.count(t)) m11_tile_clear(tile_bm_, t << 10);
             }
-            sync_tile_device_locked(); // lazy cudaMalloc + H2D mirror
+            if (!sync_tile_device_locked()) { // lazy cudaMalloc(realloc-on-grow) + H2D
+                for (const auto& d : flight) { if (!col_.append_delta(d.key, d.value)) return Result{false, "delta cap full on re-inject", 0, oob_kept, checkpoint_lsn_}; } // M-4 re-inject
+                in_flight_.clear();
+                return Result{false, "tile device sync failed", 0, 0, checkpoint_lsn_};
+            }
             in_flight_.clear();
+        }
+
+        // OOB rows = caller contract violation (row >= nrows), retained as deltas
+        // above (memory-safe). HOLD the checkpoint and skip truncate so a crash replays
+        // the WAL (crash-safe), and fail loudly.
+        if (oob_kept > 0) {
+            return Result{false, "OOB rows retained; checkpoint held", n, oob_kept, checkpoint_lsn_};
         }
 
         // (6) Checkpoint + WAL truncate (null WAL -> skip truncate).
@@ -152,8 +179,12 @@ public:
             std::lock_guard<std::mutex> g(mu_);
             checkpoint_lsn_ = noted;
         }
-        if (wal_ && n > 0) wal_->truncate_checkpoint(noted);
-        return Result{true, "", n, noted};
+        if (wal_ && n > 0) {
+            if (!wal_->commit())  // B-3: commit (fsync) BEFORE truncate; no truncate on failure
+                return Result{false, "wal commit failed", n, oob_kept, checkpoint_lsn_};
+            wal_->truncate_checkpoint(noted);
+        }
+        return Result{true, "", n, oob_kept, noted};
     }
 
     // Consistent reader view (mu_ -> delta_mu_).
@@ -166,8 +197,9 @@ public:
     }
 
     // Spawn the background worker. d_base_dev is the device u32 base it compacts into.
-    void start(uint32_t* d_base_dev) {
+    void start(uint32_t* d_base_dev, size_t nrows) {
         d_base_dev_ = d_base_dev;
+        nrows_ = nrows;
         bool expected = false;
         if (!started_.compare_exchange_strong(expected, true)) return;
         worker_ = std::thread([this] {
@@ -182,7 +214,7 @@ public:
                 notified_ = false;
                 lk.unlock();
                 try {
-                    compact_once(d_base_dev_);
+                    compact_once(d_base_dev_, nrows_);
                 } catch (const std::exception& ex) {
                     std::lock_guard<std::mutex> g(mu_);
                     last_error_ = ex.what();
@@ -221,14 +253,18 @@ public:
     }
 
 private:
-    // mu_ held. Lazy cudaMalloc of the device tile mirror on first non-empty bitmap.
-    void sync_tile_device_locked() {
-        if (!d_tile_bm_) {
-            if (tile_bm_.empty()) return;
-            cudaMalloc(reinterpret_cast<void**>(&d_tile_bm_), tile_bm_.size());
+    // mu_ held. Lazy cudaMalloc of the device tile mirror; realloc when the host
+    // bitmap grows past device capacity (M-5). Returns false on CUDA error.
+    bool sync_tile_device_locked() {
+        if (tile_bm_.empty()) return true;
+        if (tile_bm_.size() > d_tile_cap_) {
+            if (d_tile_bm_) { cudaFree(d_tile_bm_); d_tile_bm_ = nullptr; }
+            cudaError_t e = cudaMalloc(reinterpret_cast<void**>(&d_tile_bm_), tile_bm_.size());
+            if (e != cudaSuccess) { d_tile_bm_ = nullptr; return false; }
+            d_tile_cap_ = tile_bm_.size();
         }
-        if (!tile_bm_.empty())
-            cudaMemcpy(d_tile_bm_, tile_bm_.data(), tile_bm_.size(), cudaMemcpyHostToDevice);
+        cudaError_t e = cudaMemcpy(d_tile_bm_, tile_bm_.data(), tile_bm_.size(), cudaMemcpyHostToDevice);
+        return e == cudaSuccess;
     }
 
     TieredColumn& col_;
@@ -247,7 +283,9 @@ private:
     std::vector<ColumnDelta> in_flight_; // guarded by mu_
     std::vector<uint8_t> tile_bm_;       // guarded by mu_ (1-bit-per-1024 rows)
     uint8_t* d_tile_bm_ = nullptr;       // device mirror (lazy)
+    size_t d_tile_cap_ = 0;
     std::string last_error_;             // guarded by mu_
     uint32_t* d_base_dev_ = nullptr;     // set by start()
+    size_t nrows_ = 0;
     std::thread worker_;
 };
