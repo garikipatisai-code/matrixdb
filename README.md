@@ -34,6 +34,18 @@ bandwidth — far past what the CPU can stream. MatrixDB routes each workload to
 (64 MB resident `uint32` column, filter-count. Standalone vs end-to-end differ because each
 integrated scan still pays per-scan launch/copy/sync overhead — see *Known limits*.)
 
+## Benchmark vs DuckDB (Real-Time HTAP)
+
+Head-to-head on a ThinkStation P330 (12-thread CPU, Quadro P2200 CC6.1, nvcc 12.4) vs DuckDB 2.0.1 in-memory (`threads=12`), N=64M `U32` (256 MB value + 256 MB group key), 1000 live deltas (500 overwrites + 500 appends), 2 warmups, median/p99 x10, **exact parity PASS**, **zero-borrow** delta merge (`cold_borrows=0`, no HOST migrate).
+
+| Workload | DuckDB total (med/p99) | MatrixDB total (med/p99) | Speedup |
+|---|---:|---:|---:|
+| W1 read-only scan | 81.203 / 82.523 ms (3.15 GB/s) | 3.090 / 3.114 ms (82.85 GB/s) | **26.28x** |
+| W2 live HTAP (write+scan) | 95.985 / 103.115 ms | 3.014 / 3.022 ms | **31.85x** |
+| W3 live HTAP GROUP BY (64) | 103.247 / 106.458 ms | 5.338 / 7.219 ms | **19.34x** |
+
+Parity (exact): W1 `sum=103079217135330829 cnt=32000000`; W2 `sum=103080032118792597 cnt=32000253`; W3 `group_total=137440040407833434`. Repro: `python3 -m venv /tmp/opencode/m7venv && /tmp/opencode/m7venv/bin/pip install duckdb && nvcc -O3 -std=c++17 -arch=sm_61 -DMATRIX_USE_CUDA bench_htap_duckdb.cu -o /tmp/opencode/bench_htap_duckdb && python3 bench_vs_duckdb.py` (`--smoke` for 1M quick). Caveats: resident VRAM, U32 scope (I64/F64 scalar done, typed grouped ERR-open), DuckDB in-mem warm fair, P0 clocks, single-card P2200.
+
 ## What it does now
 
 A real analytical engine, not just a count-scan demo — the CPU surface is feature-complete and the

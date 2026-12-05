@@ -359,3 +359,26 @@ the durable part.*
 - **Verification:** `test_gpu_catalog` ALL PASS (TGC_EXIT:0), `test_gpu_catalog_grouped` ALL PASS (TGCG_EXIT:0), `test_gpu_htap_sync` ALL PASS (TGH_EXIT:0).
 - **Correction (2026-12-05, warm-P0 clean, P8/Ollama contention ruled out):** the "NOW" 2.913 ms / 92.14 GB/s / 3.62x above was captured with P8 idle + Ollama `llama-server` x3 contention (not a regression). Clean warm-P0 (3 back-to-back runs, same build `nvcc -O3 -std=c++17 -arch=sm_61 -DMATRIX_USE_CUDA bench_gpu_roofline.cu -o bench_gpu_roofline`): Run1 HOST 9.082 ms / 29.56 GB/s vs DEVICE 2.064 ms / 130.04 GB/s = 4.40x; Run2 HOST 9.101 ms / 29.50 GB/s vs DEVICE 1.946 ms / 137.93 GB/s = 4.68x; Run3 HOST 9.100 ms / 29.50 GB/s vs DEVICE 1.745 ms / 153.87 GB/s = 5.22x (97.4% of 157.94 GB/s ceiling, <3% HTAP overhead, MATCH). Warm-up fix applied in `--htap-bench` (2 untimed full e2e device iterations + 1 untimed host pass) to avoid P8->P0 ramp distortion.
 - **Open:** typed grouped ERR-open; host bind/drain; close run_tests timeout/SAN.
+
+## 11. 2026-12-05 M7 Step2 DuckDB vs MatrixDB HTAP (GPU-verified, Quadro P2200 CC6.1)
+
+- **What:** Head-to-head benchmark (`bench_vs_duckdb.py` + `bench_htap_duckdb.cu`) of MatrixDB (GPU-resident, zero-borrow HTAP delta merge) vs DuckDB 2.0.1 in-memory (threads=12) on the same 64M-row U32 workload. 3 workloads: W1 read-only scan (`SUM/COUNT WHERE val > THRESH`), W2 live HTAP (1000 mutations: 500 overwrites + 500 appends, then fresh scan; reports write + scan + total), W3 live HTAP grouped (1000 mutations, `SUM(val) GROUP BY gkey` over 64 groups, zero-borrow). 2 warmups, median/p99 over 10 runs. Parity = exact numeric match.
+- **Hardware / config:** ThinkStation P330, 12-thread CPU, Quadro P2200 (CC 6.1), nvcc 12.4, DuckDB 2.0.1 in-memory `threads=12`, N=64M `U32` (256 MB value column + 256 MB `gkey` for GROUP BY), deltas 1000 (500+500). P0 clocks.
+- **Results (median / p99, ms; scan GB/s = value bytes scanned):**
+
+| Workload | DuckDB write | MatrixDB write | DuckDB scan (GB/s) | MatrixDB scan (GB/s) | DuckDB total | MatrixDB total | Speedup (total) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| W1 RO scan | — | — | 81.203 / 82.523 (3.15) | 3.090 / 3.114 (82.85) | 81.203 / 82.523 | 3.090 / 3.114 | **26.28x** |
+| W2 HTAP write+scan | 13.788 / 20.932 | 0.020 / 0.020 (write 689.40x) | 82.270 / 84.611 (3.11) | 2.994 / 3.002 (85.50, scan 27.48x) | 95.985 / 103.115 | 3.014 / 3.022 | **31.85x** |
+| W3 HTAP GROUP BY | 18.363 / 21.138 | 0.019 / 0.110 (write 966.47x) | 85.269 / 86.626 (6.00, 2-col) | 5.319 / 7.200 (96.26, scan 16.03x) | 103.247 / 106.458 | 5.338 / 7.219 | **19.34x** |
+
+- **Parity (exact):** W1 sum=103079217135330829 cnt=32000000; W2 sum=103080032118792597 cnt=32000253; W3 group_total=137440040407833434 (64 groups). All PASS.
+- **Zero-borrow confirmed:** `zero_borrow=true`, `cold_borrows=0`, `host_migrate=false`, `base_on_device=true` (live deltas merged on scan without HOST migrate).
+- **Repro:**
+  ```sh
+  python3 -m venv /tmp/opencode/m7venv && /tmp/opencode/m7venv/bin/pip install duckdb
+  nvcc -O3 -std=c++17 -arch=sm_61 -DMATRIX_USE_CUDA bench_htap_duckdb.cu -o /tmp/opencode/bench_htap_duckdb
+  python3 bench_vs_duckdb.py                # full 64M, 2 warmups, 10 runs
+  python3 bench_vs_duckdb.py --smoke        # 1M quick sanity
+  ```
+- **Caveats:** resident VRAM (data pre-loaded on device; not an end-to-end ingest-to-query claim), U32 scope only (I64/F64 scalar zero-borrow done, typed grouped ERR-open per M6), DuckDB in-memory warm threads=12 (fair warm comparison), P0 clocks, single-card P2200. Speedup reflects GPU-resident scan + zero-borrow delta merge vs DuckDB's CPU scan; not a general SQL/transaction claim.
