@@ -166,6 +166,27 @@ inline MatrixAggOp matrix_get_scan_agg_op(const DatabaseQuery& q) {
     return static_cast<MatrixAggOp>(*reinterpret_cast<const uint32_t*>(q.payload + 16));
 }
 
+// HTAP dirty-tile bitmap: 1 bit per 1024-row tile. Bit set => tile contains >=1 overridden row.
+// 67M rows => 65430 tiles => ~8KB. Used to skip exclusion checks on clean tiles (>99%).
+constexpr size_t MATRIX_HTAP_TILE_ROWS = 1024;
+inline size_t matrix_htap_bitmap_bytes(size_t n_rows) {
+    const size_t tiles = (n_rows + MATRIX_HTAP_TILE_ROWS - 1) / MATRIX_HTAP_TILE_ROWS;
+    return (tiles + 7) / 8;
+}
+inline void matrix_htap_build_bitmap(const uint32_t* excl, size_t excl_n, size_t n_rows, uint8_t* bm) {
+    const size_t bytes = matrix_htap_bitmap_bytes(n_rows);
+    std::memset(bm, 0, bytes);
+    for (size_t i = 0; i < excl_n; ++i) {
+        const uint32_t idx = excl[i];
+        if ((size_t)idx >= n_rows) continue;
+        const size_t tile = (size_t)idx / MATRIX_HTAP_TILE_ROWS;
+        bm[tile >> 3] |= static_cast<uint8_t>(1u << (tile & 7));
+    }
+}
+inline bool matrix_htap_tile_dirty(const uint8_t* bm, size_t tile) {
+    return ((bm[tile >> 3] >> (tile & 7)) & 1u) != 0;
+}
+
 // Filtered reduction over a uint32 column: reduce the values matching the predicate
 // (value > threshold) by `op`. One tight loop per op (dispatch OUTSIDE the loop, so the COUNT
 // loop stays exactly as fast as the original scan). Empty match-set sentinels: COUNT/SUM -> 0,

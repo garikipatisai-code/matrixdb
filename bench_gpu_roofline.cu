@@ -103,13 +103,41 @@ __device__ __forceinline__ bool htap_excluded_dev(uint32_t idx, const uint32_t* 
     }
     return false;
 }
+__device__ __forceinline__ bool htap_tile_dirty_dev(const uint8_t* bm, size_t tile) {
+    return bm && (((bm[tile >> 3] >> (tile & 7)) & 1u) != 0);
+}
 
 __global__ void k_sum_excl(const uint32_t* __restrict__ data, size_t n,
                            const uint32_t* __restrict__ excl, size_t excl_n,
+                           const uint8_t* __restrict__ tile_bm,
                            unsigned long long* out) {
     unsigned long long s = 0;
-    for (size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) {
-        if (!htap_excluded_dev((uint32_t)i, excl, excl_n)) s += data[i];
+    const size_t stride = (size_t)gridDim.x * blockDim.x;
+    if (!tile_bm) {
+        for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) {
+            if (!htap_excluded_dev((uint32_t)i, excl, excl_n)) s += data[i];
+        }
+    } else {
+        const size_t n4 = n / 4;
+        for (size_t j = (size_t)blockIdx.x * blockDim.x + threadIdx.x; j < n4; j += stride) {
+            const size_t i = j * 4;
+            const size_t tile = i / 1024;
+            if (!htap_tile_dirty_dev(tile_bm, tile)) {
+                const uint4 v4 = *reinterpret_cast<const uint4*>(data + i);
+                s += (unsigned long long)v4.x + v4.y + v4.z + v4.w; // clean tile: fast unbranched uint4
+            } else {
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    const size_t idx = i + (size_t)k;
+                    if (!htap_excluded_dev((uint32_t)idx, excl, excl_n)) s += data[idx];
+                }
+            }
+        }
+        for (size_t i = n4 * 4 + (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) {
+            const size_t tile = i / 1024;
+            if (!htap_tile_dirty_dev(tile_bm, tile)) s += data[i];
+            else if (!htap_excluded_dev((uint32_t)i, excl, excl_n)) s += data[i];
+        }
     }
     atomicAdd(out, s);
 }
@@ -124,6 +152,19 @@ static bool host_excluded(uint32_t idx, const uint32_t* excl, size_t excl_n) {
         if (v < idx) lo = mid + 1; else hi = mid;
     }
     return false;
+}
+
+static inline size_t htap_bm_bytes(size_t n) { return ((n + 1023) / 1024 + 7) / 8; }
+static inline void htap_build_bitmap(const uint32_t* excl, size_t excl_n, size_t n, uint8_t* bm) {
+    std::memset(bm, 0, htap_bm_bytes(n));
+    for (size_t i = 0; i < excl_n; ++i) {
+        const uint32_t idx = excl[i]; if ((size_t)idx >= n) continue;
+        const size_t tile = (size_t)idx / 1024;
+        bm[tile >> 3] |= (uint8_t)(1u << (tile & 7));
+    }
+}
+static inline bool htap_tile_dirty_host(const uint8_t* bm, size_t tile) {
+    return ((bm[tile >> 3] >> (tile & 7)) & 1u) != 0;
 }
 
 struct HtapDelta { uint32_t idx; uint32_t value; bool is_append; };
@@ -186,27 +227,38 @@ static int run_htap_bench() {
     unsigned long long delta_fold_sum = 0;
     for (size_t i = 0; i < deltas.size(); ++i) delta_fold_sum += deltas[i].value;
 
-    // ---- HOST: 12-thread (hardware_concurrency) scan+merge (end-to-end: sort+scan+merge) ----
+    // ---- HOST: 12-thread (hardware_concurrency) scan+merge (end-to-end: sort+bitmap+scan+merge) ----
     unsigned hc = std::thread::hardware_concurrency();
     if (hc == 0) hc = 1;
     const unsigned T = hc;
-    const size_t chunk = (N + (size_t)T - 1) / (size_t)T;
-    auto host_scan_merge_once = [&](const std::vector<uint32_t>& excl_in) -> unsigned long long {
+    auto host_scan_merge_once = [&](const std::vector<uint32_t>& excl_in, const uint8_t* bm) -> unsigned long long {
         std::vector<unsigned long long> partials(T, 0);
         std::vector<std::thread> threads;
         threads.reserve(T);
         const uint32_t* ex = excl_in.empty() ? nullptr : excl_in.data();
         const size_t exn = excl_in.size();
+        const size_t n_tiles = (N + 1023) / 1024;
+        const size_t tile_chunk = (n_tiles + (size_t)T - 1) / (size_t)T;
         for (unsigned t = 0; t < T; ++t) {
-            const size_t begin = (size_t)t * chunk;
-            if (begin >= N) break;
-            const size_t end = std::min(N, begin + chunk);
-            threads.emplace_back([&, begin, end, t, ex, exn]() {
+            const size_t tile_begin = (size_t)t * tile_chunk;
+            if (tile_begin >= n_tiles) break;
+            const size_t tile_end = std::min(n_tiles, tile_begin + tile_chunk);
+            threads.emplace_back([&, tile_begin, tile_end, t, ex, exn, bm]() {
                 unsigned long long s = 0;
                 const uint32_t* basep = h.data();
-                for (size_t i = begin; i < end; ++i) {
-                    // exclusion pattern: skip base rows overridden by deltas
-                    if (!host_excluded((uint32_t)i, ex, exn)) s += basep[i];
+                for (size_t ti = tile_begin; ti < tile_end; ++ti) {
+                    const size_t begin = ti * 1024;
+                    const size_t end = std::min(N, begin + 1024);
+                    const bool dirty = bm && htap_tile_dirty_host(bm, ti);
+                    if (!dirty) {
+                        // clean tile: fast contiguous sum, no exclusion check (SIMD-friendly)
+                        for (size_t i = begin; i < end; ++i) s += basep[i];
+                    } else {
+                        // dirty tile: per-row exclusion check
+                        for (size_t i = begin; i < end; ++i) {
+                            if (!host_excluded((uint32_t)i, ex, exn)) s += basep[i];
+                        }
+                    }
                 }
                 partials[t] = s;
             });
@@ -219,30 +271,39 @@ static int run_htap_bench() {
     };
 
     const int iters = 10;
-    // End-to-end HOST: sort excl + scan+merge
+    // End-to-end HOST: sort excl + build bitmap + scan+merge
     volatile unsigned long long host_sink = 0;
     auto t0 = std::chrono::steady_clock::now();
     for (int i = 0; i < iters; ++i) {
         std::vector<uint32_t> ex = excl; // includes sort cost baseline (already sorted, but represents pipeline)
         std::sort(ex.begin(), ex.end());
-        host_sink = host_scan_merge_once(ex);
+        std::vector<uint8_t> bm(htap_bm_bytes(N), 0);
+        htap_build_bitmap(ex.data(), ex.size(), N, bm.data());
+        host_sink = host_scan_merge_once(ex, bm.data());
     }
     auto t1 = std::chrono::steady_clock::now();
     const double host_ms = std::chrono::duration<double, std::milli>(t1 - t0).count() / iters;
     const unsigned long long host_result = (unsigned long long)host_sink;
 
-    // ---- DEVICE: GPU scan with exclusion + zero-borrow delta fold (end-to-end: sort+upload+kernel+fold) ----
+    // ---- DEVICE: GPU scan with tile bitmap + exclusion + zero-borrow delta fold (end-to-end: sort+bitmap+upload+kernel+fold) ----
     uint32_t* d = nullptr; CK(cudaMalloc(&d, N * 4));
     uint32_t* d_excl = nullptr;
     if (excl_n > 0) { CK(cudaMalloc(&d_excl, excl_n * 4)); } // guard: empty excl_n==0 => nullptr
+    uint8_t* d_bm = nullptr;
+    const size_t bm_bytes = htap_bm_bytes(N);
+    CK(cudaMalloc(&d_bm, bm_bytes));
     unsigned long long* d_out = nullptr; CK(cudaMalloc(&d_out, 8));
     CK(cudaMemcpy(d, h.data(), N * 4, cudaMemcpyHostToDevice));
     if (d_excl) CK(cudaMemcpy(d_excl, excl.data(), excl_n * 4, cudaMemcpyHostToDevice));
+    {
+        std::vector<uint8_t> bm0(bm_bytes, 0); htap_build_bitmap(excl.data(), excl.size(), N, bm0.data());
+        CK(cudaMemcpy(d_bm, bm0.data(), bm_bytes, cudaMemcpyHostToDevice));
+    }
 
     const int TPB = 256, BLK = 4096;
     // warmup
     CK(cudaMemset(d_out, 0, 8));
-    k_sum_excl<<<BLK, TPB>>>(d, N, (excl_n==0?nullptr:d_excl), excl_n, d_out);
+    k_sum_excl<<<BLK, TPB>>>(d, N, (excl_n==0?nullptr:d_excl), excl_n, d_bm, d_out);
     CK(cudaGetLastError()); CK(cudaDeviceSynchronize());
 
     auto t2 = std::chrono::steady_clock::now();
@@ -250,9 +311,12 @@ static int run_htap_bench() {
     for (int i = 0; i < iters; ++i) {
         std::vector<uint32_t> ex = excl;
         std::sort(ex.begin(), ex.end()); // end-to-end includes sort
+        std::vector<uint8_t> bm(bm_bytes, 0);
+        htap_build_bitmap(ex.data(), ex.size(), N, bm.data()); // build bitmap
         if (d_excl && !ex.empty()) CK(cudaMemcpy(d_excl, ex.data(), ex.size() * 4, cudaMemcpyHostToDevice)); // upload excl
+        CK(cudaMemcpy(d_bm, bm.data(), bm_bytes, cudaMemcpyHostToDevice)); // upload bitmap (~8KB)
         CK(cudaMemset(d_out, 0, 8));
-        k_sum_excl<<<BLK, TPB>>>(d, N, (ex.empty() ? nullptr : d_excl), ex.size(), d_out); // guard empty
+        k_sum_excl<<<BLK, TPB>>>(d, N, (ex.empty() ? nullptr : d_excl), ex.size(), d_bm, d_out); // guard empty
         CK(cudaGetLastError());
         CK(cudaDeviceSynchronize());
         unsigned long long gpu_base_sum = 0;
@@ -267,11 +331,12 @@ static int run_htap_bench() {
     const double host_gbps = bytes / 1e9 / (host_ms / 1e3);
     const double gpu_gbps = bytes / 1e9 / (gpu_total_ms / 1e3);
     const double speedup = host_ms / gpu_total_ms;
-    std::printf("\n=== HTAP BENCH (M5 Step3) ===\n");
+    std::printf("\n=== HTAP BENCH (M6 Step2 dirty-tile) ===\n");
     std::printf("threads(host): %u\n", T);
     std::printf("base: %zu u32 (%.1f MB), deltas: %d (overwrites=%d, appends=%d), excl=%zu\n",
                 N, bytes / 1e6, kDeltas, kOverwrites, kAppends, excl_n);
-    std::printf("timing: END-TO-END (host: sort+scan+merge; device: sort+upload+kernel+fold)\n");
+    std::printf("tile bitmap: %zu bytes (%zu tiles, 1024 rows/tile)\n", bm_bytes, (N + 1023) / 1024);
+    std::printf("timing: END-TO-END (host: sort+bitmap+scan+merge; device: sort+bitmap+upload+kernel+fold)\n");
     std::printf("NOTE: dense excl_n==N case not benchmarked (sparse 1000-delta case shown); excl_n==0 passes nullptr.\n");
     std::printf("%-32s %10s %10s %10s\n", "path", "ms", "GB/s", "result");
     std::printf("%-32s %10.3f %10.2f %10llu\n", "HOST MT scan+merge (e2e)", host_ms, host_gbps, (unsigned long long)host_result);
@@ -281,7 +346,7 @@ static int run_htap_bench() {
     std::printf("correctness: %s\n", (host_result == device_result) ? "MATCH" : "MISMATCH");
     std::printf("=== END HTAP BENCH ===\n");
 
-    if (d) cudaFree(d); if (d_excl) cudaFree(d_excl); if (d_out) cudaFree(d_out);
+    if (d) cudaFree(d); if (d_excl) cudaFree(d_excl); if (d_bm) cudaFree(d_bm); if (d_out) cudaFree(d_out);
     return (host_result == device_result) ? 0 : 2;
 }
 

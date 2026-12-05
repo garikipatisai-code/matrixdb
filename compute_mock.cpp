@@ -87,7 +87,7 @@ inline std::vector<std::string> matrixparse_tokenize(const std::string& s) {
 // GPU-3: defined in compute_cuda.cuh (included after this file in the nvcc TU). Reduce a DEVICE/VRAM-
 // resident column's bytes with the cross-checked GPU kernels; the return matches the CPU reducers'
 // encoding so execute_query's DEVICE path is bit-identical to its CPU path. value_nulls=device ptr (nullable).
-inline uint64_t matrix_gpu_reduce_dev_u32(const void* d, size_t n, MatrixPredicate pred, MatrixAggOp op, bool has_filter, const uint8_t* value_nulls, const uint32_t* excl = nullptr, size_t excl_n = 0);
+inline uint64_t matrix_gpu_reduce_dev_u32(const void* d, size_t n, MatrixPredicate pred, MatrixAggOp op, bool has_filter, const uint8_t* value_nulls, const uint32_t* excl = nullptr, size_t excl_n = 0, const uint8_t* d_tile_bm = nullptr);
 inline uint64_t matrix_gpu_reduce_dev_u32(const void* d, size_t n, MatrixPredicate pred, MatrixAggOp op, bool has_filter);
 inline int64_t  matrix_gpu_reduce_dev_i64(const void* d, size_t n, MatrixPredicateI64 pred, MatrixAggOp op, bool has_filter, const uint8_t* value_nulls);
 inline int64_t  matrix_gpu_reduce_dev_i64(const void* d, size_t n, MatrixPredicateI64 pred, MatrixAggOp op, bool has_filter);
@@ -1965,6 +1965,7 @@ private:
 
     // Merge U32 ColumnDeltas (last-write-wins) into a scalar aggregate result.
     // No base-column copy: we scan base values and overlay the folded delta map.
+    // M6 Step2: 1024-row dirty-tile bitmap. Clean tiles skip per-row override lookup (fast contiguous/SIMD-friendly).
     uint64_t scan_tiered_column_u32_merged(const uint32_t* vals, size_t nvals, const uint8_t* nulls,
                                            const std::vector<ColumnDelta>& deltas,
                                            MatrixPredicate pred, MatrixAggOp op, bool has_filter) {
@@ -1976,19 +1977,48 @@ private:
         auto u32_ok = [](uint64_t k, uint64_t v) -> bool {
             return k <= (uint64_t)std::numeric_limits<uint32_t>::max() && v <= (uint64_t)std::numeric_limits<uint32_t>::max();
         };
+        // Build dirty-tile bitmap over in-range overridden rows.
+        std::vector<uint8_t> tile_bm(matrix_htap_bitmap_bytes(nvals), 0);
+        for (const auto& kv : ov) {
+            if (kv.first < static_cast<uint64_t>(nvals) && u32_ok(kv.first, kv.second)) {
+                const size_t tile = static_cast<size_t>(kv.first) / MATRIX_HTAP_TILE_ROWS;
+                tile_bm[tile >> 3] |= static_cast<uint8_t>(1u << (tile & 7));
+            }
+        }
         uint64_t sum = 0, cnt = 0, minv = UINT64_MAX, maxv = 0;
         bool has = false;
-        for (size_t i = 0; i < nvals; ++i) {
-            auto it = ov.find(static_cast<uint64_t>(i));
-            const bool overridden = (it != ov.end() && u32_ok(it->first, it->second));
-            if (!overridden && base_is_null(i)) continue;
-            const uint32_t v = overridden ? static_cast<uint32_t>(it->second) : vals[i];
-            if (!matches(v)) continue;
-            if (op == AGG_SUM) sum += v;
-            else if (op == AGG_COUNT) cnt += 1;
-            else if (op == AGG_MIN) { if (!has || v < minv) minv = v; has = true; }
-            else if (op == AGG_MAX) { if (!has || v > maxv) maxv = v; has = true; }
+        const size_t n_tiles = (nvals + MATRIX_HTAP_TILE_ROWS - 1) / MATRIX_HTAP_TILE_ROWS;
+        for (size_t t = 0; t < n_tiles; ++t) {
+            const size_t base = t * MATRIX_HTAP_TILE_ROWS;
+            const size_t end = std::min(nvals, base + MATRIX_HTAP_TILE_ROWS);
+            const bool dirty = ((tile_bm[t >> 3] >> (t & 7)) & 1u) != 0;
+            if (!dirty) {
+                // Clean tile: no overrides in range — fast contiguous scan (SIMD-friendly), no map lookup.
+                for (size_t i = base; i < end; ++i) {
+                    if (base_is_null(i)) continue;
+                    const uint32_t v = vals[i];
+                    if (!matches(v)) continue;
+                    if (op == AGG_SUM) sum += v;
+                    else if (op == AGG_COUNT) cnt += 1;
+                    else if (op == AGG_MIN) { if (!has || v < minv) minv = v; has = true; }
+                    else if (op == AGG_MAX) { if (!has || v > maxv) maxv = v; has = true; }
+                }
+            } else {
+                // Dirty tile: per-row override check.
+                for (size_t i = base; i < end; ++i) {
+                    auto it = ov.find(static_cast<uint64_t>(i));
+                    const bool overridden = (it != ov.end() && u32_ok(it->first, it->second));
+                    if (!overridden && base_is_null(i)) continue;
+                    const uint32_t v = overridden ? static_cast<uint32_t>(it->second) : vals[i];
+                    if (!matches(v)) continue;
+                    if (op == AGG_SUM) sum += v;
+                    else if (op == AGG_COUNT) cnt += 1;
+                    else if (op == AGG_MIN) { if (!has || v < minv) minv = v; has = true; }
+                    else if (op == AGG_MAX) { if (!has || v > maxv) maxv = v; has = true; }
+                }
+            }
         }
+        // OOB append deltas (keys >= nvals).
         for (const auto& kv : ov) {
             if (kv.first < static_cast<uint64_t>(nvals)) continue;
             if (!u32_ok(kv.first, kv.second)) continue; // guard huge key/value
@@ -2052,17 +2082,33 @@ private:
                 }
                 std::sort(excl.begin(), excl.end());
                 uint32_t* d_excl = nullptr;
+                uint8_t* d_bm = nullptr;
                 bool excl_ok = true;
                 if (!excl.empty()) {
                     cudaError_t e = cudaMalloc((void**)&d_excl, excl.size() * sizeof(uint32_t));
                     if (e == cudaSuccess) e = cudaMemcpy(d_excl, excl.data(), excl.size() * sizeof(uint32_t), cudaMemcpyHostToDevice);
                     if (e != cudaSuccess) { if (d_excl) cudaFree(d_excl); d_excl = nullptr; excl_ok = false; }
+                    if (excl_ok) {
+                        const size_t bm_bytes = matrix_htap_bitmap_bytes(nvals);
+                        std::vector<uint8_t> hbm(bm_bytes);
+                        matrix_htap_build_bitmap(excl.data(), excl.size(), nvals, hbm.data());
+                        e = cudaMalloc((void**)&d_bm, bm_bytes);
+                        if (e == cudaSuccess) e = cudaMemcpy(d_bm, hbm.data(), bm_bytes, cudaMemcpyHostToDevice);
+                        if (e != cudaSuccess) {
+                            if (d_bm) { cudaFree(d_bm); d_bm = nullptr; }
+                            if (d_excl) { cudaFree(d_excl); d_excl = nullptr; }
+                            excl_ok = false;
+                        }
+                    }
                 }
                 if (!excl_ok) {
+                    if (d_bm) cudaFree(d_bm);
+                    if (d_excl) cudaFree(d_excl);
                     if (dnull) cudaFree(dnull);
-                    // excl upload failed: fallback to HOST borrow+merge (mirror mask path)
+                    // excl/bitmap upload failed: fallback to HOST borrow+merge (mirror mask path)
                 } else {
-                const uint64_t base_res = matrix_gpu_reduce_dev_u32(col.device_ptr(), nvals, pred, op, has_filter, dnull, (excl.empty() ? nullptr : d_excl), excl.size());
+                const uint64_t base_res = matrix_gpu_reduce_dev_u32(col.device_ptr(), nvals, pred, op, has_filter, dnull, (excl.empty() ? nullptr : d_excl), excl.size(), d_bm);
+                if (d_bm) cudaFree(d_bm);
                 if (d_excl) cudaFree(d_excl);
                 if (dnull) cudaFree(dnull);
 
