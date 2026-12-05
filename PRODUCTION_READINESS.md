@@ -590,10 +590,10 @@ items (network, CI, HA) need a real target environment and are flagged "Local? =
 *Living document. As each gap is designed/built, link its spec + plan and mark status.*
 
 
-## 2026-12-05 HTAP M1-M4 status (CPU-verified; GPU pending)
+## 2026-12-05 HTAP M1-M4 status (CPU-verified; M1b GPU-verified)
 
-- **M1 (cut + NULL):** GPU point-op collision-kernel path cut (CPU-only point ops). Device NULL-mask parity added for u32/i64/f64 scalar and grouped reduce paths. CPU-verified by suites; real-GPU execution pending nvcc/Colab (Quadro P2200 present, nvcc missing).
-- **M2 (MT + cost):** CPU reduces parallelized (std::thread, `T=min(hardware_concurrency,8)`, `n>=262144`). CostModel resident-aware with PCIe H2D (`device_scan_us` / `is_resident_on_device`). Calibration harness `bench_gpu_roofline --calibrate`. `filter_col` authz fix. CPU-verified; calibration numbers pending hardware.
+- **M1 (cut + NULL):** GPU point-op collision-kernel path cut (CPU-only point ops). Device NULL-mask parity added for u32/i64/f64 scalar and grouped reduce paths. CPU-verified by suites. **M1b GPU-verified (Quadro P2200 CC6.1, nvcc 12.4):** `test_gpu_catalog` ALL PASS (TGC_EXIT:0), `test_gpu_catalog_grouped` ALL PASS (TGCG_EXIT:0) incl. NULL masks U32/I64/F64. nvcc available locally.
+- **M2 (MT + cost):** CPU reduces parallelized (std::thread, `T=min(hardware_concurrency,8)`, `n>=262144`). CostModel resident-aware with PCIe H2D (`device_scan_us` / `is_resident_on_device`). Calibration harness `bench_gpu_roofline --calibrate`. `filter_col` authz fix. CPU-verified. **Calibration measured:** host MT 26.60 GB/s (12 threads, 268MB), GPU resident 157.94 GB/s (79% of 200 GB/s peak), PCIe H2D 9.02 GB/s. Cost model assumed 10/240/12 vs measured 26.6/157.9/9.0 — retune deferred.
 - **M3 (gateway):** Router + CUDAGPUEngine wired into `matrixdbd.cpp` under `MATRIX_USE_CUDA` (guarded). `TCP_NODELAY` in `server_tcp.hpp`. Bounded admission cap + drain; CUDA fallback + pre-auth cap. CPU-verified; host bind/drain and CUDA runtime path untested in this sandbox.
 - **M4 (HTAP delta sync):** `ColumnDelta` (U32-only) from `apply_committed_write` (`compute_mock.cpp` / `kv_`) to `TieredColumn`; merged on scan (HOST/DEVICE). Delta cap + fold hardening for DoS/growth bound; `NEEDS_EXCLUSIVE`. Concurrent_server `filter_col` authz regression covered. CPU-verified.
-- **Open (not claimed):** GPU execution/NULL-mask parity on real hardware, typed/grouped deltas, host bind/drain under real network, calibration numbers pending hardware. Unbounded growth folded with cap (current cap bounds it).
+- **Open (not claimed):** host bind/drain under real network, cost-model retune to measured calibration, typed/grouped delta coverage. `run_tests.sh` full run timeout (300s) still open (no final ALL-GREEN line observed). SAN not completed (partial). Unbounded growth folded with cap (current cap bounds it).
