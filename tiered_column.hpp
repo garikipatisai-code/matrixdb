@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <cstddef>
 #include <cstring>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
@@ -370,9 +371,27 @@ private:
         if (tier_ == MemorySpace::HOST) return host_;
 #if defined(MATRIX_USE_CUDA)
         if (tier_ == MemorySpace::DEVICE) {
-            std::vector<float> b(rows_ * dim_);
-            cudaMemcpy(b.data(), device_, size_, cudaMemcpyDeviceToHost);
-            return b;
+            if (dtype_ == DType::FP32) {
+                std::vector<float> b(rows_ * dim_);
+                cudaMemcpy(b.data(), device_, size_, cudaMemcpyDeviceToHost);
+                return b;
+            } else if (dtype_ == DType::FP16) {
+                std::vector<__half> h(rows_ * dim_);
+                cudaMemcpy(h.data(), device_fp16_, rows_ * dim_ * sizeof(__half), cudaMemcpyDeviceToHost);
+                std::vector<float> b(rows_ * dim_);
+                for (size_t i = 0; i < rows_ * dim_; ++i) b[i] = __half2float(h[i]);
+                return b;
+            } else {
+                std::vector<signed char> q(rows_ * dim_);
+                std::vector<float> sc(rows_);
+                cudaMemcpy(q.data(), device_int8_, rows_ * dim_ * sizeof(signed char), cudaMemcpyDeviceToHost);
+                cudaMemcpy(sc.data(), scale_, rows_ * sizeof(float), cudaMemcpyDeviceToHost);
+                std::vector<float> b(rows_ * dim_);
+                for (size_t r = 0; r < rows_; ++r)
+                    for (size_t d = 0; d < dim_; ++d)
+                        b[r * dim_ + d] = sc[r] * (float)q[r * dim_ + d];
+                return b;
+            }
         }
 #endif
         std::fprintf(stderr, "VectorColumn: read from unsupported tier\n");
@@ -381,12 +400,47 @@ private:
     void free_current() {
 #if defined(MATRIX_USE_CUDA)
         if (tier_ == MemorySpace::DEVICE && device_) { cudaFree(device_); device_ = nullptr; }
+        if (device_fp16_) { cudaFree(device_fp16_); device_fp16_ = nullptr; }
+        if (device_int8_) { cudaFree(device_int8_); device_int8_ = nullptr; }
+        if (scale_) { cudaFree(scale_); scale_ = nullptr; }
 #endif
     }
 #if defined(MATRIX_USE_CUDA)
     void push_device(const std::vector<float>& b) {
-        cudaMalloc(&device_, size_);
-        cudaMemcpy(device_, b.data(), size_, cudaMemcpyHostToDevice);
+        if (dtype_ == DType::FP32) {
+            cudaMalloc(&device_, size_);
+            cudaMemcpy(device_, b.data(), size_, cudaMemcpyHostToDevice);
+        } else if (dtype_ == DType::FP16) {
+            cudaMalloc(&device_fp16_, rows_ * dim_ * sizeof(__half));
+            std::vector<__half> staging(rows_ * dim_);
+            for (size_t i = 0; i < rows_ * dim_; ++i) staging[i] = __float2half(b[i]);
+            cudaMemcpy(device_fp16_, staging.data(), rows_ * dim_ * sizeof(__half), cudaMemcpyHostToDevice);
+        } else {
+            std::vector<float> scales(rows_);
+            std::vector<signed char> q(rows_ * dim_);
+            for (size_t r = 0; r < rows_; ++r) {
+                float mx = 0.0f;
+                for (size_t d = 0; d < dim_; ++d) {
+                    float av = std::fabs(b[r * dim_ + d]);
+                    if (av > mx) mx = av;
+                }
+                float sc = 0.0f;
+                if (mx > 0.0f) sc = mx / 127.0f;
+                else sc = (global_scale_ != 0.0f ? global_scale_ : 0.01f);
+                scales[r] = sc;
+                for (size_t d = 0; d < dim_; ++d) {
+                    float v = (sc != 0.0f) ? (b[r * dim_ + d] / sc) : 0.0f;
+                    int qi = (int)std::lround(v);
+                    if (qi > 127) qi = 127;
+                    if (qi < -127) qi = -127;
+                    q[r * dim_ + d] = (signed char)qi;
+                }
+            }
+            cudaMalloc(&device_int8_, rows_ * dim_ * sizeof(signed char));
+            cudaMalloc(&scale_, rows_ * sizeof(float));
+            cudaMemcpy(device_int8_, q.data(), rows_ * dim_ * sizeof(signed char), cudaMemcpyHostToDevice);
+            cudaMemcpy(scale_, scales.data(), rows_ * sizeof(float), cudaMemcpyHostToDevice);
+        }
     }
     void* device_ = nullptr;
     void* device_fp16_ = nullptr;
@@ -410,13 +464,13 @@ struct DictStringColumn {
     std::unordered_map<std::string, uint32_t> str2id;
     std::vector<std::string> id2str;
     TieredColumn codes;
-    ColumnDelta delta;
     uint32_t intern(const std::string& s) {
         auto it = str2id.find(s);
         if (it != str2id.end()) return it->second;
         uint32_t id = static_cast<uint32_t>(id2str.size());
         str2id[s] = id;
         id2str.push_back(s);
+        codes.append_bytes(reinterpret_cast<const unsigned char*>(&id), sizeof(id));
         return id;
     }
     uint32_t id_of(const std::string& s) const {
@@ -424,5 +478,4 @@ struct DictStringColumn {
         return it == str2id.end() ? UINT32_MAX : it->second;
     }
     TieredColumn& code_column() { return codes; }
-    ColumnDelta& get_delta() { return delta; }
 };

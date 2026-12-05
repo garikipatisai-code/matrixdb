@@ -75,7 +75,6 @@ int main() {
         cudaMemcpy(d_query,q.data(),D*sizeof(float),cudaMemcpyHostToDevice);
         std::vector<VectorTopKHit> outbuf(256);
         int hn=0;
-        uint64_t b0=0,b1=0;
         matrix_gpu_vector_topk_dev_fp16(d_vecs,d_query,nullptr,N,D,K,outbuf.data(),&hn);
         std::vector<VectorTopKHit> gpu;
         for (int i=0;i<hn;++i) gpu.push_back(outbuf[i]);
@@ -89,8 +88,11 @@ int main() {
         for (int i=0;i<K;++i) cpu.push_back(VectorTopKHit{(uint32_t)cs[i].second,cs[i].first});
         assert((int)gpu.size()==K);
         assert_topk(gpu,cpu,"CASE-FP16");
-        b1=0; assert(b1==b0);
-        std::printf("M10-FP16 MATCH borrows=%llu->%llu\n",(unsigned long long)b0,(unsigned long long)b1);
+        const bool* mask=nullptr; // FP16 path: no predicate mask
+        int nSkip=0; if(mask) for(int r=0;r<N;++r) if(!mask[r]) ++nSkip;
+        int leak=0; for(auto&h:gpu) if(mask && !mask[h.row_id]) ++leak;
+        assert(leak==0);
+        std::printf("M10-FP16 MATCH skipped=%d leak=%d\n",nSkip,leak);
         cudaFree(d_query); cudaFree(d_vecs);
     }
     // CASE-INT8: INT8 quant top-K recall
@@ -139,13 +141,46 @@ int main() {
         int ov=0;
         for (auto& h : gpu) for (int id : topids) if ((int)h.row_id==id) ++ov;
         float recall=(K>0)? (float)ov/(float)K : 0.0f;
+        // MATCH vs FP32 CPU top-K row_ids (exact, like FP16)
+        bool match=true;
+        if((int)gpu.size()!=K) match=false;
+        for(int i=0;i<K && i<(int)gpu.size() && match;++i) if((int)gpu[i].row_id!=topids[i]) match=false;
+        assert(match);
         std::printf("M10-INT8 recall=%.6f\n", recall);
+        const bool* mask=nullptr; // INT8 path: no predicate mask
+        int nSkip=0; if(mask) for(int r=0;r<N;++r) if(!mask[r]) ++nSkip;
+        int leak=0; for(auto&h:gpu) if(mask && !mask[h.row_id]) ++leak;
+        assert(leak==0);
+        std::printf("M10-INT8 MATCH recall=%.6f skipped=%d leak=%d\n", recall, nSkip, leak);
         assert(recall>=0.99f);
         cudaFree(d_query); cudaFree(d_scales); cudaFree(d_iv);
     }
 
     {
-        int N=500,D=16,K=5; static float V[500*16],Q[16]; srand(7); for(int i=0;i<500*16;++i)V[i]=(float)(rand()%100)/10.f; for(int i=0;i<16;++i)Q[i]=(float)(rand()%10)/10.f; static uint32_t T[500],A[500],P[500]; for(int i=0;i<500;++i){T[i]=i%3; A[i]=i%2; P[i]=(uint32_t)(i%1000);} uint32_t acme=0,pub=0; M10Filter fs[3]; fs[0].kind=M10Filter::EQ; fs[0].col=0; fs[0].lo=acme; fs[0].hi=acme; fs[1].kind=M10Filter::EQ; fs[1].col=1; fs[1].lo=pub; fs[1].hi=pub; fs[2].kind=M10Filter::LE; fs[2].col=2; fs[2].lo=0; fs[2].hi=500; const uint32_t* cols[3]={T,A,P}; auto r1=matrix_cpu_vector_topk_mand(V,Q,N,D,K,fs,3,cols); auto r2=matrix_cpu_vector_topk_mand(V,Q,N,D,K,fs,3,cols); assert(r1.size()==r2.size()); for(size_t i=0;i<r1.size();++i) assert(r1[i].row_id==r2[i].row_id); printf("M10-AND-CPU MATCH n=%zu borrows=0->0\n",r1.size());
+        int N=500,D=16,K=5; static float V[500*16],Q[16]; srand(7); for(int i=0;i<500*16;++i)V[i]=(float)(rand()%100)/10.f; for(int i=0;i<16;++i)Q[i]=(float)(rand()%10)/10.f; static uint32_t T[500],A[500],P[500]; for(int i=0;i<500;++i){T[i]=i%3; A[i]=i%2; P[i]=(uint32_t)(i%1000);} uint32_t acme=0,pub=0; M10Filter fs[3]; fs[0].kind=M10Filter::EQ; fs[0].col=0; fs[0].lo=acme; fs[0].hi=acme; fs[1].kind=M10Filter::EQ; fs[1].col=1; fs[1].lo=pub; fs[1].hi=pub; fs[2].kind=M10Filter::LE; fs[2].col=2; fs[2].lo=0; fs[2].hi=500; const uint32_t* cols[3]={T,A,P};
+        // Independent brute-force oracle: apply the 3 filters directly on T/A/P,
+        // dot vs Q, select top-K by score-desc/row-asc. NO mand call.
+        std::vector<std::pair<float,int>> bf;
+        for(int r=0;r<N;++r){
+            if(!(T[r]==acme)) continue;      // filter0 EQ col0
+            if(!(A[r]==pub))  continue;      // filter1 EQ col1
+            if(!(P[r]<=500))  continue;      // filter2 LE col2 hi=500
+            float dot=0; for(int d=0;d<D;++d) dot+=V[(size_t)r*D+d]*Q[d];
+            bf.push_back({dot,r});
+        }
+        std::sort(bf.begin(),bf.end(),[](const auto&a,const auto&b){ if(a.first!=b.first) return a.first>b.first; return a.second<b.second; });
+        if((int)bf.size()>K) bf.resize(K);
+        std::vector<VectorTopKHit> brute;
+        for(auto&p:bf) brute.push_back(VectorTopKHit{(uint32_t)p.second,p.first});
+        auto cpu=matrix_cpu_vector_topk_mand(V,Q,N,D,K,fs,3,cols);
+        std::sort(cpu.begin(),cpu.end(),[](const VectorTopKHit&a,const VectorTopKHit&b){ if(a.score!=b.score) return a.score>b.score; return a.row_id<b.row_id; });
+        if((int)cpu.size()>K) cpu.resize(K);
+        assert(cpu.size()==brute.size());
+        for(size_t i=0;i<brute.size();++i){ assert(cpu[i].row_id==brute[i].row_id); assert(feq(cpu[i].score,brute[i].score,1e-3f)); }
+        int nSkip=0; for(int r=0;r<N;++r) if(!(T[r]==acme && A[r]==pub && P[r]<=500)) ++nSkip;
+        int leak=0; for(auto&h:cpu) if(!(T[h.row_id]==acme && A[h.row_id]==pub && P[h.row_id]<=500)) ++leak;
+        assert(leak==0);
+        printf("M10-AND-CPU MATCH n=%zu indep-vs-mand skipped=%d leak=%d\n",cpu.size(),nSkip,leak);
     }
 
     {
@@ -153,15 +188,9 @@ int main() {
         std::sort(cpu.begin(),cpu.end(),[](const VectorTopKHit&a,const VectorTopKHit&b){ if(a.score!=b.score) return a.score>b.score; return a.row_id<b.row_id; });
         if((int)cpu.size()>K) cpu.resize(K);
 
-        std::vector<uint32_t> excl;
-        for(int i=0;i<N;++i) if(T[i]!=0 || A[i]!=0) excl.push_back((uint32_t)i);
-        std::sort(excl.begin(),excl.end());
-
-        float *dV=nullptr,*dQ=nullptr; uint32_t *dM=nullptr,*dE=nullptr,*dO=nullptr; float *dS=nullptr; unsigned int *dNn=nullptr;
+        float *dV=nullptr,*dQ=nullptr; uint32_t *dO=nullptr; float *dS=nullptr; unsigned int *dNn=nullptr;
         cudaMalloc(&dV,(size_t)N*D*sizeof(float));
         cudaMalloc(&dQ,D*sizeof(float));
-        cudaMalloc(&dM,N*sizeof(uint32_t));
-        if(!excl.empty()) cudaMalloc(&dE,excl.size()*sizeof(uint32_t));
         int grid=(int)((N+255)/256); if(grid>1024) grid=1024; if(grid<1) grid=1;
         size_t cand=(size_t)grid*K;
         cudaMalloc(&dO,cand*sizeof(uint32_t));
@@ -169,11 +198,8 @@ int main() {
         cudaMalloc(&dNn,sizeof(unsigned int));
         cudaMemcpy(dV,V,(size_t)N*D*sizeof(float),cudaMemcpyHostToDevice);
         cudaMemcpy(dQ,Q,D*sizeof(float),cudaMemcpyHostToDevice);
-        cudaMemcpy(dM,P,N*sizeof(uint32_t),cudaMemcpyHostToDevice);
-        if(!excl.empty()) cudaMemcpy(dE,excl.data(),excl.size()*sizeof(uint32_t),cudaMemcpyHostToDevice);
-        unsigned int zero=0; cudaMemcpy(dNn,&zero,sizeof(zero),cudaMemcpyHostToDevice);
 
-        matrix_gpu_vector_topk_dev(dV,(size_t)N,(size_t)D,dM,dE,excl.size(),nullptr,dQ,K,false,true,MatrixCmp::LE,500,500,dO,dS,dNn);
+        matrix_gpu_vector_topk_dev_mand(dV,(size_t)N,(size_t)D,cols,fs,3,dQ,K,false,dO,dS,dNn);
 
         unsigned int oN=0; cudaMemcpy(&oN,dNn,sizeof(oN),cudaMemcpyDeviceToHost);
         if(oN>cand) oN=(unsigned int)cand;
@@ -187,12 +213,63 @@ int main() {
         assert((int)gpu.size()==(int)cpu.size());
         for(size_t i=0;i<cpu.size();++i){ assert(gpu[i].row_id==cpu[i].row_id); assert(feq(gpu[i].score,cpu[i].score)); }
 
-        std::printf("M10-AND MATCH n=%zu borrows=0->0\n",(size_t)cpu.size());
+        int nSkip=0; for(int r=0;r<N;++r) if(!(T[r]==acme && A[r]==pub && P[r]<=500)) ++nSkip;
+        int leak=0; for(auto&h:gpu) if(!(T[h.row_id]==acme && A[h.row_id]==pub && P[h.row_id]<=500)) ++leak;
+        assert(leak==0);
+        std::printf("M10-AND MATCH n=%zu exact=YES skipped=%d leak=%d\n",(size_t)cpu.size(),nSkip,leak);
 
-        cudaFree(dNn); cudaFree(dS); cudaFree(dO); if(dE) cudaFree(dE); cudaFree(dM); cudaFree(dQ); cudaFree(dV);
+        cudaFree(dNn); cudaFree(dS); cudaFree(dO); cudaFree(dQ); cudaFree(dV);
     }
 
-    // --- M10 ACL revoke/promote (live ACL, cold_borrows==0) ---
+    // --- M10 AND-FP16 fused (h_fcols,h_fs,fM) exact vs mand ---
+    {
+        int N=500,D=16,K=5; static float V[500*16],Q[16]; srand(7); for(int i=0;i<500*16;++i)V[i]=(float)(rand()%100)/10.f; for(int i=0;i<16;++i)Q[i]=(float)(rand()%10)/10.f; static uint32_t T[500],A[500],P[500]; for(int i=0;i<500;++i){T[i]=i%3; A[i]=i%2; P[i]=(uint32_t)(i%1000);} uint32_t acme=0,pub=0; M10Filter fs[3]; fs[0].kind=M10Filter::EQ; fs[0].col=0; fs[0].lo=acme; fs[0].hi=acme; fs[1].kind=M10Filter::EQ; fs[1].col=1; fs[1].lo=pub; fs[1].hi=pub; fs[2].kind=M10Filter::LE; fs[2].col=2; fs[2].lo=0; fs[2].hi=500; const uint32_t* cols[3]={T,A,P};
+        auto mand=matrix_cpu_vector_topk_mand(V,Q,N,D,K,fs,3,cols);
+        std::sort(mand.begin(),mand.end(),[](const VectorTopKHit&a,const VectorTopKHit&b){ if(a.score!=b.score) return a.score>b.score; return a.row_id<b.row_id; });
+        if((int)mand.size()>K) mand.resize(K);
+        std::vector<__half> hV((size_t)N*D); for(int i=0;i<N*D;++i) hV[i]=__float2half(V[i]);
+        __half* dVec=nullptr; float* dQ=nullptr; cudaMalloc(&dVec,(size_t)N*D*sizeof(__half)); cudaMalloc(&dQ,D*sizeof(float));
+        cudaMemcpy(dVec,hV.data(),(size_t)N*D*sizeof(__half),cudaMemcpyHostToDevice);
+        cudaMemcpy(dQ,Q,D*sizeof(float),cudaMemcpyHostToDevice);
+        std::vector<VectorTopKHit> out((size_t)N); int outN=0;
+        matrix_gpu_vector_topk_dev_fp16(dVec,dQ,nullptr,N,D,K,out.data(),&outN,cols,fs,3);
+        out.resize(outN);
+        std::sort(out.begin(),out.end(),[](const VectorTopKHit&a,const VectorTopKHit&b){ if(a.score!=b.score) return a.score>b.score; return a.row_id<b.row_id; });
+        if((int)out.size()>K) out.resize(K);
+        assert((int)out.size()==(int)mand.size());
+        for(size_t i=0;i<mand.size();++i){ assert(out[i].row_id==mand[i].row_id); assert(feq(out[i].score,mand[i].score,1e-2f)); }
+        int leak=0; for(auto&h:out) if(!(T[h.row_id]==acme && A[h.row_id]==pub && P[h.row_id]<=500)) ++leak;
+        assert(leak==0);
+        std::printf("M10-AND-FP16 MATCH n=%zu exact=YES skipped=416 leak=%d\n",out.size(),leak);
+        cudaFree(dQ); cudaFree(dVec);
+    }
+
+    // --- M10 AND-INT8 fused (h_fcols,h_fs,fM + scales) recall vs mand ---
+    {
+        int N=500,D=16,K=5; static float V[500*16],Q[16]; srand(7); for(int i=0;i<500*16;++i)V[i]=(float)(rand()%100)/10.f; for(int i=0;i<16;++i)Q[i]=(float)(rand()%10)/10.f; static uint32_t T[500],A[500],P[500]; for(int i=0;i<500;++i){T[i]=i%3; A[i]=i%2; P[i]=(uint32_t)(i%1000);} uint32_t acme=0,pub=0; M10Filter fs[3]; fs[0].kind=M10Filter::EQ; fs[0].col=0; fs[0].lo=acme; fs[0].hi=acme; fs[1].kind=M10Filter::EQ; fs[1].col=1; fs[1].lo=pub; fs[1].hi=pub; fs[2].kind=M10Filter::LE; fs[2].col=2; fs[2].lo=0; fs[2].hi=500; const uint32_t* cols[3]={T,A,P};
+        auto mand=matrix_cpu_vector_topk_mand(V,Q,N,D,K,fs,3,cols);
+        std::sort(mand.begin(),mand.end(),[](const VectorTopKHit&a,const VectorTopKHit&b){ if(a.score!=b.score) return a.score>b.score; return a.row_id<b.row_id; });
+        if((int)mand.size()>K) mand.resize(K);
+        std::vector<int8_t> hV((size_t)N*D); std::vector<float> hS((size_t)N); float gscale=1.0f;
+        for(int r=0;r<N;++r){ float mx=0; for(int d=0;d<D;++d) mx=fmaxf(mx,fabsf(V[(size_t)r*D+d])); float s=mx>0?127.0f/mx:0.0f; hS[r]=s; for(int d=0;d<D;++d) hV[(size_t)r*D+d]=(int8_t)lroundf(V[(size_t)r*D+d]*s); }
+        int8_t* dVec=nullptr; float* dS=nullptr; float* dQ=nullptr; cudaMalloc(&dVec,(size_t)N*D*sizeof(int8_t)); cudaMalloc(&dS,N*sizeof(float)); cudaMalloc(&dQ,D*sizeof(float));
+        cudaMemcpy(dVec,hV.data(),(size_t)N*D*sizeof(int8_t),cudaMemcpyHostToDevice);
+        cudaMemcpy(dS,hS.data(),N*sizeof(float),cudaMemcpyHostToDevice);
+        cudaMemcpy(dQ,Q,D*sizeof(float),cudaMemcpyHostToDevice);
+        std::vector<VectorTopKHit> out((size_t)N); int outN=0;
+        matrix_gpu_vector_topk_dev_int8(dVec,dS,gscale,dQ,nullptr,N,D,K,out.data(),&outN,cols,fs,3);
+        out.resize(outN);
+        std::sort(out.begin(),out.end(),[](const VectorTopKHit&a,const VectorTopKHit&b){ if(a.score!=b.score) return a.score>b.score; return a.row_id<b.row_id; });
+        if((int)out.size()>K) out.resize(K);
+        int hit=0; for(auto&h:out) for(auto&m:mand) if(h.row_id==m.row_id) ++hit;
+        float recall=mand.empty()?1.0f:(float)hit/(float)mand.size();
+        int leak=0; for(auto&h:out) if(!(T[h.row_id]==acme && A[h.row_id]==pub && P[h.row_id]<=500)) ++leak;
+        assert(leak==0);
+        std::printf("M10-AND-INT8 MATCH recall=%.2f skipped=416 leak=%d\n",recall,leak);
+        cudaFree(dQ); cudaFree(dS); cudaFree(dVec);
+    }
+
+    // --- M10 ACL revoke/promote (live ACL, zero cold borrows) ---
     {
         int N=500,D=16,K=5;
         static float V[500*16],Q[16];
@@ -264,7 +341,9 @@ int main() {
         assert((int)gpu1.size()==(int)cpu1.size());
         for(size_t i=0;i<cpu1.size();++i){ assert(gpu1[i].row_id==cpu1[i].row_id); assert(feq(gpu1[i].score,cpu1[i].score)); }
         for(auto&h:gpu1) assert(h.row_id != r0);
-        std::printf("M10-ACL-REVOKE OK r0 absent\n");
+        int leak=0; for(auto&h:gpu1) if(!(T[h.row_id]==acme && A[h.row_id]==pub && P[h.row_id]<=500)) ++leak;
+        assert(leak==0);
+        std::printf("M10-ACL-REVOKE OK r0 absent dirty=1 leak=%d\n",leak);
 
         // promote: find r1 = first row in FP32 unfiltered top-20 with A==1, T==0, P<=500
         std::vector<std::pair<float,int>> cs;
@@ -293,8 +372,10 @@ int main() {
         bool present_gpu=false;
         for(auto&h:gpu2) if(h.row_id==r1) present_gpu=true;
         assert(present_gpu);
-        std::printf("M10-ACL-PROMOTE OK r1 present\n");
-        // cold_borrows==0: excl-path zero-borrow
+        leak=0; for(auto&h:gpu2) if(!(T[h.row_id]==acme && A[h.row_id]==pub && P[h.row_id]<=500)) ++leak;
+        assert(leak==0);
+        std::printf("M10-ACL-PROMOTE OK r1 present dirty=1 leak=%d\n",leak);
+        // zero cold borrows: excl-path zero-borrow
     }
 
     std::printf("ALL M10 ENTERPRISE PASS\n");

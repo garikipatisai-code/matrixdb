@@ -21,6 +21,7 @@
 #include <cstdlib>
 #include <limits>
 #include <cstdint>
+#include <cassert>
 
 #define CUDA_CHECK(call)                                                            \
     do {                                                                           \
@@ -1090,6 +1091,335 @@ __global__ void matrix_vector_topk_kernel(
     }
 }
 
+__global__ void matrix_vector_topk_kernel_mand(
+    const float* __restrict__ d_vec, const float* __restrict__ d_query,
+    const int* d_mask_or_null,
+    const uint32_t* const* d_fcols_or_null, const M10Filter* d_fs_or_null, int fM,
+    size_t nrows, size_t dim, int k, bool cosine,
+    uint32_t* out_row_ids, float* out_scores, unsigned* out_n, unsigned cand_cap)
+{
+    const int KMAX = 32;
+    if (fM > 4) return;
+    if (k <= 0) return;
+    if (k > KMAX) k = KMAX;
+
+    float tk_s[KMAX];
+    uint32_t tk_i[KMAX];
+    int tk_n = 0;
+    for (int t = 0; t < KMAX; ++t) { tk_s[t] = -INFINITY; tk_i[t] = 0xFFFFFFFFu; }
+
+    const size_t stride = (size_t)gridDim.x * blockDim.x;
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < nrows; i += stride) {
+        if (d_mask_or_null && !d_mask_or_null[i]) continue;
+        if (d_fs_or_null && fM > 0) {
+            uint32_t rv[4];
+            int mm = fM > 4 ? 4 : fM;
+            for (int m = 0; m < mm; ++m) rv[m] = d_fcols_or_null[m][i];
+            if (!m10_eval_and(rv, d_fs_or_null, fM)) continue;
+        }
+
+        // Score: dot or cosine (match CPU matrix_vector_score exactly).
+        const float* row = d_vec + i * dim;
+        float dot = 0.0f, nr = 0.0f, nq = 0.0f;
+        for (size_t d = 0; d < dim; ++d) {
+            const float rv = row[d];
+            const float qv = d_query[d];
+            dot += rv * qv;
+            nr += rv * rv;
+            nq += qv * qv;
+        }
+        float score;
+        if (!cosine) {
+            score = dot;
+        } else if (nr <= 0.0f || nq <= 0.0f) {
+            score = 0.0f;
+        } else {
+            score = dot / (sqrtf(nr) * sqrtf(nq));
+        }
+
+        // per-thread top-K insertion (keep best: score desc, row_id asc).
+        int pos = -1;
+        if (tk_n < k) {
+            pos = tk_n++;
+        } else {
+            int minp = 0;
+            for (int t = 1; t < k; ++t) {
+                if (matrix_vec_hit_better_dev(tk_s[minp], tk_i[minp], tk_s[t], tk_i[t])) minp = t; // minp better => t worse
+            }
+            if (matrix_vec_hit_better_dev(score, (uint32_t)i, tk_s[minp], tk_i[minp])) pos = minp;
+        }
+        if (pos >= 0) { tk_s[pos] = score; tk_i[pos] = (uint32_t)i; }
+    }
+
+    // block merge: single-thread (threadIdx.x==0) merges per-thread topKs from shared mem.
+    __shared__ float bk_s[32];
+    __shared__ uint32_t bk_i[32];
+    __shared__ int bk_n;
+    __shared__ float tmp_s[32];
+    __shared__ uint32_t tmp_i[32];
+    __shared__ int tmp_n;
+    if (threadIdx.x == 0) {
+        bk_n = 0;
+        for (int t = 0; t < KMAX; ++t) { bk_s[t] = -INFINITY; bk_i[t] = 0xFFFFFFFFu; }
+    }
+    __syncthreads();
+
+    for (int src = 0; src < blockDim.x; ++src) {
+        if (threadIdx.x == src) {
+            tmp_n = tk_n;
+            for (int j = 0; j < tk_n; ++j) { tmp_s[j] = tk_s[j]; tmp_i[j] = tk_i[j]; }
+        }
+        __syncthreads(); // all threads wrote shared tmp before merge
+        if (threadIdx.x == 0) {
+            for (int j = 0; j < tmp_n; ++j) {
+                const float score = tmp_s[j];
+                const uint32_t rid = tmp_i[j];
+                int pos = -1;
+                if (bk_n < k) {
+                    pos = bk_n++;
+                } else {
+                    int minp = 0;
+                    for (int t = 1; t < k; ++t) {
+                        if (matrix_vec_hit_better_dev(bk_s[minp], bk_i[minp], bk_s[t], bk_i[t])) minp = t;
+                    }
+                    if (matrix_vec_hit_better_dev(score, rid, bk_s[minp], bk_i[minp])) pos = minp;
+                }
+                if (pos >= 0) { bk_s[pos] = score; bk_i[pos] = rid; }
+            }
+        }
+        __syncthreads(); // merge complete before next publish overwrites tmp
+    }
+
+    // block pushes merged candidates to global via atomics (bounded by cand_cap)
+    if (threadIdx.x == 0) {
+        for (int j = 0; j < bk_n; ++j) {
+            const unsigned int dst = atomicAdd(out_n, 1u);
+            if (dst < cand_cap) {
+                out_row_ids[dst] = bk_i[j];
+                out_scores[dst] = bk_s[j];
+            }
+            // else discard (OOB bound)
+        }
+    }
+}
+
+__global__ void matrix_vector_topk_kernel_fp16_fused(
+    const __half* d_vecs, const float* d_query, const int* d_mask_or_null,
+    const uint32_t* const* d_fcols_or_null, const M10Filter* d_fs_or_null, int fM,
+    size_t nrows, size_t dim, int k, bool cosine,
+    uint32_t* out_row_ids, float* out_scores, unsigned* out_n, unsigned cand_cap)
+{
+    const int KMAX = 32;
+    if (fM > 4) return;
+    if (k <= 0) return;
+    if (k > KMAX) k = KMAX;
+
+    float tk_s[KMAX];
+    uint32_t tk_i[KMAX];
+    int tk_n = 0;
+    for (int t = 0; t < KMAX; ++t) { tk_s[t] = -INFINITY; tk_i[t] = 0xFFFFFFFFu; }
+
+    const size_t stride = (size_t)gridDim.x * blockDim.x;
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < nrows; i += stride) {
+        if (d_mask_or_null && !d_mask_or_null[i]) continue;
+        if (d_fs_or_null && fM > 0) {
+            uint32_t rv[4];
+            int mm = fM > 4 ? 4 : fM;
+            for (int m = 0; m < mm; ++m) rv[m] = d_fcols_or_null[m][i];
+            if (!m10_eval_and(rv, d_fs_or_null, fM)) continue;
+        }
+
+        const __half* hrow = d_vecs + i * dim;
+        float dot = 0.0f, nr = 0.0f, nq = 0.0f;
+        for (size_t d = 0; d < dim; ++d) {
+            const float hv = __half2float(hrow[d]);
+            const float qv = d_query[d];
+            dot += __half2float(hrow[d]) * qv;
+            nr += hv * hv;
+            nq += qv * qv;
+        }
+        float score;
+        if (!cosine) {
+            score = dot;
+        } else if (nr <= 0.0f || nq <= 0.0f) {
+            score = 0.0f;
+        } else {
+            score = dot / (sqrtf(nr) * sqrtf(nq));
+        }
+
+        int pos = -1;
+        if (tk_n < k) {
+            pos = tk_n++;
+        } else {
+            int minp = 0;
+            for (int t = 1; t < k; ++t) {
+                if (matrix_vec_hit_better_dev(tk_s[minp], tk_i[minp], tk_s[t], tk_i[t])) minp = t;
+            }
+            if (matrix_vec_hit_better_dev(score, (uint32_t)i, tk_s[minp], tk_i[minp])) pos = minp;
+        }
+        if (pos >= 0) { tk_s[pos] = score; tk_i[pos] = (uint32_t)i; }
+    }
+
+    __shared__ float bk_s[32];
+    __shared__ uint32_t bk_i[32];
+    __shared__ int bk_n;
+    __shared__ float tmp_s[32];
+    __shared__ uint32_t tmp_i[32];
+    __shared__ int tmp_n;
+    if (threadIdx.x == 0) {
+        bk_n = 0;
+        for (int t = 0; t < KMAX; ++t) { bk_s[t] = -INFINITY; bk_i[t] = 0xFFFFFFFFu; }
+    }
+    __syncthreads();
+
+    for (int src = 0; src < blockDim.x; ++src) {
+        if (threadIdx.x == src) {
+            tmp_n = tk_n;
+            for (int j = 0; j < tk_n; ++j) { tmp_s[j] = tk_s[j]; tmp_i[j] = tk_i[j]; }
+        }
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            for (int j = 0; j < tmp_n; ++j) {
+                const float score = tmp_s[j];
+                const uint32_t rid = tmp_i[j];
+                int pos = -1;
+                if (bk_n < k) {
+                    pos = bk_n++;
+                } else {
+                    int minp = 0;
+                    for (int t = 1; t < k; ++t) {
+                        if (matrix_vec_hit_better_dev(bk_s[minp], bk_i[minp], bk_s[t], bk_i[t])) minp = t;
+                    }
+                    if (matrix_vec_hit_better_dev(score, rid, bk_s[minp], bk_i[minp])) pos = minp;
+                }
+                if (pos >= 0) { bk_s[pos] = score; bk_i[pos] = rid; }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (threadIdx.x == 0) {
+        for (int j = 0; j < bk_n; ++j) {
+            const unsigned int dst = atomicAdd(out_n, 1u);
+            if (dst < cand_cap) {
+                out_row_ids[dst] = bk_i[j];
+                out_scores[dst] = bk_s[j];
+            }
+        }
+    }
+}
+
+
+__global__ void matrix_vector_topk_kernel_int8_fused(
+    const signed char* d_vecs, const float* d_scales, float global_scale, const float* d_query, const int* d_mask_or_null,
+    const uint32_t* const* d_fcols_or_null, const M10Filter* d_fs_or_null, int fM,
+    size_t nrows, size_t dim, int k, bool cosine,
+    uint32_t* out_row_ids, float* out_scores, unsigned* out_n, unsigned cand_cap)
+{
+    const int KMAX = 32;
+    if (fM > 4) return;
+    if (k <= 0) return;
+    if (k > KMAX) k = KMAX;
+
+    float tk_s[KMAX];
+    uint32_t tk_i[KMAX];
+    int tk_n = 0;
+    for (int t = 0; t < KMAX; ++t) { tk_s[t] = -INFINITY; tk_i[t] = 0xFFFFFFFFu; }
+
+    const size_t stride = (size_t)gridDim.x * blockDim.x;
+    for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < nrows; i += stride) {
+        if (d_mask_or_null && !d_mask_or_null[i]) continue;
+        if (d_fs_or_null && fM > 0) {
+            uint32_t rv[4];
+            int mm = fM > 4 ? 4 : fM;
+            for (int m = 0; m < mm; ++m) rv[m] = d_fcols_or_null[m][i];
+            if (!m10_eval_and(rv, d_fs_or_null, fM)) continue;
+        }
+
+        float scale_row = global_scale;
+        if (d_scales) { float s = d_scales[i]; if (s != 0.0f) scale_row = s; }
+
+        const signed char* irow = d_vecs + i * dim;
+        float dot = 0.0f, nr = 0.0f, nq = 0.0f;
+        for (size_t d = 0; d < dim; ++d) {
+            const float iv = (float)irow[d] * scale_row;
+            const float qv = d_query[d];
+            dot += iv * qv;
+            nr += iv * iv;
+            nq += qv * qv;
+        }
+        float score;
+        if (!cosine) {
+            score = dot;
+        } else if (nr <= 0.0f || nq <= 0.0f) {
+            score = 0.0f;
+        } else {
+            score = dot / (sqrtf(nr) * sqrtf(nq));
+        }
+
+        int pos = -1;
+        if (tk_n < k) {
+            pos = tk_n++;
+        } else {
+            int minp = 0;
+            for (int t = 1; t < k; ++t) {
+                if (matrix_vec_hit_better_dev(tk_s[minp], tk_i[minp], tk_s[t], tk_i[t])) minp = t;
+            }
+            if (matrix_vec_hit_better_dev(score, (uint32_t)i, tk_s[minp], tk_i[minp])) pos = minp;
+        }
+        if (pos >= 0) { tk_s[pos] = score; tk_i[pos] = (uint32_t)i; }
+    }
+
+    __shared__ float bk_s[32];
+    __shared__ uint32_t bk_i[32];
+    __shared__ int bk_n;
+    __shared__ float tmp_s[32];
+    __shared__ uint32_t tmp_i[32];
+    __shared__ int tmp_n;
+    if (threadIdx.x == 0) {
+        bk_n = 0;
+        for (int t = 0; t < KMAX; ++t) { bk_s[t] = -INFINITY; bk_i[t] = 0xFFFFFFFFu; }
+    }
+    __syncthreads();
+
+    for (int src = 0; src < blockDim.x; ++src) {
+        if (threadIdx.x == src) {
+            tmp_n = tk_n;
+            for (int j = 0; j < tk_n; ++j) { tmp_s[j] = tk_s[j]; tmp_i[j] = tk_i[j]; }
+        }
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            for (int j = 0; j < tmp_n; ++j) {
+                const float score = tmp_s[j];
+                const uint32_t rid = tmp_i[j];
+                int pos = -1;
+                if (bk_n < k) {
+                    pos = bk_n++;
+                } else {
+                    int minp = 0;
+                    for (int t = 1; t < k; ++t) {
+                        if (matrix_vec_hit_better_dev(bk_s[minp], bk_i[minp], bk_s[t], bk_i[t])) minp = t;
+                    }
+                    if (matrix_vec_hit_better_dev(score, rid, bk_s[minp], bk_i[minp])) pos = minp;
+                }
+                if (pos >= 0) { bk_s[pos] = score; bk_i[pos] = rid; }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (threadIdx.x == 0) {
+        for (int j = 0; j < bk_n; ++j) {
+            const unsigned int dst = atomicAdd(out_n, 1u);
+            if (dst < cand_cap) {
+                out_row_ids[dst] = bk_i[j];
+                out_scores[dst] = bk_s[j];
+            }
+        }
+    }
+}
+
+
 inline void matrix_gpu_vector_topk_dev(const float* d_vec, size_t nrows, size_t dim,
                                        const uint32_t* d_meta,
                                        const uint32_t* d_excl, size_t excl_n,
@@ -1115,46 +1445,99 @@ inline void matrix_gpu_vector_topk_dev(const float* d_vec, size_t nrows, size_t 
     CUDA_CHECK(cudaDeviceSynchronize());
 }
 
+// M10 fused float M-AND wrapper (device outs, additive overload). fM<=4.
+inline void matrix_gpu_vector_topk_dev_mand(const float* d_vec, size_t nrows, size_t dim,
+                                       const uint32_t* const* h_fcols_or_null,
+                                       const M10Filter* h_fs_or_null, int fM,
+                                       const float* d_query,
+                                       int k, bool cosine,
+                                       uint32_t* d_out_ids, float* d_out_scores, unsigned* d_out_n) {
+    assert(fM <= 4);
+    if (k <= 0 || nrows == 0 || dim == 0) {
+        if (d_out_n) { unsigned z = 0; CUDA_CHECK(cudaMemcpy(d_out_n, &z, sizeof(z), cudaMemcpyHostToDevice)); }
+        return;
+    }
+    if (k > 32) k = 32;
+    if (fM > 4) fM = 4;
+    if (fM < 0) fM = 0;
+    CUDA_CHECK(cudaMemset(d_out_n, 0, sizeof(unsigned)));
+
+    M10Filter* d_fs = nullptr;
+    if (h_fs_or_null && fM > 0) {
+        cudaMalloc((void**)&d_fs, (size_t)fM * sizeof(M10Filter));
+        cudaMemcpy(d_fs, h_fs_or_null, (size_t)fM * sizeof(M10Filter), cudaMemcpyHostToDevice);
+    }
+    uint32_t** d_farr = nullptr;
+    std::vector<uint32_t*> d_cols;
+    if (h_fcols_or_null && fM > 0) {
+        cudaMalloc((void**)&d_farr, (size_t)fM * sizeof(uint32_t*));
+        for (int m = 0; m < fM; ++m) {
+            uint32_t* dc = nullptr;
+            cudaMalloc((void**)&dc, (size_t)nrows * sizeof(uint32_t));
+            cudaMemcpy(dc, h_fcols_or_null[m], (size_t)nrows * sizeof(uint32_t), cudaMemcpyHostToDevice);
+            d_cols.push_back(dc);
+            cudaMemcpy(&d_farr[m], &dc, sizeof(uint32_t*), cudaMemcpyHostToDevice);
+        }
+    }
+
+    constexpr int TPB = 256;
+    const int blocks = (int)((nrows + TPB - 1) / TPB);
+    const int grid = blocks < 1024 ? blocks : 1024;
+    const unsigned int cand_cap = (unsigned int)((size_t)grid * (size_t)k);
+    matrix_vector_topk_kernel_mand<<<grid, TPB>>>(d_vec, d_query, nullptr,
+                                             (const uint32_t* const*)d_farr, d_fs, fM,
+                                             nrows, dim, k, cosine,
+                                             d_out_ids, d_out_scores, d_out_n, cand_cap);
+    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(cudaDeviceSynchronize());
+
+    for (size_t i = 0; i < d_cols.size(); ++i) cudaFree(d_cols[i]);
+    if (d_farr) cudaFree(d_farr);
+    if (d_fs) cudaFree(d_fs);
+}
+
 // === M10 FP16/INT8 dequant stub wrappers (reusing float top-K path). ADDITIVE. ===
 __host__ __device__ inline float m10_dequant_f16(const __half h) { return __half2float(h); }
 
-__global__ void m10_dequant_f16_kernel(const __half* src, float* dst, int n) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) dst[i] = __half2float(src[i]);
-}
 
-__global__ void m10_dequant_int8_kernel(const signed char* src, const float* scales, float global_scale, float* dst, int N, int D) {
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    int total = N * D;
-    if (i < total) {
-        int r = i / D;
-        float sc = global_scale;
-        if (scales) { float s = scales[r]; if (s != 0.0f) sc = s; }
-        dst[i] = sc * (float)src[i];
-    }
-}
-
-__host__ inline void matrix_gpu_vector_topk_dev_fp16(const __half* d_vecs, const float* d_query, const int* d_mask_or_null, int N, int D, int K, VectorTopKHit* out, int* out_n) {
-    (void)d_mask_or_null;
+__host__ inline void matrix_gpu_vector_topk_dev_fp16(const __half* d_vecs, const float* d_query, const int* d_mask_or_null, int N, int D, int K, VectorTopKHit* out, int* out_n, const uint32_t* const* h_fcols_or_null=nullptr, const M10Filter* h_fs_or_null=nullptr, int fM=0) {
     if (out_n) *out_n = 0;
     if (N <= 0 || D <= 0 || K <= 0) return;
     if (K > 32) K = 32;
-    float* d_buf = nullptr;
-    const size_t nd = (size_t)N * (size_t)D;
-    cudaMalloc((void**)&d_buf, nd * sizeof(float));
-    int total = (int)nd;
-    m10_dequant_f16_kernel<<<(total + 255) / 256, 256>>>(d_vecs, d_buf, total);
-    cudaDeviceSynchronize();
+    if (fM > 4) fM = 4;
+    if (fM < 0) fM = 0;
 
-    const int grid = (int)(((size_t)N + 255) / 256); int g = grid < 1024 ? grid : 1024; if (g < 1) g = 1;
+    M10Filter* d_fs = nullptr;
+    if (h_fs_or_null && fM > 0) {
+        cudaMalloc((void**)&d_fs, (size_t)fM * sizeof(M10Filter));
+        cudaMemcpy(d_fs, h_fs_or_null, (size_t)fM * sizeof(M10Filter), cudaMemcpyHostToDevice);
+    }
+    uint32_t** d_farr = nullptr;
+    std::vector<uint32_t*> d_cols;
+    if (h_fcols_or_null && fM > 0) {
+        cudaMalloc((void**)&d_farr, (size_t)fM * sizeof(uint32_t*));
+        for (int m = 0; m < fM; ++m) {
+            uint32_t* dc = nullptr;
+            cudaMalloc((void**)&dc, (size_t)N * sizeof(uint32_t));
+            cudaMemcpy(dc, h_fcols_or_null[m], (size_t)N * sizeof(uint32_t), cudaMemcpyHostToDevice);
+            d_cols.push_back(dc);
+            cudaMemcpy(&d_farr[m], &dc, sizeof(uint32_t*), cudaMemcpyHostToDevice);
+        }
+    }
+
+    const int grid0 = (int)(((size_t)N + 255) / 256); int g = grid0 < 1024 ? grid0 : 1024; if (g < 1) g = 1;
     const size_t cand = (size_t)g * (size_t)K;
     uint32_t* d_ids = nullptr; float* d_scores = nullptr; unsigned int* d_n = nullptr;
     cudaMalloc((void**)&d_ids, cand * sizeof(uint32_t));
     cudaMalloc((void**)&d_scores, cand * sizeof(float));
     cudaMalloc((void**)&d_n, sizeof(unsigned int));
     unsigned int zero = 0; cudaMemcpy(d_n, &zero, sizeof(zero), cudaMemcpyHostToDevice);
-    matrix_gpu_vector_topk_dev(d_buf, (size_t)N, (size_t)D, nullptr, nullptr, 0, nullptr, d_query,
-                               K, false, false, MatrixCmp::EQ, 0, 0, d_ids, d_scores, d_n);
+
+    matrix_vector_topk_kernel_fp16_fused<<<g, 256>>>(d_vecs, d_query, d_mask_or_null,
+        (const uint32_t* const*)d_farr, d_fs, fM, (size_t)N, (size_t)D, K, false,
+        d_ids, d_scores, d_n, (unsigned)cand);
+    cudaDeviceSynchronize();
+
     unsigned int hn = 0; cudaMemcpy(&hn, d_n, sizeof(hn), cudaMemcpyDeviceToHost);
     if (hn > cand) hn = (unsigned int)cand;
     std::vector<uint32_t> h_ids(hn); std::vector<float> h_scores(hn);
@@ -1165,30 +1548,50 @@ __host__ inline void matrix_gpu_vector_topk_dev_fp16(const __half* d_vecs, const
     if (out) for (unsigned int i = 0; i < hn; ++i) { out[i].row_id = h_ids[i]; out[i].score = h_scores[i]; }
     if (out_n) *out_n = (int)hn;
 
-    cudaFree(d_n); cudaFree(d_scores); cudaFree(d_ids); cudaFree(d_buf);
+    cudaFree(d_n); cudaFree(d_scores); cudaFree(d_ids);
+    for (size_t i = 0; i < d_cols.size(); ++i) cudaFree(d_cols[i]);
+    if (d_farr) cudaFree(d_farr);
+    if (d_fs) cudaFree(d_fs);
 }
 
-__host__ inline void matrix_gpu_vector_topk_dev_int8(const signed char* d_vecs, const float* scales, float global_scale, const float* d_query, const int* d_mask_or_null, int N, int D, int K, VectorTopKHit* out, int* out_n) {
-    (void)d_mask_or_null;
+__host__ inline void matrix_gpu_vector_topk_dev_int8(const int8_t* d_vecs, const float* d_scales, float global_scale, const float* d_query, const int* d_mask_or_null, int N, int D, int K, VectorTopKHit* out, int* out_n, const uint32_t* const* h_fcols_or_null=nullptr, const M10Filter* h_fs_or_null=nullptr, int fM=0) {
     if (out_n) *out_n = 0;
     if (N <= 0 || D <= 0 || K <= 0) return;
     if (K > 32) K = 32;
-    float* d_buf = nullptr;
-    const size_t nd = (size_t)N * (size_t)D;
-    cudaMalloc((void**)&d_buf, nd * sizeof(float));
-    int total = (int)nd;
-    m10_dequant_int8_kernel<<<(total + 255) / 256, 256>>>(d_vecs, scales, global_scale, d_buf, N, D);
-    cudaDeviceSynchronize();
+    if (fM > 4) fM = 4;
+    if (fM < 0) fM = 0;
 
-    const int grid = (int)(((size_t)N + 255) / 256); int g = grid < 1024 ? grid : 1024; if (g < 1) g = 1;
+    M10Filter* d_fs = nullptr;
+    if (h_fs_or_null && fM > 0) {
+        cudaMalloc((void**)&d_fs, (size_t)fM * sizeof(M10Filter));
+        cudaMemcpy(d_fs, h_fs_or_null, (size_t)fM * sizeof(M10Filter), cudaMemcpyHostToDevice);
+    }
+    uint32_t** d_farr = nullptr;
+    std::vector<uint32_t*> d_cols;
+    if (h_fcols_or_null && fM > 0) {
+        cudaMalloc((void**)&d_farr, (size_t)fM * sizeof(uint32_t*));
+        for (int m = 0; m < fM; ++m) {
+            uint32_t* dc = nullptr;
+            cudaMalloc((void**)&dc, (size_t)N * sizeof(uint32_t));
+            cudaMemcpy(dc, h_fcols_or_null[m], (size_t)N * sizeof(uint32_t), cudaMemcpyHostToDevice);
+            d_cols.push_back(dc);
+            cudaMemcpy(&d_farr[m], &dc, sizeof(uint32_t*), cudaMemcpyHostToDevice);
+        }
+    }
+
+    const int grid0 = (int)(((size_t)N + 255) / 256); int g = grid0 < 1024 ? grid0 : 1024; if (g < 1) g = 1;
     const size_t cand = (size_t)g * (size_t)K;
     uint32_t* d_ids = nullptr; float* d_scores = nullptr; unsigned int* d_n = nullptr;
     cudaMalloc((void**)&d_ids, cand * sizeof(uint32_t));
     cudaMalloc((void**)&d_scores, cand * sizeof(float));
     cudaMalloc((void**)&d_n, sizeof(unsigned int));
     unsigned int zero = 0; cudaMemcpy(d_n, &zero, sizeof(zero), cudaMemcpyHostToDevice);
-    matrix_gpu_vector_topk_dev(d_buf, (size_t)N, (size_t)D, nullptr, nullptr, 0, nullptr, d_query,
-                               K, false, false, MatrixCmp::EQ, 0, 0, d_ids, d_scores, d_n);
+
+    matrix_vector_topk_kernel_int8_fused<<<g, 256>>>(d_vecs, d_scales, global_scale, d_query, d_mask_or_null,
+        (const uint32_t* const*)d_farr, d_fs, fM, (size_t)N, (size_t)D, K, false,
+        d_ids, d_scores, d_n, (unsigned)cand);
+    cudaDeviceSynchronize();
+
     unsigned int hn = 0; cudaMemcpy(&hn, d_n, sizeof(hn), cudaMemcpyDeviceToHost);
     if (hn > cand) hn = (unsigned int)cand;
     std::vector<uint32_t> h_ids(hn); std::vector<float> h_scores(hn);
@@ -1199,7 +1602,10 @@ __host__ inline void matrix_gpu_vector_topk_dev_int8(const signed char* d_vecs, 
     if (out) for (unsigned int i = 0; i < hn; ++i) { out[i].row_id = h_ids[i]; out[i].score = h_scores[i]; }
     if (out_n) *out_n = (int)hn;
 
-    cudaFree(d_n); cudaFree(d_scores); cudaFree(d_ids); cudaFree(d_buf);
+    cudaFree(d_n); cudaFree(d_scores); cudaFree(d_ids);
+    for (size_t i = 0; i < d_cols.size(); ++i) cudaFree(d_cols[i]);
+    if (d_farr) cudaFree(d_farr);
+    if (d_fs) cudaFree(d_fs);
 }
 
 /**
