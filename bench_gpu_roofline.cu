@@ -273,6 +273,14 @@ static int run_htap_bench() {
     const int iters = 10;
     // End-to-end HOST: sort excl + build bitmap + scan+merge
     volatile unsigned long long host_sink = 0;
+    // 1 untimed warm-up pass (keeps HOST timing stable; optional per M6 warm-up fix)
+    {
+        std::vector<uint32_t> ex = excl;
+        std::sort(ex.begin(), ex.end());
+        std::vector<uint8_t> bm(htap_bm_bytes(N), 0);
+        htap_build_bitmap(ex.data(), ex.size(), N, bm.data());
+        host_sink = host_scan_merge_once(ex, bm.data());
+    }
     auto t0 = std::chrono::steady_clock::now();
     for (int i = 0; i < iters; ++i) {
         std::vector<uint32_t> ex = excl; // includes sort cost baseline (already sorted, but represents pipeline)
@@ -301,10 +309,22 @@ static int run_htap_bench() {
     }
 
     const int TPB = 256, BLK = 4096;
-    // warmup
-    CK(cudaMemset(d_out, 0, 8));
-    k_sum_excl<<<BLK, TPB>>>(d, N, (excl_n==0?nullptr:d_excl), excl_n, d_bm, d_out);
-    CK(cudaGetLastError()); CK(cudaDeviceSynchronize());
+    // warmup: 2 untimed full e2e iterations (sort+bitmap+upload+kernel+fold) to ramp P8->P0
+    for (int w = 0; w < 2; ++w) {
+        std::vector<uint32_t> ex = excl;
+        std::sort(ex.begin(), ex.end());
+        std::vector<uint8_t> bm(bm_bytes, 0);
+        htap_build_bitmap(ex.data(), ex.size(), N, bm.data());
+        if (d_excl && !ex.empty()) CK(cudaMemcpy(d_excl, ex.data(), ex.size() * 4, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(d_bm, bm.data(), bm_bytes, cudaMemcpyHostToDevice));
+        CK(cudaMemset(d_out, 0, 8));
+        k_sum_excl<<<BLK, TPB>>>(d, N, (ex.empty() ? nullptr : d_excl), ex.size(), d_bm, d_out);
+        CK(cudaGetLastError());
+        CK(cudaDeviceSynchronize());
+        unsigned long long gpu_base_sum = 0;
+        CK(cudaMemcpy(&gpu_base_sum, d_out, 8, cudaMemcpyDeviceToHost));
+        (void)(gpu_base_sum + delta_fold_sum);
+    }
 
     auto t2 = std::chrono::steady_clock::now();
     volatile unsigned long long dev_sink = 0;
