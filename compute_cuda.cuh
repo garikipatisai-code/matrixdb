@@ -133,43 +133,57 @@ __device__ __forceinline__ bool matrix_pred_match_dev(uint32_t v, MatrixCmp c, u
         default:                 return v >  a;
     }
 }
+// Exclusion helper for HTAP delta merge on DEVICE: skip base rows whose indices were overwritten by a delta.
+// Sorted ascending excl[0..excl_n). Binary search per row; excl_n is small (1000+ deltas typical).
+__device__ __forceinline__ bool matrix_excluded_dev(uint32_t idx, const uint32_t* excl, size_t excl_n) {
+    if (!excl || excl_n == 0) return false;
+    size_t lo = 0, hi = excl_n;
+    while (lo < hi) {
+        size_t mid = lo + ((hi - lo) >> 1);
+        const uint32_t v = excl[mid];
+        if (v == idx) return true;
+        if (v < idx) lo = mid + 1; else hi = mid;
+    }
+    return false;
+}
 // GPU-4: predicate-filtered scalar reductions — the general sibling of the GPU-1 threshold kernels.
 // Each == matrix_cpu_reduce_pred(host, n, {cmp,a,b}, op). Sentinels: COUNT/SUM 0, MIN UINT64_MAX, MAX 0
 // (caller pre-inits `out` to the same: cudaMemset 0x00 for COUNT/SUM/MAX, 0xFF for MIN).
 // value_nulls (DM-3j/M1b): when non-null, rows where value_nulls[i]!=0 are skipped (SQL NULL semantics).
-__global__ void matrix_count_kernel_pred_u32(const uint32_t* data, size_t n, MatrixCmp c, uint32_t a, uint32_t b, unsigned long long* out, const uint8_t* value_nulls = nullptr) {
+// excl/excl_n (M5 Step2): sorted overridden-row indices to skip in base scan (HTAP delta merge on DEVICE).
+__global__ void matrix_count_kernel_pred_u32(const uint32_t* data, size_t n, MatrixCmp c, uint32_t a, uint32_t b, unsigned long long* out, const uint8_t* value_nulls = nullptr, const uint32_t* excl = nullptr, size_t excl_n = 0) {
     __shared__ unsigned long long blk; if (threadIdx.x == 0) blk = 0; __syncthreads();
     unsigned long long local = 0;
     const size_t stride = (size_t)gridDim.x * blockDim.x;
     for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride)
-        if ((!value_nulls || !value_nulls[i]) && matrix_pred_match_dev(data[i], c, a, b)) ++local;
+        if (!matrix_excluded_dev((uint32_t)i, excl, excl_n) && (!value_nulls || !value_nulls[i]) && matrix_pred_match_dev(data[i], c, a, b)) ++local;
     atomicAdd(&blk, local); __syncthreads();
     if (threadIdx.x == 0) atomicAdd(out, blk);
 }
-__global__ void matrix_sum_kernel_pred_u32(const uint32_t* data, size_t n, MatrixCmp c, uint32_t a, uint32_t b, unsigned long long* out, const uint8_t* value_nulls = nullptr) {
+__global__ void matrix_sum_kernel_pred_u32(const uint32_t* data, size_t n, MatrixCmp c, uint32_t a, uint32_t b, unsigned long long* out, const uint8_t* value_nulls = nullptr, const uint32_t* excl = nullptr, size_t excl_n = 0) {
     __shared__ unsigned long long blk; if (threadIdx.x == 0) blk = 0; __syncthreads();
     unsigned long long local = 0;
     const size_t stride = (size_t)gridDim.x * blockDim.x;
     for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride)
-        if ((!value_nulls || !value_nulls[i]) && matrix_pred_match_dev(data[i], c, a, b)) local += data[i];
+        if (!matrix_excluded_dev((uint32_t)i, excl, excl_n) && (!value_nulls || !value_nulls[i]) && matrix_pred_match_dev(data[i], c, a, b)) local += data[i];
     atomicAdd(&blk, local); __syncthreads();
     if (threadIdx.x == 0) atomicAdd(out, blk);
 }
-__global__ void matrix_min_kernel_pred_u32(const uint32_t* data, size_t n, MatrixCmp c, uint32_t a, uint32_t b, unsigned long long* out, const uint8_t* value_nulls = nullptr) {
+__global__ void matrix_min_kernel_pred_u32(const uint32_t* data, size_t n, MatrixCmp c, uint32_t a, uint32_t b, unsigned long long* out, const uint8_t* value_nulls = nullptr, const uint32_t* excl = nullptr, size_t excl_n = 0) {
     __shared__ unsigned long long blk; if (threadIdx.x == 0) blk = 0xFFFFFFFFFFFFFFFFull; __syncthreads();
     unsigned long long local = 0xFFFFFFFFFFFFFFFFull;
     const size_t stride = (size_t)gridDim.x * blockDim.x;
     for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride)
-        if ((!value_nulls || !value_nulls[i]) && matrix_pred_match_dev(data[i], c, a, b) && data[i] < local) local = data[i];
+        if (!matrix_excluded_dev((uint32_t)i, excl, excl_n) && (!value_nulls || !value_nulls[i]) && matrix_pred_match_dev(data[i], c, a, b) && data[i] < local) local = data[i];
     atomicMin(&blk, local); __syncthreads();
     if (threadIdx.x == 0) atomicMin(out, blk);
 }
-__global__ void matrix_max_kernel_pred_u32(const uint32_t* data, size_t n, MatrixCmp c, uint32_t a, uint32_t b, unsigned long long* out, const uint8_t* value_nulls = nullptr) {
+__global__ void matrix_max_kernel_pred_u32(const uint32_t* data, size_t n, MatrixCmp c, uint32_t a, uint32_t b, unsigned long long* out, const uint8_t* value_nulls = nullptr, const uint32_t* excl = nullptr, size_t excl_n = 0) {
     __shared__ unsigned long long blk; if (threadIdx.x == 0) blk = 0; __syncthreads();
     unsigned long long local = 0;
     const size_t stride = (size_t)gridDim.x * blockDim.x;
     for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride)
-        if ((!value_nulls || !value_nulls[i]) && matrix_pred_match_dev(data[i], c, a, b) && data[i] > local) local = data[i];
+        if (!matrix_excluded_dev((uint32_t)i, excl, excl_n) && (!value_nulls || !value_nulls[i]) && matrix_pred_match_dev(data[i], c, a, b) && data[i] > local) local = data[i];
     atomicMax(&blk, local); __syncthreads();
     if (threadIdx.x == 0) atomicMax(out, blk);
 }
@@ -451,17 +465,18 @@ __global__ void matrix_scan_kernel_ipt(const uint32_t* data, size_t n,
  */
 inline uint64_t matrix_gpu_reduce_dev_u32(const void* d_data, size_t n,
                                           MatrixPredicate pred, MatrixAggOp op, bool has_filter,
-                                          const uint8_t* value_nulls) {
+                                          const uint8_t* value_nulls,
+                                          const uint32_t* excl, size_t excl_n) {
     const MatrixCmp c = has_filter ? pred.cmp : MatrixCmp::GE;
     const uint32_t  a = has_filter ? pred.a   : 0u;            // GE 0 == every u32
     const uint32_t  b = has_filter ? pred.b   : 0u;
     const uint32_t* d = reinterpret_cast<const uint32_t*>(d_data);
     unsigned long long* d_out = nullptr; CUDA_CHECK(cudaMalloc(&d_out, sizeof(unsigned long long)));
     constexpr int TPB = 256, BLOCKS = 1024;
-    if (op == AGG_SUM)      { CUDA_CHECK(cudaMemset(d_out, 0x00, sizeof(*d_out))); matrix_sum_kernel_pred_u32<<<BLOCKS, TPB>>>(d, n, c, a, b, d_out, value_nulls); }
-    else if (op == AGG_MIN) { CUDA_CHECK(cudaMemset(d_out, 0xFF, sizeof(*d_out))); matrix_min_kernel_pred_u32<<<BLOCKS, TPB>>>(d, n, c, a, b, d_out, value_nulls); }
-    else if (op == AGG_MAX) { CUDA_CHECK(cudaMemset(d_out, 0x00, sizeof(*d_out))); matrix_max_kernel_pred_u32<<<BLOCKS, TPB>>>(d, n, c, a, b, d_out, value_nulls); }
-    else                    { CUDA_CHECK(cudaMemset(d_out, 0x00, sizeof(*d_out))); matrix_count_kernel_pred_u32<<<BLOCKS, TPB>>>(d, n, c, a, b, d_out, value_nulls); }
+    if (op == AGG_SUM)      { CUDA_CHECK(cudaMemset(d_out, 0x00, sizeof(*d_out))); matrix_sum_kernel_pred_u32<<<BLOCKS, TPB>>>(d, n, c, a, b, d_out, value_nulls, excl, excl_n); }
+    else if (op == AGG_MIN) { CUDA_CHECK(cudaMemset(d_out, 0xFF, sizeof(*d_out))); matrix_min_kernel_pred_u32<<<BLOCKS, TPB>>>(d, n, c, a, b, d_out, value_nulls, excl, excl_n); }
+    else if (op == AGG_MAX) { CUDA_CHECK(cudaMemset(d_out, 0x00, sizeof(*d_out))); matrix_max_kernel_pred_u32<<<BLOCKS, TPB>>>(d, n, c, a, b, d_out, value_nulls, excl, excl_n); }
+    else                    { CUDA_CHECK(cudaMemset(d_out, 0x00, sizeof(*d_out))); matrix_count_kernel_pred_u32<<<BLOCKS, TPB>>>(d, n, c, a, b, d_out, value_nulls, excl, excl_n); }
     CUDA_CHECK(cudaGetLastError());
     unsigned long long h = 0; CUDA_CHECK(cudaMemcpy(&h, d_out, sizeof(h), cudaMemcpyDeviceToHost));
     CUDA_CHECK(cudaFree(d_out));
@@ -469,7 +484,7 @@ inline uint64_t matrix_gpu_reduce_dev_u32(const void* d_data, size_t n,
 }
 inline uint64_t matrix_gpu_reduce_dev_u32(const void* d_data, size_t n,
                                           MatrixPredicate pred, MatrixAggOp op, bool has_filter) {
-    return matrix_gpu_reduce_dev_u32(d_data, n, pred, op, has_filter, nullptr);
+    return matrix_gpu_reduce_dev_u32(d_data, n, pred, op, has_filter, nullptr, nullptr, 0);
 }
 // Precondition: d_data/value_nulls are device pointers; d_data readable for n int64 elements (value_nulls n bytes when non-null).
 inline int64_t matrix_gpu_reduce_dev_i64(const void* d_data, size_t n,

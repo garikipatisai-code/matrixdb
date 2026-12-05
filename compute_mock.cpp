@@ -87,7 +87,7 @@ inline std::vector<std::string> matrixparse_tokenize(const std::string& s) {
 // GPU-3: defined in compute_cuda.cuh (included after this file in the nvcc TU). Reduce a DEVICE/VRAM-
 // resident column's bytes with the cross-checked GPU kernels; the return matches the CPU reducers'
 // encoding so execute_query's DEVICE path is bit-identical to its CPU path. value_nulls=device ptr (nullable).
-inline uint64_t matrix_gpu_reduce_dev_u32(const void* d, size_t n, MatrixPredicate pred, MatrixAggOp op, bool has_filter, const uint8_t* value_nulls);
+inline uint64_t matrix_gpu_reduce_dev_u32(const void* d, size_t n, MatrixPredicate pred, MatrixAggOp op, bool has_filter, const uint8_t* value_nulls, const uint32_t* excl = nullptr, size_t excl_n = 0);
 inline uint64_t matrix_gpu_reduce_dev_u32(const void* d, size_t n, MatrixPredicate pred, MatrixAggOp op, bool has_filter);
 inline int64_t  matrix_gpu_reduce_dev_i64(const void* d, size_t n, MatrixPredicateI64 pred, MatrixAggOp op, bool has_filter, const uint8_t* value_nulls);
 inline int64_t  matrix_gpu_reduce_dev_i64(const void* d, size_t n, MatrixPredicateI64 pred, MatrixAggOp op, bool has_filter);
@@ -2006,22 +2006,71 @@ private:
         if (col.tier() == MemorySpace::DEVICE) {
             const size_t nvals = col.size_bytes() / sizeof(uint32_t);
             const uint8_t* hnull = value_nulls(col_id, nvals);
-            if (deltas.empty()) {
-                uint8_t* dnull = nullptr;
-                bool mask_ok = true;
-                if (hnull) {
-                    cudaError_t e = cudaMalloc((void**)&dnull, nvals);
-                    if (e == cudaSuccess) e = cudaMemcpy(dnull, hnull, nvals, cudaMemcpyHostToDevice);
-                    if (e != cudaSuccess) { if (dnull) cudaFree(dnull); dnull = nullptr; mask_ok = false; }
-                }
-                if (mask_ok) {
+            // Upload null mask to device (if any).
+            uint8_t* dnull = nullptr;
+            bool mask_ok = true;
+            if (hnull) {
+                cudaError_t e = cudaMalloc((void**)&dnull, nvals);
+                if (e == cudaSuccess) e = cudaMemcpy(dnull, hnull, nvals, cudaMemcpyHostToDevice);
+                if (e != cudaSuccess) { if (dnull) cudaFree(dnull); dnull = nullptr; mask_ok = false; }
+            }
+            if (mask_ok) {
+                if (deltas.empty()) {
                     const uint64_t result = matrix_gpu_reduce_dev_u32(col.device_ptr(), nvals, pred, op, has_filter, dnull);
                     if (dnull) cudaFree(dnull);
                     maybe_rebalance();
                     return result;
                 }
+                // M5 Step2: zero-borrow DEVICE delta merge. Keep base pinned on DEVICE.
+                // Fold deltas LWW; build sorted exclusion list of in-range overridden indices;
+                // scan base on GPU excluding those; fold delta values on CPU (overridden clears NULL).
+                std::unordered_map<uint64_t, uint64_t> ov;
+                ov.reserve(deltas.size());
+                for (const auto& d : deltas) ov[d.key] = d.value;
+                std::vector<uint32_t> excl;
+                excl.clear();
+                excl.reserve(ov.size());
+                for (const auto& kv : ov) {
+                    if (kv.first < static_cast<uint64_t>(nvals)) excl.push_back(static_cast<uint32_t>(kv.first));
+                }
+                std::sort(excl.begin(), excl.end());
+                uint32_t* d_excl = nullptr;
+                if (!excl.empty()) {
+                    cudaError_t e = cudaMalloc((void**)&d_excl, excl.size() * sizeof(uint32_t));
+                    if (e == cudaSuccess) e = cudaMemcpy(d_excl, excl.data(), excl.size() * sizeof(uint32_t), cudaMemcpyHostToDevice);
+                    if (e != cudaSuccess) { if (d_excl) cudaFree(d_excl); d_excl = nullptr; /* alloc failed: fall through would be wrong; fail loud */ std::fprintf(stderr, "scan_tiered_column: excl upload failed\n"); std::abort(); }
+                }
+                const uint64_t base_res = matrix_gpu_reduce_dev_u32(col.device_ptr(), nvals, pred, op, has_filter, dnull, d_excl, excl.size());
+                if (d_excl) cudaFree(d_excl);
+                if (dnull) cudaFree(dnull);
+
+                // Fold delta values (in-range overridden + OOB) on CPU with same semantics as merged scan.
+                auto matches = [&](uint32_t x) -> bool { return !has_filter || matrix_pred_match(x, pred); };
+                uint64_t d_sum = 0, d_cnt = 0, d_min = UINT64_MAX, d_max = 0;
+                bool d_has = false;
+                for (const auto& kv : ov) {
+                    const uint32_t v = static_cast<uint32_t>(kv.second);
+                    if (!matches(v)) continue;
+                    if (op == AGG_SUM) d_sum += v;
+                    else if (op == AGG_MIN) { if (!d_has || v < d_min) d_min = v; d_has = true; }
+                    else if (op == AGG_MAX) { if (!d_has || v > d_max) d_max = v; d_has = true; }
+                    else /* COUNT or default */ d_cnt += 1;
+                }
+                uint64_t result = base_res;
+                if (op == AGG_SUM) result = base_res + d_sum;
+                else if (op == AGG_MIN) { result = (!d_has) ? base_res : ((base_res < d_min) ? base_res : d_min); }
+                else if (op == AGG_MAX) {
+                    // base_res is 0 when no matching base rows (sentinel) or when real max is 0.
+                    // If deltas contributed, max(base_res,d_max) is correct in both cases.
+                    // If no delta contributed, base_res is the answer (0 = no match or real 0).
+                    if (d_has) result = (base_res > d_max) ? base_res : d_max;
+                    else result = base_res;
+                }
+                else /* COUNT or default */ result = base_res + d_cnt;
+                maybe_rebalance();
+                return result;
             }
-            // Deltas pending (or mask upload failed): fall through to HOST borrow + merge.
+            // Mask upload failed: fall through to HOST borrow + merge.
         }
 #endif
         const MemorySpace home = col.tier();

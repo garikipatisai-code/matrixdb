@@ -84,6 +84,7 @@ SOURCES = ["types.hpp", "ring_buffer.hpp", "compute.hpp",
            "test_gpu_typed.cu",
            "test_gpu_catalog.cu",
            "test_gpu_catalog_grouped.cu",
+           "test_gpu_htap_sync.cu",
            "bench_gpu_roofline.cu"]
 
 def code(src):
@@ -546,6 +547,15 @@ cells += [
        "round — a predicate-gated variant of the 4e-verified unfiltered kernel)."),
     code("!nvcc -std=c++17 -O3 -x cu -D_GNU_SOURCE -Xcompiler -pthread "
          "-DMATRIX_USE_CUDA test_gpu_catalog_grouped.cu -o test_gpu_catalog_grouped && ./test_gpu_catalog_grouped"),
+    md("## 4h2. M5 Step2 zero-borrow DEVICE delta merge (needs GPU)\n"
+       "\n"
+       "HTAP freshness on the GPU path: a DEVICE-resident column with pending ColumnDeltas is scanned "
+       "**in place on VRAM** (no HOST borrow, no cold_borrows++). Base rows overwritten by deltas are "
+       "skipped via a sorted exclusion list on device; delta values are folded exactly (COUNT/SUM/MIN/MAX, "
+       "predicates, NULL masks where overridden clears NULL). Asserts GPU==CPU and cold_borrows==0 over "
+       "appends, min/max/sum-row overwrites, predicates, NULLs, and 1000+ deltas."),
+    code("!nvcc -std=c++17 -O3 -x cu -D_GNU_SOURCE -Xcompiler -pthread "
+         "-DMATRIX_USE_CUDA test_gpu_htap_sync.cu -o test_gpu_htap_sync && ./test_gpu_htap_sync"),
     md("## 4i. GPU roofline + fusion lever (needs T4 GPU)\n"
        "Turns \"are we taking full advantage of the GPU?\" into numbers. `bench_gpu_roofline.cu` measures, on "
        "this card: achieved DRAM bandwidth of a resident scan vs the card's **theoretical peak** (% of "
