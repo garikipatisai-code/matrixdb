@@ -1,1 +1,25 @@
-{"plan":"docs/plans/m10-enterprise.md","plan_sha256":"TODO","tasks":[{"task":"Step1","verify":"g++/nvcc/tvht","exit":0,"at":"2026-12-05T18:41:24Z"},{"task":"Step2","verify":"tm10+tght+tvht","exit":0,"at":"2026-12-05T18:54:01Z"}]}
+{
+  "plan": "docs/plans/m10-enterprise.md",
+  "plan_sha256": "TODO",
+  "tasks": [
+    {
+      "task": "Step1",
+      "verify": "g++/nvcc/tvht",
+      "exit": 0,
+      "at": "2026-12-05T18:41:24Z"
+    },
+    {
+      "task": "Step2",
+      "verify": "tm10+tght+tvht",
+      "exit": 0,
+      "at": "2026-12-05T18:54:01Z"
+    },
+    {
+      "task": "Step3.1-P2200-1M",
+      "verify": "/tmp/bm10 exit 0",
+      "exit": 0,
+      "at": "2026-12-05T19:05:08Z",
+      "note": "L4-10M blocked: colab-mcp tools removed"
+    }
+  ]
+}
