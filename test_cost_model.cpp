@@ -87,15 +87,22 @@ int main() {
     {
         CostModel cmr(discrete);
         const size_t bytes = 64u * 1024 * 1024; // 64 MB
+        // P2200 calibrated defaults (M5 retune): 26.6/157.9/9.0 GB/s
+        const double host_1mb = cmr.host_scan_us(1000000);
+        const double expected_host_1mb = 1000000.0 / 26600.0;
+        assert(host_1mb > expected_host_1mb - 0.01 && host_1mb < expected_host_1mb + 0.01 && "host scan must use 26600 B/us (P2200)");
+        const double dev_1mb = cmr.device_scan_us(1000000, true);
+        const double expected_dev_1mb = 30.0 + 1000000.0 / 157940.0;
+        assert(dev_1mb > expected_dev_1mb - 0.01 && dev_1mb < expected_dev_1mb + 0.01 && "device scan must use 157940 B/us (P2200)");
         const double res = cmr.device_scan_us(bytes, true);
         const double res_default = cmr.device_scan_us(bytes); // back-compat default (resident)
         assert(res == res_default && "default is resident (back-compat)");
         const double nonres = cmr.device_scan_us(bytes, false);
         assert(nonres > res && "non-resident must include PCIe H2D transfer");
         const double delta = nonres - res;
-        const double expected_pcie = static_cast<double>(bytes) / 12000.0; // 12 GB/s = 12000 B/us
+        const double expected_pcie = static_cast<double>(bytes) / 9020.0; // 9.02 GB/s = 9020 B/us (P2200 measured)
         const double err = delta > expected_pcie ? (delta - expected_pcie) : (expected_pcie - delta);
-        assert(err < 1.0 && "PCIe delta must be bytes/12000 (12 GB/s)");
+        assert(err < 1.0 && "PCIe delta must be bytes/9020 (9.02 GB/s P2200)");
         // monotonic in bytes for both modes
         bool mono_res = true, mono_nonres = true;
         double prev_r = 0.0, prev_n = 0.0;
