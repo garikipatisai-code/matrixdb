@@ -4,6 +4,7 @@
   "tasks": [
     {"task": "T1-wal", "verify": "/tmp/t1wal PASS 5000/27/checkpoint", "exit": 0, "at": "2026-12-05T20:44:26Z"},
     {"task": "T2-compactor", "verify": "/tmp/tm11t2 PASS 9514/oracle/deltas0", "exit": 0, "at": "2026-12-05T20:48:29Z"},
-    {"task": "T3-test", "verify": "tm11 3CASE + tght/tvht/tm10 all PASS", "exit": 0, "at": "2026-12-05T20:56:55Z"}
+    {"task": "T3-test", "verify": "tm11 3CASE + tght/tvht/tm10 all PASS", "exit": 0, "at": "2026-12-05T20:56:55Z"},
+    {"task": "T3-bound", "verify": "tm11 exit 0 maxdelta 5951<8000", "exit": 0, "at": "2026-12-05T20:58:28Z"}
   ]
 }
