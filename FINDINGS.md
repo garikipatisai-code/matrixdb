@@ -401,3 +401,50 @@ the durable part.*
   nvcc -O3 -std=c++17 -arch=sm_61 -DMATRIX_USE_CUDA test_gpu_vector_htap.cu -o /tmp/tvht && /tmp/tvht
   ```
 - **Caveats:** (1) 1000-overwrite deviation — all 1000 deltas overwrite rows 0..999 (no vector append API exists; scalar append/OOB path proven in M5), unlike M6/M7 (500 overwrites + 500 appends). (2) Resident VRAM (vector+metadata pre-pinned; not an end-to-end ingest-to-query claim). (3) U32 metadata filter only; vector float32; dot-product scoring; K=10. (4) CPU borrow is counted separately from the GPU zero-borrow check (cold_borrows delta measured across the GPU path). (5) P0 warmed (2 untimed warmups); single-card P2200 CC6.1, nvcc 12.4.
+
+---
+
+## 13. 2026-12-05 Colab 3-GPU scaling (T4 + L4 verified)
+
+- **What:** Cross-GPU scaling of the M7 DuckDB head-to-head and the M8 hybrid vector top-K, reproduced on Colab T4 and L4 per the portable-arch harness (`MATRIXDB_SM` / nvidia-smi auto-detect). All results exact-match (PARITY PASS / MATCH) with zero-borrow (`cold_borrows=0`, no HOST migrate). Numbers below are the verified Colab figures; P2200 column is the local baseline from §11/§12.
+- **Hardware:**
+
+| GPU | VRAM | CC | nvcc | host nproc | DuckDB | DuckDB threads |
+|---|---|---|---|---:|---|---:|
+| Quadro P2200 (local) | — | 6.1 | 12.4 | 12 | 2.0.1 | 12 |
+| Tesla T4 (Colab) | 15360 MiB | 7.5 | 13.0 | 2 | 1.3.2 | 12 (harness PRAGMA, oversubscribed) |
+| NVIDIA L4 (Colab) | 23034 MiB | 8.9 | 13.0 | 12 | 1.3.2 | 12 |
+
+- **M7 (64M U32, 256 MB value + 256 MB gkey, 1000 deltas 500+500, 2 warmups, median/p99 x10, exact parity, zero_borrow=true, cold_borrows=0):** W1 = read-only scan; W2 = live HTAP (write + scan); W3 = live HTAP GROUP BY (64 groups). MatrixDB write/scan/total in ms; effective scan GB/s = value bytes (256 MB W1/W2, 512 MB W3) / scan ms. Speedup = DuckDB total / MatrixDB total (median).
+
+| GPU | Workload | MDB write (med/p99) | MDB scan (med/p99, GB/s) | MDB total (med/p99) | DuckDB total (med/p99) | Speedup |
+|---|---|---:|---:|---:|---:|---:|
+| P2200 | W1 | — | 3.090 / 3.114 (82.85) | 3.090 / 3.114 | 81.203 / 82.523 | 26.28x |
+| P2200 | W2 | 0.020 / 0.020 (689.40x) | 2.994 / 3.002 (85.50) | 3.014 / 3.022 | 95.985 / 103.115 | 31.85x |
+| P2200 | W3 | 0.019 / 0.110 (966.47x) | 5.319 / 7.200 (96.26) | 5.338 / 7.219 | 103.247 / 106.458 | 19.34x |
+| T4 | W1 | — | 3.172 / 3.187 (80.71) | 3.172 / 3.187 | 862.477 / 1529.520 | 271.87x |
+| T4 | W2 | 0.019 / 0.025 (11944x) | 3.054 / 3.159 (83.82) | 3.076 / 3.178 | 1126.910 / 1875.746 | 366.35x |
+| T4 | W3 | 0.019 / 0.040 (11991x) | 2.669 / 2.676 (191.83) | 2.689 / 2.715 | 1517.341 / 2591.356 | 564.22x |
+| L4 | W1 | — | 1.645 / 1.659 (155.62) | 1.645 / 1.659 | 155.796 / 160.021 | 94.69x |
+| L4 | W2 | 0.019 / 0.028 (2588x) | 1.630 / 1.645 (157.06) | 1.649 / 1.666 | 208.804 / 215.340 | 126.62x |
+| L4 | W3 | 0.019 / 0.025 (2779x) | 2.007 / 2.027 (255.11) | 2.025 / 2.047 | 303.909 / 307.888 | 150.08x |
+
+  Write-speedup in parentheses for W2/W3 is MatrixDB write vs DuckDB write (median). Parity exact all: W1 sum=103079217135330829 cnt=32000000; W2 sum=103080032118792597 cnt=32000253; W3 group_total=137440040407833434 (64 groups).
+
+- **M8 (1M x 128 f32 = 512 MB vector + 1M U32 = 4 MB metadata, 1000 in-range overwrites rows 0..999, K=10, 2 warmups, median/p99 x10, exact GPU==CPU match, zero-borrow cold_borrows unchanged):** selectivity 100% (no filter), 50% (LE49), 10% (EQ5). GB/s = 512 MB / ms.
+
+| GPU | Selectivity | CPU med/p99 (ms) (GB/s) | GPU med/p99 (ms) (GB/s) | Speedup |
+|---|---|---:|---:|---:|
+| P2200 | 100% | 638.086 / 655.078 (0.80) | 39.815 / 42.194 (12.86) | 16.03x |
+| P2200 | 50% | 627.857 / 643.269 (0.82) | 16.401 / 18.354 (31.22) | 38.28x |
+| P2200 | 10% | 620.340 / 627.627 (0.83) | 2.864 / 3.546 (178.77) | 216.59x |
+| T4 | 100% | 934.183 / 1169.680 (0.55) | 25.454 / 31.430 (20.11) | 36.70x |
+| T4 | 50% | 888.973 / 1098.748 (0.58) | 18.422 / 20.552 (27.79) | 48.26x |
+| T4 | 10% | 834.557 / 864.245 (0.61) | 2.630 / 3.416 (194.71) | 317.38x |
+| L4 | 100% | 851.224 / 855.939 (0.60) | 13.706 / 13.982 (37.36) | 62.11x |
+| L4 | 50% | 843.310 / 847.198 (0.61) | 7.805 / 8.128 (65.60) | 108.05x |
+| L4 | 10% | 830.865 / 838.786 (0.62) | 1.640 / 2.327 (312.17) | 506.58x |
+
+- **nproc note:** DuckDB baselines are NOT cross-comparable across GPUs — host nproc differs (P2200 12, T4 2, L4 12) and the T4 harness oversubscribes DuckDB to 12 threads on 2 cores. GPU medians (scan ms / effective GB/s) are the portable row; speedups mix a GPU-resident engine against a CPU baseline whose quality varies by host. Treat cross-GPU speedup deltas as host-dependent, not device-dependent.
+- **Caveats (unchanged from §11/§12):** resident VRAM (data pre-loaded; not an end-to-end ingest-to-query claim); U32 scope for M7 (I64/F64 scalar zero-borrow done, typed grouped ERR-open per M6); M8 U32 metadata + float32 vector, dot-product, K=10, 1000 in-range overwrites (no vector append API); DuckDB in-memory warm; P0 warmed (M8 warmup iters; M6 92.14 P8 contention debunked); exact parity/PASS all; zero-borrow true, cold_borrows 0.
+- **Repro (Colab):** `SM=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader | head -n1 | tr -d '.')` (=75 on T4, =89 on L4); `git clone https://github.com/garikipatisai-code/matrixdb.git`; `pip install -q duckdb`; `nvcc -O3 -std=c++17 -arch=sm_${SM} -DMATRIX_USE_CUDA bench_htap_duckdb.cu -o /tmp/opencode/bench_htap_duckdb`; `python3 bench_vs_duckdb.py`; `nvcc -O3 -std=c++17 -arch=sm_${SM} -DMATRIX_USE_CUDA bench_vector_htap.cu -o /tmp/bvht`; `/tmp/bvht`. Same flow on L4 (SM=89).

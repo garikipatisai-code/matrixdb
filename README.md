@@ -66,6 +66,36 @@ Caveats: resident VRAM (pre-pinned, not end-to-end ingest); U32 metadata filter 
 1000-overwrite deviation (no vector append API; scalar append/OOB proven M5); CPU borrow counted
 separately from the GPU zero-borrow check.
 
+## 3-GPU scaling (T4 + L4 verified)
+
+Cross-GPU reproduction of the M7 DuckDB head-to-head and the M8 hybrid vector top-K, via the
+portable-arch harness (`MATRIXDB_SM` / nvidia-smi auto-detect). Exact parity/PASS and zero-borrow
+(`cold_borrows=0`) on all three. GPU medians are the portable row; DuckDB baselines are host-dependent
+(see nproc note).
+
+Hardware: P2200 (CC6.1, nvcc 12.4, nproc 12, DuckDB 2.0.1 t=12); T4 (15360 MiB, CC7.5, nvcc 13.0,
+nproc 2, DuckDB 1.3.2 t=12 oversubscribed); L4 (23034 MiB, CC8.9, nvcc 13.0, nproc 12, DuckDB 1.3.2 t=12).
+
+M7 (64M U32, 1000 deltas, exact parity, zero-borrow) — MatrixDB scan ms (GB/s) vs DuckDB total ms, speedup:
+
+| GPU | W1 RO scan | W2 HTAP (write / scan / total) | W3 HTAP GROUP BY (write / scan / total) | Speedup (W1 / W2 / W3) |
+|---|---|---|---|---|
+| P2200 | 3.090 (82.85) vs 81.203 | 0.020 / 2.994 (85.50) / 3.014 vs 95.985 | 0.019 / 5.319 (96.26) / 5.338 vs 103.247 | 26.28 / 31.85 / 19.34x |
+| T4 | 3.172 (80.71) vs 862.477 | 0.019 / 3.054 (83.82) / 3.076 vs 1126.910 | 0.019 / 2.669 (191.83) / 2.689 vs 1517.341 | 271.87 / 366.35 / 564.22x |
+| L4 | 1.645 (155.62) vs 155.796 | 0.019 / 1.630 (157.06) / 1.649 vs 208.804 | 0.019 / 2.007 (255.11) / 2.025 vs 303.909 | 94.69 / 126.62 / 150.08x |
+
+M8 (1M x 128 f32 + 1M U32, 1000 overwrites, K=10) — GPU ms (GB/s) and speedup vs CPU:
+
+| GPU | 100% | 50% | 10% |
+|---|---|---|---|
+| P2200 | 39.815 (12.86) / 16.03x | 16.401 (31.22) / 38.28x | 2.864 (178.77) / 216.59x |
+| T4 | 25.454 (20.11) / 36.70x | 18.422 (27.79) / 48.26x | 2.630 (194.71) / 317.38x |
+| L4 | 13.706 (37.36) / 62.11x | 7.805 (65.60) / 108.05x | 1.640 (312.17) / 506.58x |
+
+**nproc note:** host nproc differs (P2200 12, T4 2, L4 12) and the T4 harness oversubscribes DuckDB to 12 threads on 2 cores, so DuckDB baselines are not cross-comparable across GPUs. GPU medians (scan ms / effective GB/s) are the portable row; cross-GPU speedup deltas reflect host baseline quality, not device quality.
+
+Repro (Colab): `SM=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader | head -n1 | tr -d '.')`; `git clone https://github.com/garikipatisai-code/matrixdb.git`; `pip install -q duckdb`; `nvcc -O3 -std=c++17 -arch=sm_${SM} -DMATRIX_USE_CUDA bench_htap_duckdb.cu -o /tmp/opencode/bench_htap_duckdb`; `python3 bench_vs_duckdb.py`; `nvcc -O3 -std=c++17 -arch=sm_${SM} -DMATRIX_USE_CUDA bench_vector_htap.cu -o /tmp/bvht`; `/tmp/bvht`.
+
 ## What it does now
 
 A real analytical engine, not just a count-scan demo — the CPU surface is feature-complete and the
