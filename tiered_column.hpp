@@ -5,13 +5,20 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
+#include <mutex>
 #include <string>
 #include <vector>
 #include <atomic>
+#include <unordered_map>
 #include <unistd.h>   // getpid — per-process COLD-file namespace
 #if defined(MATRIX_USE_CUDA)
 #include <cuda_runtime.h>
 #endif
+
+// Append-only delta record for HTAP freshness (M4): a committed point-op write (key=row,
+// value=new value) buffered against a registered column. Scans merge these into the result
+// without copying the base column (no full re-copy per write).
+struct ColumnDelta { uint64_t key = 0; uint64_t value = 0; };
 
 // A column's bytes resident in exactly ONE tier (HOST/DEVICE/COLD). migrate_to() moves
 // them by always staging through HOST: read the bytes to a host buffer, free the source
@@ -84,6 +91,70 @@ public:
         uint64_t sum = 0;
         for (unsigned char c : b) sum += c;
         return sum;
+    }
+
+    // --- HTAP ColumnDelta buffer (append-only, thread-safe) ---
+    // Cap to bound memory under a write-flood (M4 DoS hardening). On hit the caller folds/compacts.
+    static constexpr size_t MAX_DELTAS = 1u << 20; // 1,048,576 deltas (~16 MiB)
+
+    // Append a committed point write. No base-column copy; deltas merge at scan time.
+    // Returns false when the cap is reached (caller must compact then retry).
+    bool append_delta(uint64_t key, uint64_t value) {
+        std::lock_guard<std::mutex> lk(delta_mu_);
+        if (deltas_.size() >= MAX_DELTAS) return false;
+        deltas_.push_back(ColumnDelta{key, value});
+        return true;
+    }
+    // Snapshot the pending deltas under lock (so scans can merge a stable view).
+    std::vector<ColumnDelta> snapshot_deltas() const {
+        std::lock_guard<std::mutex> lk(delta_mu_);
+        return deltas_;
+    }
+    size_t delta_count() const {
+        std::lock_guard<std::mutex> lk(delta_mu_);
+        return deltas_.size();
+    }
+    // Drop all pending deltas (caller holds no delta_mu_).
+    void clear_deltas() {
+        std::lock_guard<std::mutex> lk(delta_mu_);
+        deltas_.clear();
+    }
+    // Fold pending u32 deltas into the HOST base (last-write-wins), then clear deltas.
+    // In-range keys overwrite base cells; out-of-range keys extend the base so semantics
+    // match scan_tiered_column_u32_merged (which treats them as extra rows). Requires HOST.
+    // Returns number of deltas remaining (0 on success; unchanged count if not HOST).
+    size_t compact_u32_deltas() {
+        std::lock_guard<std::mutex> lk(delta_mu_);
+        if (deltas_.empty()) return 0;
+        if (tier_ != MemorySpace::HOST) return deltas_.size();
+        std::unordered_map<uint64_t, uint64_t> ov;
+        ov.reserve(deltas_.size());
+        for (const auto& d : deltas_) ov[d.key] = d.value;
+        deltas_.clear();
+        const size_t nvals = size_ / sizeof(uint32_t);
+        uint64_t max_key = 0; bool has_oob = false;
+        for (const auto& kv : ov) {
+            if (kv.first >= static_cast<uint64_t>(nvals)) { has_oob = true; if (kv.first > max_key) max_key = kv.first; }
+        }
+        if (has_oob) {
+            const size_t new_nvals = static_cast<size_t>(max_key) + 1;
+            const size_t new_bytes = new_nvals * sizeof(uint32_t);
+            if (new_bytes > host_.size()) {
+                host_.resize(new_bytes, 0); // zero-fill new slots
+                size_ = new_bytes;
+            }
+        }
+        uint32_t* base = reinterpret_cast<uint32_t*>(host_.data());
+        const size_t nvals2 = size_ / sizeof(uint32_t);
+        for (const auto& kv : ov) {
+            if (kv.first < static_cast<uint64_t>(nvals2)) {
+                base[kv.first] = static_cast<uint32_t>(kv.second);
+            } else {
+                // Should not happen after extend; keep as delta to preserve semantics.
+                deltas_.push_back(ColumnDelta{kv.first, kv.second});
+            }
+        }
+        return deltas_.size();
     }
 
 #if defined(MATRIX_USE_CUDA)
@@ -162,4 +233,8 @@ private:
     MemorySpace tier_;
     const uint64_t serial_ = next_serial();
     std::vector<unsigned char> host_;
+    // HTAP: append-only committed-write deltas (merged on scan). Guarded for concurrent
+    // writers (commit) and readers (scan) — (b) race-free under TSan.
+    mutable std::mutex delta_mu_;
+    std::vector<ColumnDelta> deltas_;
 };

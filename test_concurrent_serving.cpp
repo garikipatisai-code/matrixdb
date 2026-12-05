@@ -125,6 +125,35 @@ int main() {
         assert(matrix_deserialize_response(srv.serve(matrix_serialize_request(ureq)), uresp));
         assert(uresp.status == static_cast<uint32_t>(MatrixQueryStatus::ERR_UNKNOWN_COLUMN) && uresp.results.empty());
         std::printf("[ConcurrentServer escalation -> exclusive] ok\n");
+
+        // Regression (M4 HIGH): a partial-grant principal must NOT run a cross-column QUERY when
+        // filter_col is not granted. The shared fast path must mirror server.hpp's filter_col auth.
+        {
+            CPUMockEngine eng6;
+            const size_t M2 = 256;
+            std::vector<uint32_t> a(M2), b(M2);
+            for (size_t i = 0; i < M2; ++i) { a[i] = static_cast<uint32_t>(i); b[i] = static_cast<uint32_t>(i % 10); }
+            eng6.load_scan_column(1, a.data(), M2);
+            eng6.load_scan_column(2, b.data(), M2);
+            AccessPolicy pol6;
+            pol6.allow_column(/*principal=*/42, /*col=*/1); // may read value col 1, NOT filter col 2
+            ConcurrentServer srv6(eng6, pol6);
+
+            MatrixRequest cross; cross.kind = ReqKind::QUERY;
+            cross.query = MatrixQuery{.value_col = 1, .agg = AGG_SUM, .has_filter = true,
+                                      .threshold = 5, .cmp = MatrixCmp::GT, .filter_col = 2};
+            MatrixResponse cresp;
+            assert(matrix_deserialize_response(srv6.serve(matrix_serialize_request(cross), /*principal=*/42), cresp));
+            assert(cresp.status == static_cast<uint32_t>(ServerStatus::ERR_FORBIDDEN) && cresp.results.empty());
+
+            // Sanity: same principal CAN query col 1 with no cross-column filter.
+            MatrixRequest okq; okq.kind = ReqKind::QUERY;
+            okq.query = MatrixQuery{.value_col = 1, .agg = AGG_COUNT};
+            MatrixResponse okresp;
+            assert(matrix_deserialize_response(srv6.serve(matrix_serialize_request(okq), /*principal=*/42), okresp));
+            assert(okresp.status == static_cast<uint32_t>(ServerStatus::OK));
+            std::printf("[ConcurrentServer filter_col auth regression] ok\n");
+        }
     }
 
     // Throughput (informational, not asserted — timing is environment-dependent): the same total read work

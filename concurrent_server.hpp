@@ -35,7 +35,8 @@ public:
             {
                 std::shared_lock<std::shared_mutex> r(mu_);
                 const bool authorized = policy_.can_query(principal, req.query.value_col)
-                                      && (!req.query.grouped || policy_.can_query(principal, req.query.key_col));
+                                      && (!req.query.grouped || policy_.can_query(principal, req.query.key_col))
+                                      && (req.query.filter_col == 0 || req.query.filter_col == req.query.value_col || policy_.can_query(principal, req.query.filter_col));
                 if (!authorized)                                   // FORBIDDEN: matrix_serve answers, no engine touch
                     return matrix_serve(eng_, policy_, principal, req_bytes);
                 std::vector<uint64_t> out;

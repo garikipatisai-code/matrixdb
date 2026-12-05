@@ -294,6 +294,15 @@ public:
     MemorySpace manager_tier(uint64_t id) const { return tier_mgr_.tier_of(id); }
     size_t host_resident_bytes() const { return tier_mgr_.resident_bytes(MemorySpace::HOST); }
     uint64_t column_checksum(uint64_t id) const { return catalog_.at(id)->checksum(); }
+    // HTAP sync (M4): register a catalog column to receive committed kv_ writes as append-only
+    // ColumnDeltas. Scans merge deltas so point writes are immediately visible (no full re-copy).
+    void enable_htap_sync(uint64_t id) {
+        assert(catalog_has(id) && "enable_htap_sync: unknown column id");
+        htap_sync_cols_.insert(id);
+    }
+    const void* column_host_ptr(uint64_t id) const { return catalog_.at(id)->host_ptr(); }
+    size_t column_size_bytes(uint64_t id) const { return catalog_.at(id)->size_bytes(); }
+    size_t column_delta_count(uint64_t id) const { return catalog_.at(id)->delta_count(); }
     // A column's element type (DM-3a). Absent from col_types_ ⇒ U32 (every legacy/untagged column).
     MatrixType column_type(uint64_t id) const { auto it = col_types_.find(id); return it == col_types_.end() ? MatrixType::U32 : it->second; }
 
@@ -1132,6 +1141,7 @@ public:
     ReadOutcome execute_query_shared_impl(const MatrixQuery& q, std::vector<uint64_t>& out) {
         out.clear();
         if (!host_resident(q.value_col) || null_masks_.count(q.value_col)) return ReadOutcome::NEEDS_EXCLUSIVE;
+        if (catalog_.at(q.value_col)->delta_count() != 0) return ReadOutcome::NEEDS_EXCLUSIVE; // HTAP: deltas need merge on exclusive path
         const MatrixType vty = column_type(q.value_col);
         const void* vp = catalog_.at(q.value_col)->host_ptr();
         const size_t n = column_rows(q.value_col);
@@ -1942,49 +1952,92 @@ private:
         return result;
     }
 
+    // Merge U32 ColumnDeltas (last-write-wins) into a scalar aggregate result.
+    // No base-column copy: we scan base values and overlay the folded delta map.
+    uint64_t scan_tiered_column_u32_merged(const uint32_t* vals, size_t nvals, const uint8_t* nulls,
+                                           const std::vector<ColumnDelta>& deltas,
+                                           MatrixPredicate pred, MatrixAggOp op, bool has_filter) {
+        std::unordered_map<uint64_t, uint64_t> ov;
+        ov.reserve(deltas.size());
+        for (const auto& d : deltas) ov[d.key] = d.value;
+        auto matches = [&](uint32_t x) -> bool { return !has_filter || matrix_pred_match(x, pred); };
+        auto base_is_null = [&](size_t i) -> bool { return nulls && nulls[i] != 0; };
+        uint64_t sum = 0, cnt = 0, minv = UINT64_MAX, maxv = 0;
+        bool has = false;
+        for (size_t i = 0; i < nvals; ++i) {
+            auto it = ov.find(static_cast<uint64_t>(i));
+            const bool overridden = (it != ov.end());
+            if (!overridden && base_is_null(i)) continue;
+            const uint32_t v = overridden ? static_cast<uint32_t>(it->second) : vals[i];
+            if (!matches(v)) continue;
+            if (op == AGG_SUM) sum += v;
+            else if (op == AGG_COUNT) cnt += 1;
+            else if (op == AGG_MIN) { if (!has || v < minv) minv = v; has = true; }
+            else if (op == AGG_MAX) { if (!has || v > maxv) maxv = v; has = true; }
+        }
+        for (const auto& kv : ov) {
+            if (kv.first < static_cast<uint64_t>(nvals)) continue;
+            const uint32_t v = static_cast<uint32_t>(kv.second);
+            if (!matches(v)) continue;
+            if (op == AGG_SUM) sum += v;
+            else if (op == AGG_COUNT) cnt += 1;
+            else if (op == AGG_MIN) { if (!has || v < minv) minv = v; has = true; }
+            else if (op == AGG_MAX) { if (!has || v > maxv) maxv = v; has = true; }
+        }
+        if (op == AGG_SUM) return sum;
+        if (op == AGG_COUNT) return cnt;
+        if (op == AGG_MIN) return has ? minv : UINT64_MAX;
+        if (op == AGG_MAX) return has ? maxv : 0;
+        return cnt;
+    }
+
     uint64_t scan_tiered_column(uint64_t col_id, MatrixPredicate pred, MatrixAggOp op, bool has_filter = true) {
         auto it = catalog_.find(col_id);
         if (it == catalog_.end()) {
-            assert(false && "scan of unregistered column id"); // debug: catch the caller bug
+            assert(false && "scan of unregistered column id");
             std::cerr << "CPUMockEngine: scan of unregistered column id " << col_id
-                      << " — empty result\n";                 // release: diagnosable, no null-deref
+                      << " — empty result\n";
             return 0;
         }
         TieredColumn& col = *it->second;
-        tier_mgr_.record_access(col_id, col.size_bytes());          // heat signal
+        tier_mgr_.record_access(col_id, col.size_bytes());
+        const auto deltas = col.snapshot_deltas();
 #if defined(MATRIX_USE_CUDA)
-        if (col.tier() == MemorySpace::DEVICE) {                    // GPU-3: reduce in VRAM, no borrow-down
+        if (col.tier() == MemorySpace::DEVICE) {
             const size_t nvals = col.size_bytes() / sizeof(uint32_t);
             const uint8_t* hnull = value_nulls(col_id, nvals);
-            uint8_t* dnull = nullptr;
-            bool mask_ok = true;
-            if (hnull) {
-                cudaError_t e = cudaMalloc((void**)&dnull, nvals);
-                if (e == cudaSuccess) e = cudaMemcpy(dnull, hnull, nvals, cudaMemcpyHostToDevice);
-                if (e != cudaSuccess) { if (dnull) cudaFree(dnull); dnull = nullptr; mask_ok = false; }
+            if (deltas.empty()) {
+                uint8_t* dnull = nullptr;
+                bool mask_ok = true;
+                if (hnull) {
+                    cudaError_t e = cudaMalloc((void**)&dnull, nvals);
+                    if (e == cudaSuccess) e = cudaMemcpy(dnull, hnull, nvals, cudaMemcpyHostToDevice);
+                    if (e != cudaSuccess) { if (dnull) cudaFree(dnull); dnull = nullptr; mask_ok = false; }
+                }
+                if (mask_ok) {
+                    const uint64_t result = matrix_gpu_reduce_dev_u32(col.device_ptr(), nvals, pred, op, has_filter, dnull);
+                    if (dnull) cudaFree(dnull);
+                    maybe_rebalance();
+                    return result;
+                }
             }
-            if (mask_ok) {
-                const uint64_t result = matrix_gpu_reduce_dev_u32(col.device_ptr(), nvals, pred, op, has_filter, dnull);
-                if (dnull) cudaFree(dnull);
-                maybe_rebalance();
-                return result;
-            }
-            // mask upload failed -> fall through to HOST path
+            // Deltas pending (or mask upload failed): fall through to HOST borrow + merge.
         }
 #endif
-
         const MemorySpace home = col.tier();
-        if (home != MemorySpace::HOST) { ++cold_borrows_; col.migrate_to(MemorySpace::HOST); } // pull SSD->RAM to scan
+        if (home != MemorySpace::HOST) { ++cold_borrows_; col.migrate_to(MemorySpace::HOST); }
         const uint32_t* vals = reinterpret_cast<const uint32_t*>(col.host_ptr());
         const size_t nvals = col.size_bytes() / sizeof(uint32_t);
         const uint8_t* nulls = value_nulls(col_id, nvals);
-        const uint64_t result = has_filter ? matrix_cpu_reduce_pred(vals, nvals, pred, op, nulls)
-                                           : (nulls ? matrix_cpu_reduce_all_nullable(vals, nvals, op, nulls)
-                                                    : matrix_cpu_reduce_all(vals, nvals, op));
-        // ponytail: returning the borrow rewrites the COLD file each cold scan; skip-if-unchanged
-        // (or a TierManager note_residency) is the upgrade path if cold-scan churn ever matters.
-        if (home != MemorySpace::HOST) col.migrate_to(home);        // return the borrow
-
+        uint64_t result;
+        if (!deltas.empty()) {
+            result = scan_tiered_column_u32_merged(vals, nvals, nulls, deltas, pred, op, has_filter);
+        } else {
+            result = has_filter ? matrix_cpu_reduce_pred(vals, nvals, pred, op, nulls)
+                                : (nulls ? matrix_cpu_reduce_all_nullable(vals, nvals, op, nulls)
+                                         : matrix_cpu_reduce_all(vals, nvals, op));
+        }
+        if (home != MemorySpace::HOST) col.migrate_to(home);
         maybe_rebalance();
         return result;
     }
@@ -2114,6 +2167,7 @@ private:
     std::unordered_map<uint64_t, std::string> column_names_;   // id -> optional name
     std::unordered_map<std::string, uint64_t> name_to_id_;     // name -> id (resolve)
     std::unordered_map<std::string, std::vector<uint64_t>> tables_;   // table name -> ordered column ids (DM-2c)
+    std::unordered_set<uint64_t> htap_sync_cols_;                    // M4: columns receiving committed-write deltas
     uint64_t scans_since_rebalance_ = 0;
     uint64_t cold_borrows_ = 0;    // observability: COLD->HOST borrows
     uint64_t rebalances_ = 0;      // observability: rebalance passes
@@ -2155,7 +2209,28 @@ private:
     // replaces this with SSD spill; the assert makes it fail loud in debug builds too.
     void apply_committed_write(uint64_t key, uint64_t value) {
         ++writes_;
-        if (kv_.put(key, value)) { ++commits_; key_index_[key] = value; }   // mirror into the ordered secondary index
+        if (kv_.put(key, value)) {
+            ++commits_;
+            key_index_[key] = value;   // mirror into the ordered secondary index
+            // HTAP (M4): append-only delta to each registered column — no base-column copy.
+            // Cap+fold (M4 DoS hardening): on cap hit, fold deltas into the HOST base and retry.
+            for (uint64_t cid : htap_sync_cols_) {
+                auto it = catalog_.find(cid);
+                if (it == catalog_.end()) continue;
+                TieredColumn& col = *it->second;
+                if (!col.append_delta(key, value)) {
+                    const MemorySpace home = col.tier();
+                    if (home != MemorySpace::HOST) { ++cold_borrows_; col.migrate_to(MemorySpace::HOST); }
+                    col.compact_u32_deltas();
+                    if (home != MemorySpace::HOST) col.migrate_to(home);
+                    if (!col.append_delta(key, value)) {
+                        // Defensive: should not happen after fold; clear to bound memory and keep the new delta.
+                        col.clear_deltas();
+                        (void)col.append_delta(key, value);
+                    }
+                }
+            }
+        }
         else { ++store_overflows_; assert(false && "KVStore full — point-op store capacity exceeded (Inc 3 adds spill)"); }
     }
 
