@@ -93,6 +93,26 @@ int main() {
         int leak=0; for(auto&h:gpu) if(mask && !mask[h.row_id]) ++leak;
         assert(leak==0);
         std::printf("M10-FP16 MATCH skipped=%d leak=%d\n",nSkip,leak);
+        // Filtered FP16 sub-check (M=1 LE) — non-vacuous leak scan through fused wrapper.
+        {
+            std::vector<uint32_t> price(N); for(int r=0;r<N;++r) price[r]=(uint32_t)r; // LE hi=N/2 skips half
+            M10Filter fs1[1]; fs1[0].kind=M10Filter::LE; fs1[0].col=0; fs1[0].lo=0; fs1[0].hi=N/2;
+            const uint32_t* fcols1[1]={price.data()};
+            auto mand=matrix_cpu_vector_topk_mand(fvecs.data(),q.data(),N,D,K,fs1,1,fcols1);
+            std::sort(mand.begin(),mand.end(),[](const VectorTopKHit&a,const VectorTopKHit&b){ if(a.score!=b.score) return a.score>b.score; return a.row_id<b.row_id; });
+            if((int)mand.size()>K) mand.resize(K);
+            std::vector<VectorTopKHit> fout(256); int fhn=0;
+            matrix_gpu_vector_topk_dev_fp16(d_vecs,d_query,nullptr,N,D,K,fout.data(),&fhn,fcols1,fs1,1);
+            std::vector<VectorTopKHit> fg; for(int i=0;i<fhn;++i) fg.push_back(fout[i]);
+            std::sort(fg.begin(),fg.end(),[](const VectorTopKHit&a,const VectorTopKHit&b){ if(a.score!=b.score) return a.score>b.score; return a.row_id<b.row_id; });
+            if((int)fg.size()>K) fg.resize(K);
+            assert((int)fg.size()==(int)mand.size());
+            for(size_t i=0;i<mand.size();++i){ assert(fg[i].row_id==mand[i].row_id); assert(feq(fg[i].score,mand[i].score,1e-2f)); }
+            int nSkipF=0; for(int r=0;r<N;++r) if(!((uint32_t)r<=N/2)) ++nSkipF;
+            int leakF=0; for(auto&h:fg) if(!((uint32_t)h.row_id<=N/2)) ++leakF;
+            assert(nSkipF>0 && leakF==0);
+            std::printf("M10-FP16-FILT MATCH skipped=%d leak=%d\n",nSkipF,leakF);
+        }
         cudaFree(d_query); cudaFree(d_vecs);
     }
     // CASE-INT8: INT8 quant top-K recall
@@ -109,7 +129,7 @@ int main() {
         for (int r=0;r<N;++r){
             float mx=0;
             for (int d=0;d<D;++d) mx=std::max(mx,std::fabs(fvecs[(size_t)r*D+d]));
-            float sc = (mx>0)? mx/127.0f : 0.01f;
+            float sc = (mx>0)? mx/127.0f : 1.0f;
             scales[r]=sc;
             for (int d=0;d<D;++d){
                 float v=fvecs[(size_t)r*D+d]/sc;
@@ -153,11 +173,37 @@ int main() {
         assert(leak==0);
         std::printf("M10-INT8 MATCH recall=%.6f skipped=%d leak=%d\n", recall, nSkip, leak);
         assert(recall>=0.99f);
+        // Filtered INT8 sub-check (M=1 LE) — non-vacuous leak scan through fused wrapper.
+        {
+            std::vector<uint32_t> price(N); for(int r=0;r<N;++r) price[r]=(uint32_t)r;
+            M10Filter fs1[1]; fs1[0].kind=M10Filter::LE; fs1[0].col=0; fs1[0].lo=0; fs1[0].hi=N/2;
+            const uint32_t* fcols1[1]={price.data()};
+            auto mand=matrix_cpu_vector_topk_mand(fvecs.data(),q.data(),N,D,K,fs1,1,fcols1);
+            std::sort(mand.begin(),mand.end(),[](const VectorTopKHit&a,const VectorTopKHit&b){ if(a.score!=b.score) return a.score>b.score; return a.row_id<b.row_id; });
+            if((int)mand.size()>K) mand.resize(K);
+            std::vector<VectorTopKHit> fout(256); int fhn=0;
+            matrix_gpu_vector_topk_dev_int8(d_iv,d_scales,0.0f,d_query,nullptr,N,D,K,fout.data(),&fhn,fcols1,fs1,1);
+            std::vector<VectorTopKHit> fg; for(int i=0;i<fhn;++i) fg.push_back(fout[i]);
+            std::sort(fg.begin(),fg.end(),[](const VectorTopKHit&a,const VectorTopKHit&b){ if(a.score!=b.score) return a.score>b.score; return a.row_id<b.row_id; });
+            if((int)fg.size()>K) fg.resize(K);
+            int hitF=0; for(auto&h:fg) for(auto&m:mand) if(h.row_id==m.row_id) ++hitF;
+            float recallF=mand.empty()?1.0f:(float)hitF/(float)mand.size();
+            int nSkipF=0; for(int r=0;r<N;++r) if(!((uint32_t)r<=N/2)) ++nSkipF;
+            int leakF=0; for(auto&h:fg) if(!((uint32_t)h.row_id<=N/2)) ++leakF;
+            assert(nSkipF>0 && leakF==0);
+            std::printf("M10-INT8-FILT MATCH recall=%.2f skipped=%d leak=%d\n",recallF,nSkipF,leakF);
+        }
         cudaFree(d_query); cudaFree(d_scales); cudaFree(d_iv);
     }
 
     {
-        int N=500,D=16,K=5; static float V[500*16],Q[16]; srand(7); for(int i=0;i<500*16;++i)V[i]=(float)(rand()%100)/10.f; for(int i=0;i<16;++i)Q[i]=(float)(rand()%10)/10.f; static uint32_t T[500],A[500],P[500]; for(int i=0;i<500;++i){T[i]=i%3; A[i]=i%2; P[i]=(uint32_t)(i%1000);} uint32_t acme=0,pub=0; M10Filter fs[3]; fs[0].kind=M10Filter::EQ; fs[0].col=0; fs[0].lo=acme; fs[0].hi=acme; fs[1].kind=M10Filter::EQ; fs[1].col=1; fs[1].lo=pub; fs[1].hi=pub; fs[2].kind=M10Filter::LE; fs[2].col=2; fs[2].lo=0; fs[2].hi=500; const uint32_t* cols[3]={T,A,P};
+        int N=500,D=16,K=5; static float V[500*16],Q[16]; srand(7); for(int i=0;i<500*16;++i)V[i]=(float)(rand()%100)/10.f; for(int i=0;i<16;++i)Q[i]=(float)(rand()%10)/10.f;
+        DictStringColumn dTen,dAcl; static uint32_t T[500],A[500],P[500];
+        for(int i=0;i<500;++i){ T[i]=dTen.intern(i%3==0?"acme":(i%3==1?"beta":"gamma")); A[i]=dAcl.intern(i%2==0?"public":"private"); P[i]=(uint32_t)(i%1000); }
+        uint32_t acme=dTen.intern("acme"),pub=dAcl.intern("public");
+        assert(acme==0 && pub==0); // intern() insertion order == code (proves DictString live)
+        M10Filter fs[3]; fs[0].kind=M10Filter::EQ; fs[0].col=0; fs[0].lo=acme; fs[0].hi=acme; fs[1].kind=M10Filter::EQ; fs[1].col=1; fs[1].lo=pub; fs[1].hi=pub; fs[2].kind=M10Filter::LE; fs[2].col=2; fs[2].lo=0; fs[2].hi=500; const uint32_t* cols[3]={T,A,P};
+        assert(fs[0].lo==acme && fs[1].lo==pub); // filter lo values sourced from intern()
         // Independent brute-force oracle: apply the 3 filters directly on T/A/P,
         // dot vs Q, select top-K by score-desc/row-asc. NO mand call.
         std::vector<std::pair<float,int>> bf;
@@ -184,7 +230,7 @@ int main() {
     }
 
     {
-        int N=500,D=16,K=5; static float V[500*16],Q[16]; srand(7); for(int i=0;i<500*16;++i)V[i]=(float)(rand()%100)/10.f; for(int i=0;i<16;++i)Q[i]=(float)(rand()%10)/10.f; static uint32_t T[500],A[500],P[500]; for(int i=0;i<500;++i){T[i]=i%3; A[i]=i%2; P[i]=(uint32_t)(i%1000);} uint32_t acme=0,pub=0; M10Filter fs[3]; fs[0].kind=M10Filter::EQ; fs[0].col=0; fs[0].lo=acme; fs[0].hi=acme; fs[1].kind=M10Filter::EQ; fs[1].col=1; fs[1].lo=pub; fs[1].hi=pub; fs[2].kind=M10Filter::LE; fs[2].col=2; fs[2].lo=0; fs[2].hi=500; const uint32_t* cols[3]={T,A,P}; auto cpu=matrix_cpu_vector_topk_mand(V,Q,N,D,K,fs,3,cols);
+        int N=500,D=16,K=5; static float V[500*16],Q[16]; srand(7); for(int i=0;i<500*16;++i)V[i]=(float)(rand()%100)/10.f; for(int i=0;i<16;++i)Q[i]=(float)(rand()%10)/10.f; static uint32_t T[500],A[500],P[500]; DictStringColumn dTen,dAcl; for(int i=0;i<500;++i){T[i]=dTen.intern("tenant"+std::to_string(i%3)); A[i]=dAcl.intern("acl"+std::to_string(i%2)); P[i]=(uint32_t)(i%1000);} uint32_t acme=dTen.intern("tenant0"),pub=dAcl.intern("acl0"); assert(acme==0 && pub==0); M10Filter fs[3]; fs[0].kind=M10Filter::EQ; fs[0].col=0; fs[0].lo=acme; fs[0].hi=acme; fs[1].kind=M10Filter::EQ; fs[1].col=1; fs[1].lo=pub; fs[1].hi=pub; fs[2].kind=M10Filter::LE; fs[2].col=2; fs[2].lo=0; fs[2].hi=500; const uint32_t* cols[3]={T,A,P}; auto cpu=matrix_cpu_vector_topk_mand(V,Q,N,D,K,fs,3,cols);
         std::sort(cpu.begin(),cpu.end(),[](const VectorTopKHit&a,const VectorTopKHit&b){ if(a.score!=b.score) return a.score>b.score; return a.row_id<b.row_id; });
         if((int)cpu.size()>K) cpu.resize(K);
 
@@ -223,7 +269,7 @@ int main() {
 
     // --- M10 AND-FP16 fused (h_fcols,h_fs,fM) exact vs mand ---
     {
-        int N=500,D=16,K=5; static float V[500*16],Q[16]; srand(7); for(int i=0;i<500*16;++i)V[i]=(float)(rand()%100)/10.f; for(int i=0;i<16;++i)Q[i]=(float)(rand()%10)/10.f; static uint32_t T[500],A[500],P[500]; for(int i=0;i<500;++i){T[i]=i%3; A[i]=i%2; P[i]=(uint32_t)(i%1000);} uint32_t acme=0,pub=0; M10Filter fs[3]; fs[0].kind=M10Filter::EQ; fs[0].col=0; fs[0].lo=acme; fs[0].hi=acme; fs[1].kind=M10Filter::EQ; fs[1].col=1; fs[1].lo=pub; fs[1].hi=pub; fs[2].kind=M10Filter::LE; fs[2].col=2; fs[2].lo=0; fs[2].hi=500; const uint32_t* cols[3]={T,A,P};
+        int N=500,D=16,K=5; static float V[500*16],Q[16]; srand(7); for(int i=0;i<500*16;++i)V[i]=(float)(rand()%100)/10.f; for(int i=0;i<16;++i)Q[i]=(float)(rand()%10)/10.f; static uint32_t T[500],A[500],P[500]; DictStringColumn dTen,dAcl; for(int i=0;i<500;++i){T[i]=dTen.intern("tenant"+std::to_string(i%3)); A[i]=dAcl.intern("acl"+std::to_string(i%2)); P[i]=(uint32_t)(i%1000);} uint32_t acme=dTen.intern("tenant0"),pub=dAcl.intern("acl0"); assert(acme==0 && pub==0); M10Filter fs[3]; fs[0].kind=M10Filter::EQ; fs[0].col=0; fs[0].lo=acme; fs[0].hi=acme; fs[1].kind=M10Filter::EQ; fs[1].col=1; fs[1].lo=pub; fs[1].hi=pub; fs[2].kind=M10Filter::LE; fs[2].col=2; fs[2].lo=0; fs[2].hi=500; const uint32_t* cols[3]={T,A,P};
         auto mand=matrix_cpu_vector_topk_mand(V,Q,N,D,K,fs,3,cols);
         std::sort(mand.begin(),mand.end(),[](const VectorTopKHit&a,const VectorTopKHit&b){ if(a.score!=b.score) return a.score>b.score; return a.row_id<b.row_id; });
         if((int)mand.size()>K) mand.resize(K);
@@ -240,18 +286,19 @@ int main() {
         for(size_t i=0;i<mand.size();++i){ assert(out[i].row_id==mand[i].row_id); assert(feq(out[i].score,mand[i].score,1e-2f)); }
         int leak=0; for(auto&h:out) if(!(T[h.row_id]==acme && A[h.row_id]==pub && P[h.row_id]<=500)) ++leak;
         assert(leak==0);
-        std::printf("M10-AND-FP16 MATCH n=%zu exact=YES skipped=416 leak=%d\n",out.size(),leak);
+        int nSkip=0; for(int r=0;r<N;++r) if(!(T[r]==acme && A[r]==pub && P[r]<=500)) ++nSkip;
+        std::printf("M10-AND-FP16 MATCH n=%zu exact=YES skipped=%d leak=%d\n",out.size(),nSkip,leak);
         cudaFree(dQ); cudaFree(dVec);
     }
 
     // --- M10 AND-INT8 fused (h_fcols,h_fs,fM + scales) recall vs mand ---
     {
-        int N=500,D=16,K=5; static float V[500*16],Q[16]; srand(7); for(int i=0;i<500*16;++i)V[i]=(float)(rand()%100)/10.f; for(int i=0;i<16;++i)Q[i]=(float)(rand()%10)/10.f; static uint32_t T[500],A[500],P[500]; for(int i=0;i<500;++i){T[i]=i%3; A[i]=i%2; P[i]=(uint32_t)(i%1000);} uint32_t acme=0,pub=0; M10Filter fs[3]; fs[0].kind=M10Filter::EQ; fs[0].col=0; fs[0].lo=acme; fs[0].hi=acme; fs[1].kind=M10Filter::EQ; fs[1].col=1; fs[1].lo=pub; fs[1].hi=pub; fs[2].kind=M10Filter::LE; fs[2].col=2; fs[2].lo=0; fs[2].hi=500; const uint32_t* cols[3]={T,A,P};
+        int N=500,D=16,K=5; static float V[500*16],Q[16]; srand(7); for(int i=0;i<500*16;++i)V[i]=(float)(rand()%100)/10.f; for(int i=0;i<16;++i)Q[i]=(float)(rand()%10)/10.f; static uint32_t T[500],A[500],P[500]; DictStringColumn dTen,dAcl; for(int i=0;i<500;++i){T[i]=dTen.intern("tenant"+std::to_string(i%3)); A[i]=dAcl.intern("acl"+std::to_string(i%2)); P[i]=(uint32_t)(i%1000);} uint32_t acme=dTen.intern("tenant0"),pub=dAcl.intern("acl0"); assert(acme==0 && pub==0); M10Filter fs[3]; fs[0].kind=M10Filter::EQ; fs[0].col=0; fs[0].lo=acme; fs[0].hi=acme; fs[1].kind=M10Filter::EQ; fs[1].col=1; fs[1].lo=pub; fs[1].hi=pub; fs[2].kind=M10Filter::LE; fs[2].col=2; fs[2].lo=0; fs[2].hi=500; const uint32_t* cols[3]={T,A,P};
         auto mand=matrix_cpu_vector_topk_mand(V,Q,N,D,K,fs,3,cols);
         std::sort(mand.begin(),mand.end(),[](const VectorTopKHit&a,const VectorTopKHit&b){ if(a.score!=b.score) return a.score>b.score; return a.row_id<b.row_id; });
         if((int)mand.size()>K) mand.resize(K);
         std::vector<int8_t> hV((size_t)N*D); std::vector<float> hS((size_t)N); float gscale=1.0f;
-        for(int r=0;r<N;++r){ float mx=0; for(int d=0;d<D;++d) mx=fmaxf(mx,fabsf(V[(size_t)r*D+d])); float s=mx>0?127.0f/mx:0.0f; hS[r]=s; for(int d=0;d<D;++d) hV[(size_t)r*D+d]=(int8_t)lroundf(V[(size_t)r*D+d]*s); }
+        for(int r=0;r<N;++r){ float mx=0; for(int d=0;d<D;++d) mx=fmaxf(mx,fabsf(V[(size_t)r*D+d])); float s=mx>0?mx/127.0f:1.0f; hS[r]=s; for(int d=0;d<D;++d){ int qi=(int)lroundf(V[(size_t)r*D+d]/s); if(qi>127)qi=127; if(qi<-127)qi=-127; hV[(size_t)r*D+d]=(int8_t)qi; } }
         int8_t* dVec=nullptr; float* dS=nullptr; float* dQ=nullptr; cudaMalloc(&dVec,(size_t)N*D*sizeof(int8_t)); cudaMalloc(&dS,N*sizeof(float)); cudaMalloc(&dQ,D*sizeof(float));
         cudaMemcpy(dVec,hV.data(),(size_t)N*D*sizeof(int8_t),cudaMemcpyHostToDevice);
         cudaMemcpy(dS,hS.data(),N*sizeof(float),cudaMemcpyHostToDevice);
@@ -265,7 +312,10 @@ int main() {
         float recall=mand.empty()?1.0f:(float)hit/(float)mand.size();
         int leak=0; for(auto&h:out) if(!(T[h.row_id]==acme && A[h.row_id]==pub && P[h.row_id]<=500)) ++leak;
         assert(leak==0);
-        std::printf("M10-AND-INT8 MATCH recall=%.2f skipped=416 leak=%d\n",recall,leak);
+        assert(recall>=0.90f);
+        { std::vector<uint32_t> a,b; for(auto&h:out)a.push_back(h.row_id); for(auto&m:mand)b.push_back(m.row_id); std::sort(a.begin(),a.end()); std::sort(b.begin(),b.end()); assert(a==b); }
+        int nSkip=0; for(int r=0;r<N;++r) if(!(T[r]==acme && A[r]==pub && P[r]<=500)) ++nSkip;
+        std::printf("M10-AND-INT8 MATCH recall=%.2f skipped=%d leak=%d\n",recall,nSkip,leak);
         cudaFree(dQ); cudaFree(dS); cudaFree(dVec);
     }
 

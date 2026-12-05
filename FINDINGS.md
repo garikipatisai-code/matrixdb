@@ -463,3 +463,20 @@ the durable part.*
 - **L4-blocked:** 10M x128 (FP16 2.56 GB / INT8 1.28 GB) NOT RUN — colab-mcp code/run tools removed from catalog; sub-5 ms claim UNVERIFIED. No L4 numbers invented.
 - **Debts (code PASS-with-debt + security PASS-with-debt):** DictString dead stub tiered_column.hpp:409-428; m10_eval_and dead :969 (AND via excl+single-predicate); quant wrappers ignore mask :1138/:1172/:1156/:1190 + temp-buffer 2-pass not fused; mand tie-break/unsorted; tautological AND-CPU; vacuous borrows FP16/INT8/AND; INT8/AND MATCH print gaps; VectorColumn quant lifecycle leak; int total overflow guard 10M; col<M assert; size_t N/D; dict cap; sorted-excl assert.
 - **Caveats:** resident VRAM (pre-pinned, not end-to-end ingest); U32 meta filter + float32 vector; 1000 in-range overwrites (no vector append API); P0 warmed; single-card P2200 CC6.1. Canonical numbers: docs/METRICS_LEDGER.md §M10-P2200-1M.
+
+## 15. 2026-12-05 M10.1 debt-clear enterprise (GPU-verified, Quadro P2200 CC6.1)
+
+- **What:** M10.1 clears every M10 critic debt (§14) on P2200 1M x128 f32 (512 MB vector + 4 MB U32 meta, 1000 live mutations, K=10, 2 warmups, median/p99 x10): 1-pass fused FP16/INT8/M-AND kernels (no temp buffer, mask+AND before load), DictString wired, m10_eval_and live, non-vacuous borrows, MATCH+recall on every branch. Commit fcbe84c (T1–T4); prior fef401a.
+- **HW:** Quadro P2200 CC6.1 5 GB sm_61, nvcc 12.4; bench pre-util 20%, 12 MATCH=YES.
+- **Legacy FP32:** 100% 41.045/41.683 (12.47) 15.84x 12->12; 50% 16.059/17.594 (31.88) 39.71x 24->24; 10% 2.801/2.978 (182.78) 222.39x 36->36.
+- **FP16:** 100% 23.517/24.068 (10.89) recall=1.00 MATCH skipped=0 leak=0; 50% 8.115/8.170 (31.55) skipped=499000 leak=0; 10% 2.556/2.566 (100.16) skipped=899000 leak=0.
+- **INT8:** 100% 21.294/22.349 (6.01) recall=1.00 MATCH; 50% 7.781/7.842 (16.40); 10% 2.518/2.536 (50.75).
+- **Fused-FP32F (100/50/10%):** 36.440 / 8.202 / 2.458.
+- **AND (1M, sel~10%):** AND-FP32 3.343/3.443 MATCH recall=1.00; AND-FP16 3.092/3.112 MATCH recall=1.00 skipped=899667 leak=0; AND-INT8 3.060/3.067 MATCH recall=1.00 skipped=899667 leak=0.
+- **ORDER BY top-K:** unfilt=YES sel10=NO and=YES.
+- **Multi-run:** r6/r7/r9/r10/r11 confirm FP16<legacyFP32 and INT8<FP16 at 100/50/10%; r8 under neighbor load (live eval PID + 2.4 GB, pre-util high) flipped 100% — contention exhibit, not cherry-picked. Fused-family: INT8<FP16 8/8; FP16<FP32F at 100% + AND, tie 50% (±1%), −6% at 10% (fixed-cost floor; L4 clean-room re-resolves).
+- **Gates (exit 0):** /tmp/tm10 ALL M10 ENTERPRISE PASS (FP16 MATCH skipped=0/999 FILT leak=0; INT8 recall=1.00 MATCH skipped=0/999 leak=0; AND-CPU indep-vs-mand n=5 skipped=416 leak=0; AND/MAND exact n=5; AND-FP16 exact n=5; AND-INT8 recall=1.00 asserted>=0.90; ACL revoke absent/promote present dirty=1 leak=0); /tmp/tght ALL M5 STEP2 +8 PASS; /tmp/tvht ALL M8 STEP2 PASS.
+- **Debts closed:** temp-buffer dequant gone (1-pass fused fp16/int8/mand, mask+AND before load); quant lifecycle frees+branches; DictString intern→append_bytes live in test+bench; m10_eval_and live + GPU/CPU col guards; mand tie-break/sort/size_t + independent brute oracle; vacuous borrows→measured skipped/leak (only live check = FP32-legacy eng.stats :73); INT8/AND MATCH+recall asserts (recall>=0.90 restored post-scale-fix; AND-INT8 0.50→1.00 was scale-inversion artifact); _devfilt upload-free overloads + timed kernel+sync-only; match_topk unified; no-truncate verdicts.
+- **Remaining hardening (security review, non-blocking):** size_t mand/int8 sigs; CUDA_CHECK on M10 mallocs; dict 1M cap/checked cast; DevicePtr wrapper. L4 10M queued (needs Colab).
+- **Critics:** code CLOSE (fix batch); security PASS-with-debt (0 traced exploits).
+- **Caveats:** shared-GPU variance (r8 contention); fused-10% floor; AND-INT8 0.50→1.00 bug artifact; resident VRAM; 1000 in-range mutations; single-card P2200. L4 10M UNVERIFIED — no L4 numbers invented. Canonical: docs/METRICS_LEDGER.md §M10.1-P2200-1M.

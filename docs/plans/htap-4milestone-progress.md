@@ -23,3 +23,13 @@
 - Debts (code PASS-with-debt + security PASS-with-debt, 4+8): DictString dead stub tiered_column.hpp:409-428; m10_eval_and dead :969 (AND via excl+single-predicate); quant wrappers ignore mask :1138/:1172/:1156/:1190 + temp-buffer 2-pass not fused; mand tie-break/unsorted; tautological AND-CPU; vacuous borrows FP16/INT8/AND; INT8/AND MATCH print gaps; VectorColumn quant lifecycle leak; int total overflow guard 10M; col<M assert; size_t N/D; dict cap; sorted-excl assert.
 - Verified numbers (P2200 1M): FP32 16.84x/40.60x/232.45x; FP16 med=48.464 p99=50.131 recall=1.00; INT8 med=49.059 p99=50.036; AND cpu=0.559 gpu med=0.607 p99=0.610. Prior eb1dd41. Canonical: docs/METRICS_LEDGER.md §M10-P2200-1M; FINDINGS.md §14.
 - No code changes in this docs append.
+
+## M10.1 Debt-Clear (2026-12-05, docs append)
+
+- M10.1 Steps 1-3 VERIFIED (P2200 CC6.1 sm_61 nvcc 12.4, 1M x128, 1000 live mutations, K=10, 2 warmups median/p99 x10): all M10 critic debts cleared — 1-pass fused FP16/INT8/M-AND (no temp buffer, mask+AND before load), DictString intern→append_bytes live, m10_eval_and live + GPU/CPU col guards, mand tie-break/sort/size_t + brute oracle, non-vacuous borrows (measured skipped/leak), INT8/AND MATCH+recall asserts. Commit fcbe84c (T1–T4); prior fef401a.
+- Verified (P2200 1M): legacy FP32 15.84x/39.71x/222.39x (100/50/10%); FP16 23.517/8.115/2.556 ms (recall 1.00 MATCH); INT8 21.294/7.781/2.518 ms; fused-FP32F 36.440/8.202/2.458; AND-FP32 3.343/3.443, AND-FP16 3.092/3.112, AND-INT8 3.060/3.067 (all MATCH recall 1.00); ORDER unfilt=YES sel10=NO and=YES. Gates exit 0 (tm10 ALL M10 ENTERPRISE PASS / tght ALL M5 STEP2 +8 / tvht ALL M8 STEP2).
+- Multi-run: r6/r7/r9/r10/r11 confirm FP16<legacyFP32 + INT8<FP16 at 100/50/10%; r8 neighbor-load contention exhibit (flipped 100%, not cherry-picked). Fused nuance: INT8<FP16 8/8; FP16<FP32F at 100% + AND, tie 50%, −6% at 10% (fixed-cost floor; L4 clean-room re-resolves).
+- Critics: code CLOSE (fix batch); security PASS-with-debt (0 traced exploits).
+- L4-10M QUEUED: 10M x128 (FP16 2.56 GB / INT8 1.28 GB) NOT RUN — needs Colab (colab-mcp absent); sub-5 ms claim UNVERIFIED; no L4 numbers invented.
+- Remaining hardening (security review, non-blocking): size_t mand/int8 sigs; CUDA_CHECK on M10 mallocs; dict 1M cap/checked cast; DevicePtr wrapper.
+- Canonical: docs/METRICS_LEDGER.md §M10.1-P2200-1M; FINDINGS.md §15. No code changes in this docs append.

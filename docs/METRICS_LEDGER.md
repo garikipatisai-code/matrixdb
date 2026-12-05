@@ -114,3 +114,37 @@ b1c7dd7, 387853d, 52cdfd7, 3bcb057, 690da12, 004a18d, f25abde, 0d0ff2a, ed600ae,
 - **Gates (exit 0):** /tmp/tm10: M10-FP16 MATCH, M10-INT8 recall=1.000000, M10-AND-CPU MATCH n=5, M10-AND MATCH n=5, M10-ACL-REVOKE OK r0 absent, M10-ACL-PROMOTE OK r1 present, ALL M10 ENTERPRISE PASS; /tmp/tght ALL M5 STEP2 GPU HTAP SYNC TESTS PASSED (+8 reg); /tmp/tvht ALL M8 STEP2 VECTOR HTAP TESTS PASSED; BUILD_EXIT 0 (sm_61); BENCH_EXIT 0.
 - **L4-blocked:** 10M x128 (FP16 2.56 GB / INT8 1.28 GB) NOT RUN — colab-mcp code/run tools removed from catalog; sub-5 ms claim UNVERIFIED. No L4 numbers invented.
 - **Debts (code PASS-with-debt + security PASS-with-debt, 4+8):** DictString dead stub tiered_column.hpp:409-428; m10_eval_and dead :969 (AND via excl+single-predicate); quant wrappers ignore mask :1138/:1172/:1156/:1190 + temp-buffer 2-pass not fused; mand tie-break/unsorted; tautological AND-CPU; vacuous borrows FP16/INT8/AND; INT8/AND MATCH print gaps; VectorColumn quant lifecycle leak; int total overflow guard 10M; col<M assert; size_t N/D; dict cap; sorted-excl assert.
+
+---
+
+## M10.1-P2200-1M — Debt-clear: 1-pass fused FP16/INT8/M-AND (GPU-verified, Quadro P2200 CC6.1)
+
+- **HW/config:** Quadro P2200 CC6.1 5 GB sm_61, nvcc 12.4; N=1,000,000 D=128 K=10, 2 warmups, median/p99 x10; 1000 live mutations; bench pre-util 20%, 12 MATCH=YES; commit fcbe84c (T1–T4 debt-clear); prior fef401a.
+- **Legacy FP32 (borrows non-vacuous, live check eng.stats :73):**
+
+| Selectivity | GPU med/p99 (ms) (GB/s) | Speedup | borrows |
+|---|---:|---:|---:|
+| 100% | 41.045 / 41.683 (12.47) | 15.84x | 12->12 |
+| 50% | 16.059 / 17.594 (31.88) | 39.71x | 24->24 |
+| 10% | 2.801 / 2.978 (182.78) | 222.39x | 36->36 |
+
+- **FP16 (1-pass fused, no temp buffer):**
+  - 100%: 23.517 / 24.068 (10.89) recall=1.00 MATCH skipped=0 leak=0
+  - 50%: 8.115 / 8.170 (31.55) skipped=499000 leak=0
+  - 10%: 2.556 / 2.566 (100.16) skipped=899000 leak=0
+- **INT8 (1-pass fused, scale-fixed):**
+  - 100%: 21.294 / 22.349 (6.01) recall=1.00 MATCH
+  - 50%: 7.781 / 7.842 (16.40)
+  - 10%: 2.518 / 2.536 (50.75)
+- **Fused-FP32F (medians 100/50/10%):** 36.440 / 8.202 / 2.458.
+- **Multi-col AND (1M, sel~10%):**
+  - AND-FP32: 3.343 / 3.443 MATCH recall=1.00
+  - AND-FP16: 3.092 / 3.112 MATCH recall=1.00 skipped=899667 leak=0
+  - AND-INT8: 3.060 / 3.067 MATCH recall=1.00 skipped=899667 leak=0
+- **ORDER BY top-K:** unfilt=YES sel10=NO and=YES.
+- **Multi-run (same binary family):** r6/r7/r9/r10/r11 confirm FP16<legacyFP32 and INT8<FP16 at 100/50/10%; r8 ran under neighbor load (live eval PID + 2.4 GB claimed, pre-util high) and flipped 100% — reported as a contention exhibit, not cherry-picked. Fused-family nuance: INT8<FP16 8/8 points; FP16<FP32F at 100% + AND, tie 50% (±1%), −6% at 10% (fixed-cost floor; L4 clean-room will re-resolve).
+- **Gates (exit 0):** /tmp/tm10 ALL M10 ENTERPRISE PASS — FP16 MATCH skipped=0/999(FILT) leak=0; INT8 recall=1.00 MATCH skipped=0/999 leak=0; AND-CPU indep-vs-mand n=5 skipped=416 leak=0; AND/MAND exact n=5; AND-FP16 exact n=5; AND-INT8 recall=1.00 (asserted>=0.90); ACL revoke absent / promote present dirty=1 leak=0. /tmp/tght ALL M5 STEP2 (+8) PASS. /tmp/tvht ALL M8 STEP2 PASS.
+- **Debts closed:** temp-buffer dequant gone (1-pass fused fp16/int8/mand kernels, mask+AND before load); quant lifecycle frees+branches; DictString intern→append_bytes live in test+bench; m10_eval_and live + GPU/CPU col guards; mand tie-break/sort/size_t + independent brute oracle; vacuous borrows→measured skipped/leak (only live check = FP32-legacy eng.stats :73); INT8/AND MATCH+recall prints + asserts (recall>=0.90 restored post-scale-fix; AND-INT8 0.50 was scale-inversion artifact → 1.00); _devfilt upload-free overloads + timed kernel+sync-only; match_topk unified; no-truncate verdicts.
+- **Remaining hardening (security review, non-blocking):** size_t mand/int8 sigs; CUDA_CHECK on M10 mallocs; dict 1M cap/checked cast; DevicePtr wrapper. L4 10M run queued (needs Colab).
+- **Critics:** code CLOSE (fix batch); security PASS-with-debt (0 traced exploits).
+- **Caveats:** shared-GPU variance (r8 contention exhibit); fused-10% fixed-cost floor (FP16 −6% vs FP32F); AND-INT8 history 0.50→1.00 was a scale-inversion bug artifact, not a regression; resident VRAM (pre-pinned, not end-to-end ingest); 1000 in-range mutations; single-card P2200 CC6.1. L4 10M UNVERIFIED — no L4 numbers invented.

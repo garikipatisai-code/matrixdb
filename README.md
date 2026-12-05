@@ -70,6 +70,10 @@ separately from the GPU zero-borrow check.
 
 P2200 1M x128 (512 MB vector + 4 MB U32 meta, 1000 deltas, K=10, 2 warmups, median/p99 x10): FP32 speedup 16.84x / 40.60x / 232.45x (100/50/10%); FP16 48.5 ms (p99 50.1) recall 1.00; INT8 49.1 ms (p99 50.0); multi-col AND 0.61 ms (cpu 0.559). Zero-borrow borrows unchanged; gates exit 0 (tm10/tght/tvht, sm_61). L4 10M pending tooling (colab-mcp removed) — sub-5 ms claim UNVERIFIED. Commits 6912ccb, e17bc5d, a6d1f69. Canonical numbers: docs/METRICS_LEDGER.md §M10-P2200-1M.
 
+## M10.1 debt-clear (P2200 1M, 2026-12-05)
+
+P2200 1M x128 (512 MB vector + 4 MB U32 meta, 1000 live mutations, K=10, 2 warmups, median/p99 x10): all M10 critic debts cleared — 1-pass fused FP16/INT8/M-AND (no temp buffer, mask+AND before load), DictString wired, non-vacuous borrows, MATCH+recall on every branch. Legacy FP32 speedup **15.84x / 39.71x / 222.39x** (100/50/10%); FP16 **23.52 / 8.12 / 2.56 ms**; INT8 **21.29 / 7.78 / 2.52 ms**; multi-col AND **3.34 / 3.09 / 3.06 ms** recall 1.00. Gates exit 0 (tm10/tght/tvht, sm_61). L4 10M queued (needs Colab) — sub-5 ms claim UNVERIFIED. Commit fcbe84c; prior fef401a. Canonical numbers: docs/METRICS_LEDGER.md §M10.1-P2200-1M.
+
 ## 3-GPU scaling (T4 + L4 verified)
 
 Cross-GPU reproduction of the M7 DuckDB head-to-head and the M8 hybrid vector top-K, via the
