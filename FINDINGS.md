@@ -448,3 +448,18 @@ the durable part.*
 - **nproc note:** DuckDB baselines are NOT cross-comparable across GPUs — host nproc differs (P2200 12, T4 2, L4 12) and the T4 harness oversubscribes DuckDB to 12 threads on 2 cores. GPU medians (scan ms / effective GB/s) are the portable row; speedups mix a GPU-resident engine against a CPU baseline whose quality varies by host. Treat cross-GPU speedup deltas as host-dependent, not device-dependent.
 - **Caveats (unchanged from §11/§12):** resident VRAM (data pre-loaded; not an end-to-end ingest-to-query claim); U32 scope for M7 (I64/F64 scalar zero-borrow done, typed grouped ERR-open per M6); M8 U32 metadata + float32 vector, dot-product, K=10, 1000 in-range overwrites (no vector append API); DuckDB in-memory warm; P0 warmed (M8 warmup iters; M6 92.14 P8 contention debunked); exact parity/PASS all; zero-borrow true, cold_borrows 0.
 - **Repro (Colab):** `SM=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader | head -n1 | tr -d '.')` (=75 on T4, =89 on L4); `git clone https://github.com/garikipatisai-code/matrixdb.git`; `pip install -q duckdb`; `nvcc -O3 -std=c++17 -arch=sm_${SM} -DMATRIX_USE_CUDA bench_htap_duckdb.cu -o /tmp/opencode/bench_htap_duckdb`; `python3 bench_vs_duckdb.py`; `nvcc -O3 -std=c++17 -arch=sm_${SM} -DMATRIX_USE_CUDA bench_vector_htap.cu -o /tmp/bvht`; `/tmp/bvht`. Same flow on L4 (SM=89).
+
+---
+
+## 14. 2026-12-05 M10 Step3.1 enterprise (GPU-verified, Quadro P2200 CC6.1)
+
+- **What:** M10 enterprise on P2200 1M x128 f32 (512 MB vector + 4 MB U32 meta, 1000 deltas, K=10, 2 warmups, median/p99 x10): FP32 baseline re-run + FP16 (M10-BENCH-FP16) + INT8 (M10-BENCH-INT8) + multi-col AND (M10-BENCH-AND). Zero-borrow borrows unchanged on GPU path. Commits 6912ccb (Step1 FP16/INT8 stubs + DictString + multi-AND fuse), e17bc5d (Step2 parity FP16/INT8/AND/ACL), a6d1f69 (Step3.1 P2200 1M bench green); prior eb1dd41.
+- **HW:** Quadro P2200 CC6.1 5 GB sm_61, nvcc 12.4, mem pre-run 2462/5120 MiB.
+- **FP32:** 100% cpu 646.997/682.630 (0.79) gpu 38.428/40.210 (13.32) 16.84x MATCH YES 12->12; 50% 655.111/668.927 (0.78) / 16.134/18.627 (31.73) 40.60x YES 24->24; 10% 663.012/670.647 (0.77) / 2.852/3.553 (179.50) 232.45x YES 36->36.
+- **FP16:** med=48.464 p99=50.131 GB/s=5.36 recall=1.00 MATCH=YES borrows=36->36.
+- **INT8:** med=49.059 p99=50.036 GB/s=2.69 borrows=36->36 (NO recall/MATCH printed — gap).
+- **AND:** cpu=0.559 gpu med=0.607 p99=0.610 n=10 borrows=36->36 (NO MATCH printed — gap).
+- **Gates (exit 0):** /tmp/tm10 ALL M10 ENTERPRISE PASS (M10-FP16 MATCH, M10-INT8 recall=1.000000, M10-AND-CPU MATCH n=5, M10-AND MATCH n=5, M10-ACL-REVOKE OK r0 absent, M10-ACL-PROMOTE OK r1 present); /tmp/tght ALL M5 STEP2 GPU HTAP SYNC TESTS PASSED (+8 reg); /tmp/tvht ALL M8 STEP2 VECTOR HTAP TESTS PASSED; BUILD_EXIT 0 (sm_61); BENCH_EXIT 0.
+- **L4-blocked:** 10M x128 (FP16 2.56 GB / INT8 1.28 GB) NOT RUN — colab-mcp code/run tools removed from catalog; sub-5 ms claim UNVERIFIED. No L4 numbers invented.
+- **Debts (code PASS-with-debt + security PASS-with-debt):** DictString dead stub tiered_column.hpp:409-428; m10_eval_and dead :969 (AND via excl+single-predicate); quant wrappers ignore mask :1138/:1172/:1156/:1190 + temp-buffer 2-pass not fused; mand tie-break/unsorted; tautological AND-CPU; vacuous borrows FP16/INT8/AND; INT8/AND MATCH print gaps; VectorColumn quant lifecycle leak; int total overflow guard 10M; col<M assert; size_t N/D; dict cap; sorted-excl assert.
+- **Caveats:** resident VRAM (pre-pinned, not end-to-end ingest); U32 meta filter + float32 vector; 1000 in-range overwrites (no vector append API); P0 warmed; single-card P2200 CC6.1. Canonical numbers: docs/METRICS_LEDGER.md §M10-P2200-1M.

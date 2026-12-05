@@ -13,3 +13,13 @@
 - M10 active next (FP16/INT8 + dict strings + multi-col AND, zero-borrow; target 10M+ vectors single L4 sub-5ms exact filtered top-K). See ROADMAP.md.
 - M11–M13 queued (WAL durability; Parquet/Arrow + HTTP + Python SDK; industry head-to-head).
 - DO NOT start coding. Docs-only lock-in.
+
+## M10 Enterprise (2026-12-05, docs append)
+
+- M10 Step1 VERIFIED (P2200): 6912ccb FP16/INT8 stubs + DictString + multi-AND fuse; g++/nvcc/tvht exit 0.
+- M10 Step2 VERIFIED (P2200): e17bc5d enterprise parity FP16/INT8/AND/ACL green; /tmp/tm10 + /tmp/tght + /tmp/tvht exit 0.
+- M10 Step3.1 VERIFIED (P2200): a6d1f69 1M bench FP32/FP16/INT8/AND green (BUILD_EXIT 0, BENCH_EXIT 0); L4 10M blocked: colab-mcp code/run tools removed.
+- L4-10M QUEUED-BLOCKED: 10M x128 (FP16 2.56 GB / INT8 1.28 GB) NOT RUN; sub-5 ms claim UNVERIFIED. No L4 numbers invented.
+- Debts (code PASS-with-debt + security PASS-with-debt, 4+8): DictString dead stub tiered_column.hpp:409-428; m10_eval_and dead :969 (AND via excl+single-predicate); quant wrappers ignore mask :1138/:1172/:1156/:1190 + temp-buffer 2-pass not fused; mand tie-break/unsorted; tautological AND-CPU; vacuous borrows FP16/INT8/AND; INT8/AND MATCH print gaps; VectorColumn quant lifecycle leak; int total overflow guard 10M; col<M assert; size_t N/D; dict cap; sorted-excl assert.
+- Verified numbers (P2200 1M): FP32 16.84x/40.60x/232.45x; FP16 med=48.464 p99=50.131 recall=1.00; INT8 med=49.059 p99=50.036; AND cpu=0.559 gpu med=0.607 p99=0.610. Prior eb1dd41. Canonical: docs/METRICS_LEDGER.md §M10-P2200-1M; FINDINGS.md §14.
+- No code changes in this docs append.

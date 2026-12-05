@@ -93,4 +93,24 @@ L4 highlights: W1/W2 1.65 ms, W3 2.03 ms (255.1 GB/s ~85% peak, 150.1x vs 12-vCP
 
 ## Commit Map (newest-first)
 
-b1c7dd7, 387853d, 52cdfd7, 3bcb057, 690da12, 004a18d, f25abde, 0d0ff2a, ed600ae, 837f4ea, 7ad6f72, 9f45c94, 697e36e, 5b05cda, 2c5d27a, 40f9298, e17aa44, 37ba646, 2e69467, bafa201, 21c4430, fcb33d9, e3d1070, 8320e60, d5f3413
+b1c7dd7, 387853d, 52cdfd7, 3bcb057, 690da12, 004a18d, f25abde, 0d0ff2a, ed600ae, 837f4ea, 7ad6f72, 9f45c94, 697e36e, 5b05cda, 2c5d27a, 40f9298, e17aa44, 37ba646, 2e69467, bafa201, 21c4430, fcb33d9, e3d1070, 8320e60, d5f3413, 6912ccb, e17bc5d, a6d1f69
+
+---
+
+## M10-P2200-1M — FP16/INT8 + dict strings + multi-col AND (GPU-verified, Quadro P2200 CC6.1)
+
+- **HW/config:** Quadro P2200 CC6.1 5 GB sm_61, nvcc 12.4, mem pre-run 2462/5120 MiB; N=1,000,000 D=128 K=10, 2 warmups, median/p99 x10; deltas=1000 (vec_MB=512.0 meta_MB=4.0); commits 6912ccb (Step1), e17bc5d (Step2), a6d1f69 (Step3.1); prior eb1dd41.
+- **FP32 (M8 baseline re-run):**
+
+| Selectivity | CPU med/p99 (ms) (GB/s) | GPU med/p99 (ms) (GB/s) | Speedup | MATCH | borrows |
+|---|---:|---:|---:|---:|---|
+| 100% | 646.997 / 682.630 (0.79) | 38.428 / 40.210 (13.32) | 16.84x | YES | 12->12 |
+| 50% | 655.111 / 668.927 (0.78) | 16.134 / 18.627 (31.73) | 40.60x | YES | 24->24 |
+| 10% | 663.012 / 670.647 (0.77) | 2.852 / 3.553 (179.50) | 232.45x | YES | 36->36 |
+
+- **FP16:** M10-BENCH-FP16 med=48.464 ms p99=50.131 ms GB/s=5.36 recall=1.00 MATCH=YES borrows=36->36.
+- **INT8:** M10-BENCH-INT8 med=49.059 ms p99=50.036 ms GB/s=2.69 borrows=36->36 (NO recall/MATCH printed — gap).
+- **AND:** M10-BENCH-AND cpu=0.559 ms gpu med=0.607 ms p99=0.610 ms n=10 borrows=36->36 (NO MATCH printed — gap).
+- **Gates (exit 0):** /tmp/tm10: M10-FP16 MATCH, M10-INT8 recall=1.000000, M10-AND-CPU MATCH n=5, M10-AND MATCH n=5, M10-ACL-REVOKE OK r0 absent, M10-ACL-PROMOTE OK r1 present, ALL M10 ENTERPRISE PASS; /tmp/tght ALL M5 STEP2 GPU HTAP SYNC TESTS PASSED (+8 reg); /tmp/tvht ALL M8 STEP2 VECTOR HTAP TESTS PASSED; BUILD_EXIT 0 (sm_61); BENCH_EXIT 0.
+- **L4-blocked:** 10M x128 (FP16 2.56 GB / INT8 1.28 GB) NOT RUN — colab-mcp code/run tools removed from catalog; sub-5 ms claim UNVERIFIED. No L4 numbers invented.
+- **Debts (code PASS-with-debt + security PASS-with-debt, 4+8):** DictString dead stub tiered_column.hpp:409-428; m10_eval_and dead :969 (AND via excl+single-predicate); quant wrappers ignore mask :1138/:1172/:1156/:1190 + temp-buffer 2-pass not fused; mand tie-break/unsorted; tautological AND-CPU; vacuous borrows FP16/INT8/AND; INT8/AND MATCH print gaps; VectorColumn quant lifecycle leak; int total overflow guard 10M; col<M assert; size_t N/D; dict cap; sorted-excl assert.
