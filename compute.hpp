@@ -21,12 +21,9 @@ inline To matrix_bit_cast(const From& src) {
  * @brief Pure virtual interface defining the compute engine's entry point.
  * Enables zero-copy, raw pointer processing over batch slices.
  *
- * Two implementations satisfy this contract and are selected at compile time:
- *   - CPUMockEngine (compute_mock.cpp)  — default, runs anywhere, no GPU needed
- *   - CUDAGPUEngine (compute_cuda.cuh)  — built with nvcc when MATRIX_USE_CUDA is set
- *
- * Both use the page-ownership model: a key always routes to one owning page, so the
- * two backends produce byte-identical store contents (verifiable in main.cpp).
+ * Point ops are CPU-only by design: CPUMockEngine owns the page-ownership KV store.
+ * CUDAGPUEngine provides scan/aggregate/grouped/typed acceleration on resident columns.
+ * Router enforces CPU-only point-op dispatch; GPU point-op path is not supported.
  */
 class ComputeInterface {
 public:
@@ -159,11 +156,11 @@ inline uint64_t matrix_cpu_reduce_all(const uint32_t* v, size_t n, MatrixAggOp o
 // matrix_cpu_reduce (COUNT/SUM 0, MIN UINT64_MAX, MAX 0). `nulls` has one byte per row.
 inline uint64_t matrix_cpu_reduce_all_nullable(const uint32_t* v, size_t n, MatrixAggOp op, const uint8_t* nulls) {
     switch (op) {
-        case AGG_SUM: { uint64_t s = 0; for (size_t i = 0; i < n; ++i) if (!nulls[i]) s += v[i]; return s; }
-        case AGG_MIN: { uint64_t m = UINT64_MAX; for (size_t i = 0; i < n; ++i) if (!nulls[i] && v[i] < m) m = v[i]; return m; }
-        case AGG_MAX: { uint64_t m = 0; for (size_t i = 0; i < n; ++i) if (!nulls[i] && v[i] > m) m = v[i]; return m; }
+        case AGG_SUM: { uint64_t s = 0; for (size_t i = 0; i < n; ++i) if (!nulls || !nulls[i]) s += v[i]; return s; }
+        case AGG_MIN: { uint64_t m = UINT64_MAX; for (size_t i = 0; i < n; ++i) if ((!nulls || !nulls[i]) && v[i] < m) m = v[i]; return m; }
+        case AGG_MAX: { uint64_t m = 0; for (size_t i = 0; i < n; ++i) if ((!nulls || !nulls[i]) && v[i] > m) m = v[i]; return m; }
         case AGG_COUNT:
-        default:      { uint64_t c = 0; for (size_t i = 0; i < n; ++i) c += (nulls[i] == 0); return c; }
+        default:      { uint64_t c = 0; for (size_t i = 0; i < n; ++i) c += (!nulls || !nulls[i]); return c; }
     }
 }
 
@@ -188,11 +185,11 @@ inline int64_t matrix_cpu_reduce_all_i64(const int64_t* v, size_t n, MatrixAggOp
 // matrix_cpu_reduce_all_i64 (SUM/COUNT 0, MIN INT64_MAX, MAX INT64_MIN).
 inline int64_t matrix_cpu_reduce_all_i64_nullable(const int64_t* v, size_t n, MatrixAggOp op, const uint8_t* nulls) {
     switch (op) {
-        case AGG_SUM: { int64_t s = 0; for (size_t i = 0; i < n; ++i) if (!nulls[i]) s += v[i]; return s; }
-        case AGG_MIN: { int64_t m = INT64_MAX; for (size_t i = 0; i < n; ++i) if (!nulls[i] && v[i] < m) m = v[i]; return m; }
-        case AGG_MAX: { int64_t m = INT64_MIN; for (size_t i = 0; i < n; ++i) if (!nulls[i] && v[i] > m) m = v[i]; return m; }
+        case AGG_SUM: { int64_t s = 0; for (size_t i = 0; i < n; ++i) if (!nulls || !nulls[i]) s += v[i]; return s; }
+        case AGG_MIN: { int64_t m = INT64_MAX; for (size_t i = 0; i < n; ++i) if ((!nulls || !nulls[i]) && v[i] < m) m = v[i]; return m; }
+        case AGG_MAX: { int64_t m = INT64_MIN; for (size_t i = 0; i < n; ++i) if ((!nulls || !nulls[i]) && v[i] > m) m = v[i]; return m; }
         case AGG_COUNT:
-        default:      { int64_t c = 0; for (size_t i = 0; i < n; ++i) c += (nulls[i] == 0); return c; }
+        default:      { int64_t c = 0; for (size_t i = 0; i < n; ++i) c += (!nulls || !nulls[i]); return c; }
     }
 }
 
@@ -277,11 +274,11 @@ inline double matrix_cpu_reduce_all_f64(const double* v, size_t n, MatrixAggOp o
 // matrix_cpu_reduce_all_f64 (SUM/COUNT 0, MIN +inf, MAX -inf). COUNT returns the non-null count.
 inline double matrix_cpu_reduce_all_f64_nullable(const double* v, size_t n, MatrixAggOp op, const uint8_t* nulls) {
     switch (op) {
-        case AGG_SUM: { double s = 0.0; for (size_t i = 0; i < n; ++i) if (!nulls[i]) s += v[i]; return s; }
-        case AGG_MIN: { double m = std::numeric_limits<double>::infinity();  for (size_t i = 0; i < n; ++i) if (!nulls[i] && v[i] < m) m = v[i]; return m; }
-        case AGG_MAX: { double m = -std::numeric_limits<double>::infinity(); for (size_t i = 0; i < n; ++i) if (!nulls[i] && v[i] > m) m = v[i]; return m; }
+        case AGG_SUM: { double s = 0.0; for (size_t i = 0; i < n; ++i) if (!nulls || !nulls[i]) s += v[i]; return s; }
+        case AGG_MIN: { double m = std::numeric_limits<double>::infinity();  for (size_t i = 0; i < n; ++i) if ((!nulls || !nulls[i]) && v[i] < m) m = v[i]; return m; }
+        case AGG_MAX: { double m = -std::numeric_limits<double>::infinity(); for (size_t i = 0; i < n; ++i) if ((!nulls || !nulls[i]) && v[i] > m) m = v[i]; return m; }
         case AGG_COUNT:
-        default:      { double c = 0.0; for (size_t i = 0; i < n; ++i) c += (nulls[i] == 0) ? 1.0 : 0.0; return c; }
+        default:      { double c = 0.0; for (size_t i = 0; i < n; ++i) c += (!nulls || !nulls[i]) ? 1.0 : 0.0; return c; }
     }
 }
 

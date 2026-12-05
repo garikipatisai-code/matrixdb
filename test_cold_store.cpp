@@ -102,8 +102,8 @@ int main() {
         std::vector<std::pair<uint64_t,uint64_t>> got;
         r.replay([&](uint64_t k, uint64_t v){ got.push_back({k, v}); });
         assert(got.size() == 2 && "both txn-puts replay once their commit marker is present");
-        assert(got[0] == std::make_pair(100ull, 1000ull) && got[1] == std::make_pair(200ull, 2000ull)
-               && "txn-puts replay in append order");
+        assert((got[0] == std::make_pair<uint64_t, uint64_t>(100ull, 1000ull) && got[1] == std::make_pair<uint64_t, uint64_t>(200ull, 2000ull)
+               && "txn-puts replay in append order"));
         std::remove(PATH);
     }
 
@@ -137,8 +137,8 @@ int main() {
         ColdStore r(PATH);
         std::vector<std::pair<uint64_t,uint64_t>> got;
         r.replay([&](uint64_t k, uint64_t v){ got.push_back({k, v}); });
-        assert(got.size() == 1 && got[0] == std::make_pair(1ull, 11ull)
-               && "auto-commit write before the dangling txn group still replays; the txn group doesn't");
+        assert((got.size() == 1 && got[0] == std::make_pair<uint64_t, uint64_t>(1ull, 11ull)
+               && "auto-commit write before the dangling txn group still replays; the txn group doesn't"));
         std::remove(PATH);
     }
 
@@ -156,8 +156,8 @@ int main() {
         std::vector<std::pair<uint64_t,uint64_t>> got;
         r.replay([&](uint64_t k, uint64_t v){ got.push_back({k, v}); });
         assert(got.size() == 3 && "both committed groups replay in full");
-        assert(got[0] == std::make_pair(1ull, 10ull) && got[1] == std::make_pair(2ull, 20ull)
-               && got[2] == std::make_pair(3ull, 30ull) && "order preserved across group boundaries");
+        assert((got[0] == std::make_pair<uint64_t, uint64_t>(1ull, 10ull) && got[1] == std::make_pair<uint64_t, uint64_t>(2ull, 20ull)
+               && got[2] == std::make_pair<uint64_t, uint64_t>(3ull, 30ull) && "order preserved across group boundaries"));
         std::remove(PATH);
     }
 

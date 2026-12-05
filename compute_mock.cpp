@@ -86,12 +86,18 @@ inline std::vector<std::string> matrixparse_tokenize(const std::string& s) {
 #if defined(MATRIX_USE_CUDA)
 // GPU-3: defined in compute_cuda.cuh (included after this file in the nvcc TU). Reduce a DEVICE/VRAM-
 // resident column's bytes with the cross-checked GPU kernels; the return matches the CPU reducers'
-// encoding so execute_query's DEVICE path is bit-identical to its CPU path.
+// encoding so execute_query's DEVICE path is bit-identical to its CPU path. value_nulls=device ptr (nullable).
+inline uint64_t matrix_gpu_reduce_dev_u32(const void* d, size_t n, MatrixPredicate pred, MatrixAggOp op, bool has_filter, const uint8_t* value_nulls);
 inline uint64_t matrix_gpu_reduce_dev_u32(const void* d, size_t n, MatrixPredicate pred, MatrixAggOp op, bool has_filter);
+inline int64_t  matrix_gpu_reduce_dev_i64(const void* d, size_t n, MatrixPredicateI64 pred, MatrixAggOp op, bool has_filter, const uint8_t* value_nulls);
 inline int64_t  matrix_gpu_reduce_dev_i64(const void* d, size_t n, MatrixPredicateI64 pred, MatrixAggOp op, bool has_filter);
+inline double   matrix_gpu_reduce_dev_f64(const void* d, size_t n, MatrixPredicateF64 pred, MatrixAggOp op, bool has_filter, const uint8_t* value_nulls);
 inline double   matrix_gpu_reduce_dev_f64(const void* d, size_t n, MatrixPredicateF64 pred, MatrixAggOp op, bool has_filter);
+inline void     matrix_gpu_group_reduce_dev(const void* keys, const void* vals, size_t n, uint32_t num_groups, MatrixAggOp op, MatrixPredicate pred, bool has_filter, uint64_t* out_host, const uint8_t* value_nulls);
 inline void     matrix_gpu_group_reduce_dev(const void* keys, const void* vals, size_t n, uint32_t num_groups, MatrixAggOp op, MatrixPredicate pred, bool has_filter, uint64_t* out_host);
+inline void     matrix_gpu_group_reduce_dev_i64(const void* keys, const void* vals, size_t n, uint32_t num_groups, MatrixAggOp op, MatrixPredicateI64 pred, bool has_filter, uint64_t* out_host, const uint8_t* value_nulls);
 inline void     matrix_gpu_group_reduce_dev_i64(const void* keys, const void* vals, size_t n, uint32_t num_groups, MatrixAggOp op, MatrixPredicateI64 pred, bool has_filter, uint64_t* out_host);
+inline void     matrix_gpu_group_reduce_dev_f64(const void* keys, const void* vals, size_t n, uint32_t num_groups, MatrixAggOp op, MatrixPredicateF64 pred, bool has_filter, uint64_t* out_host, const uint8_t* value_nulls);
 inline void     matrix_gpu_group_reduce_dev_f64(const void* keys, const void* vals, size_t n, uint32_t num_groups, MatrixAggOp op, MatrixPredicateF64 pred, bool has_filter, uint64_t* out_host);
 #endif
 
@@ -258,12 +264,11 @@ public:
     }
 
     // --- Nullable columns (DM-3j) ---
-    // Mark which rows of a U32 catalog column are NULL (1=null), so scalar aggregates skip them (SQL NULL
-    // semantics). is_null must have one byte per row. ponytail: U32 unfiltered scalar only for this slice —
-    // int64/double/filtered/grouped null-awareness is the follow-up (the maskless path is byte-identical).
+    // Mark which rows of a catalog column (U32/I64/F64) are NULL (1=null); aggregates skip them (SQL NULL
+    // semantics). is_null must have one byte per row. Null masks propagate through scalar and grouped paths.
     void set_column_nulls(uint64_t id, const std::vector<uint8_t>& is_null) {
-        assert(catalog_has(id) && "set_column_nulls: unknown catalog column");   // any byte-catalog column (U32/I64/F64)
-        assert(is_null.size() == column_rows(id) && "null mask must have one entry per row");
+        if (!catalog_has(id)) { std::fprintf(stderr, "set_column_nulls: unknown catalog column %llu\n", (unsigned long long)id); assert(catalog_has(id) && "set_column_nulls: unknown catalog column"); return; }
+        if (is_null.size() != column_rows(id)) { std::fprintf(stderr, "set_column_nulls: mask size %zu != rows %zu (id %llu)\n", is_null.size(), column_rows(id), (unsigned long long)id); assert(is_null.size() == column_rows(id) && "null mask must have one entry per row"); return; }
         null_masks_[id] = is_null;
     }
 
@@ -662,6 +667,7 @@ public:
                     uint64_t mid = 0, mlen = 0;
                     ok = std::fread(&mid, sizeof mid, 1, f) == 1 && std::fread(&mlen, sizeof mlen, 1, f) == 1;
                     if (!ok || mlen > (1ull << 32)) { ok = false; break; }   // sane bound — corrupt guard
+                    if (!catalog_has(mid) || mlen != column_rows(mid)) { ok = false; break; }
                     std::vector<uint8_t> mask(static_cast<size_t>(mlen));
                     if (mlen > 0) { ok = std::fread(mask.data(), 1, mlen, f) == mlen; if (!ok) break; }
                     null_masks_[mid] = std::move(mask);
@@ -773,12 +779,24 @@ public:
         tier_mgr_.record_access(value_id, vc.size_bytes());
 
 #if defined(MATRIX_USE_CUDA)
-        {   // GPU-3g: both columns VRAM-resident + no null mask -> GROUP BY in VRAM, no borrow-down
+        {   // GPU-3g: both columns VRAM-resident -> GROUP BY in VRAM (null mask uploaded if present)
             const size_t gn = kc.size_bytes() / sizeof(uint32_t);
-            if (kc.tier() == MemorySpace::DEVICE && vc.tier() == MemorySpace::DEVICE && value_nulls(value_id, gn) == nullptr) {
+            if (kc.tier() == MemorySpace::DEVICE && vc.tier() == MemorySpace::DEVICE) {
                 out.resize(num_groups);
-                matrix_gpu_group_reduce_dev(kc.device_ptr(), vc.device_ptr(), gn, num_groups, op, MatrixPredicate{}, false, out.data());
-                return;
+                const uint8_t* hnull = value_nulls(value_id, gn);
+                uint8_t* dnull = nullptr;
+                bool mask_ok = true;
+                if (hnull) {
+                    cudaError_t e = cudaMalloc((void**)&dnull, gn);
+                    if (e == cudaSuccess) e = cudaMemcpy(dnull, hnull, gn, cudaMemcpyHostToDevice);
+                    if (e != cudaSuccess) { if (dnull) cudaFree(dnull); dnull = nullptr; mask_ok = false; }
+                }
+                if (mask_ok) {
+                    matrix_gpu_group_reduce_dev(kc.device_ptr(), vc.device_ptr(), gn, num_groups, op, MatrixPredicate{}, false, out.data(), dnull);
+                    if (dnull) cudaFree(dnull);
+                    return;
+                }
+                // mask upload failed -> fall through to HOST path
             }
         }
 #endif
@@ -944,12 +962,24 @@ public:
         tier_mgr_.record_access(key_id, kc.size_bytes());
         tier_mgr_.record_access(value_id, vc.size_bytes());
 #if defined(MATRIX_USE_CUDA)
-        {   // GPU-3g: both columns VRAM-resident + no null mask -> filtered GROUP BY in VRAM, no borrow-down
+        {   // GPU-3g: both columns VRAM-resident -> filtered GROUP BY in VRAM (null mask uploaded if present)
             const size_t gn = kc.size_bytes() / sizeof(uint32_t);
-            if (kc.tier() == MemorySpace::DEVICE && vc.tier() == MemorySpace::DEVICE && value_nulls(value_id, gn) == nullptr) {
+            if (kc.tier() == MemorySpace::DEVICE && vc.tier() == MemorySpace::DEVICE) {
                 out.resize(num_groups);
-                matrix_gpu_group_reduce_dev(kc.device_ptr(), vc.device_ptr(), gn, num_groups, op, pred, true, out.data());
-                return;
+                const uint8_t* hnull = value_nulls(value_id, gn);
+                uint8_t* dnull = nullptr;
+                bool mask_ok = true;
+                if (hnull) {
+                    cudaError_t e = cudaMalloc((void**)&dnull, gn);
+                    if (e == cudaSuccess) e = cudaMemcpy(dnull, hnull, gn, cudaMemcpyHostToDevice);
+                    if (e != cudaSuccess) { if (dnull) cudaFree(dnull); dnull = nullptr; mask_ok = false; }
+                }
+                if (mask_ok) {
+                    matrix_gpu_group_reduce_dev(kc.device_ptr(), vc.device_ptr(), gn, num_groups, op, pred, true, out.data(), dnull);
+                    if (dnull) cudaFree(dnull);
+                    return;
+                }
+                // mask upload failed -> fall through to HOST path
             }
         }
 #endif
@@ -981,12 +1011,24 @@ public:
         tier_mgr_.record_access(key_id, kc.size_bytes());
         tier_mgr_.record_access(value_id, vc.size_bytes());
 #if defined(MATRIX_USE_CUDA)
-        {   // GPU-3g: u32 key + i64 value both VRAM-resident + no null mask -> GROUP BY in VRAM
+        {   // GPU-3g: u32 key + i64 value both VRAM-resident -> GROUP BY in VRAM (null mask uploaded if present)
             const size_t gn = vc.size_bytes() / sizeof(int64_t);
-            if (kc.tier() == MemorySpace::DEVICE && vc.tier() == MemorySpace::DEVICE && value_nulls(value_id, gn) == nullptr) {
+            if (kc.tier() == MemorySpace::DEVICE && vc.tier() == MemorySpace::DEVICE) {
                 out.resize(num_groups);
-                matrix_gpu_group_reduce_dev_i64(kc.device_ptr(), vc.device_ptr(), gn, num_groups, op, pred, has_filter, out.data());
-                return;
+                const uint8_t* hnull = value_nulls(value_id, gn);
+                uint8_t* dnull = nullptr;
+                bool mask_ok = true;
+                if (hnull) {
+                    cudaError_t e = cudaMalloc((void**)&dnull, gn);
+                    if (e == cudaSuccess) e = cudaMemcpy(dnull, hnull, gn, cudaMemcpyHostToDevice);
+                    if (e != cudaSuccess) { if (dnull) cudaFree(dnull); dnull = nullptr; mask_ok = false; }
+                }
+                if (mask_ok) {
+                    matrix_gpu_group_reduce_dev_i64(kc.device_ptr(), vc.device_ptr(), gn, num_groups, op, pred, has_filter, out.data(), dnull);
+                    if (dnull) cudaFree(dnull);
+                    return;
+                }
+                // mask upload failed -> fall through to HOST path
             }
         }
 #endif
@@ -1015,12 +1057,24 @@ public:
         tier_mgr_.record_access(key_id, kc.size_bytes());
         tier_mgr_.record_access(value_id, vc.size_bytes());
 #if defined(MATRIX_USE_CUDA)
-        {   // GPU-3g: u32 key + f64 value both VRAM-resident + no null mask -> GROUP BY in VRAM
+        {   // GPU-3g: u32 key + f64 value both VRAM-resident -> GROUP BY in VRAM (null mask uploaded if present)
             const size_t gn = vc.size_bytes() / sizeof(double);
-            if (kc.tier() == MemorySpace::DEVICE && vc.tier() == MemorySpace::DEVICE && value_nulls(value_id, gn) == nullptr) {
+            if (kc.tier() == MemorySpace::DEVICE && vc.tier() == MemorySpace::DEVICE) {
                 out.resize(num_groups);
-                matrix_gpu_group_reduce_dev_f64(kc.device_ptr(), vc.device_ptr(), gn, num_groups, op, pred, has_filter, out.data());
-                return;
+                const uint8_t* hnull = value_nulls(value_id, gn);
+                uint8_t* dnull = nullptr;
+                bool mask_ok = true;
+                if (hnull) {
+                    cudaError_t e = cudaMalloc((void**)&dnull, gn);
+                    if (e == cudaSuccess) e = cudaMemcpy(dnull, hnull, gn, cudaMemcpyHostToDevice);
+                    if (e != cudaSuccess) { if (dnull) cudaFree(dnull); dnull = nullptr; mask_ok = false; }
+                }
+                if (mask_ok) {
+                    matrix_gpu_group_reduce_dev_f64(kc.device_ptr(), vc.device_ptr(), gn, num_groups, op, pred, has_filter, out.data(), dnull);
+                    if (dnull) cudaFree(dnull);
+                    return;
+                }
+                // mask upload failed -> fall through to HOST path
             }
         }
 #endif
@@ -1795,9 +1849,19 @@ private:
         TieredColumn& col = *catalog_.at(id);
         const MemorySpace home = col.tier();
         if (home != MemorySpace::HOST) { ++cold_borrows_; col.migrate_to(MemorySpace::HOST); }
+        const size_t old_rows = column_rows(id);
         col.append_bytes(bytes, byte_count);
         if (home != MemorySpace::HOST) col.migrate_to(home);     // return the borrow (grown buffer)
         tier_mgr_.update_bytes(id, col.size_bytes());
+        auto it = null_masks_.find(id);
+        if (it != null_masks_.end()) {
+            const size_t new_rows = column_rows(id);
+            if (it->second.size() == old_rows && new_rows >= old_rows) {
+                it->second.insert(it->second.end(), new_rows - old_rows, uint8_t{0});
+            } else {
+                null_masks_.erase(it);   // mismatch: drop stale mask rather than keep corrupt mapping
+            }
+        }
     }
 
     // Scan one catalog column for value>threshold. A cold column is borrowed to HOST for the
@@ -1813,31 +1877,65 @@ private:
         const uint64_t col_id = q.value_col; const MatrixAggOp op = q.agg;
         TieredColumn& col = *catalog_.at(col_id);
         tier_mgr_.record_access(col_id, col.size_bytes());
+        const MatrixType ty = column_type(col_id);
+        const size_t nn = (ty == MatrixType::I64) ? (col.size_bytes() / sizeof(int64_t))
+                        : (ty == MatrixType::F64) ? (col.size_bytes() / sizeof(double))
+                                                  : (col.size_bytes() / sizeof(uint32_t));
+#if defined(MATRIX_USE_CUDA)
+        if (col.tier() == MemorySpace::DEVICE) {
+            const uint8_t* hnull = value_nulls(col_id, nn);
+            uint8_t* dnull = nullptr;
+            bool mask_ok = true;
+            if (hnull) {
+                cudaError_t e = cudaMalloc((void**)&dnull, nn);
+                if (e == cudaSuccess) e = cudaMemcpy(dnull, hnull, nn, cudaMemcpyHostToDevice);
+                if (e != cudaSuccess) { if (dnull) cudaFree(dnull); dnull = nullptr; mask_ok = false; }
+            }
+            if (mask_ok) {
+                uint64_t result = 0;
+                if (ty == MatrixType::I64) {
+                    const int64_t r = matrix_gpu_reduce_dev_i64(col.device_ptr(), nn,
+                        MatrixPredicateI64{q.cmp, q.lo_i64, q.hi_i64}, op, q.has_filter, dnull);
+                    result = static_cast<uint64_t>(r);
+                } else if (ty == MatrixType::F64) {
+                    const double r = matrix_gpu_reduce_dev_f64(col.device_ptr(), nn,
+                        MatrixPredicateF64{q.cmp, q.lo_f64, q.hi_f64}, op, q.has_filter, dnull);
+                    result = matrix_bit_cast<uint64_t>(r);
+                } else {
+                    result = matrix_gpu_reduce_dev_u32(col.device_ptr(), nn,
+                        MatrixPredicate{q.cmp, q.threshold, q.upper}, op, q.has_filter, dnull);
+                }
+                if (dnull) cudaFree(dnull);
+                maybe_rebalance();
+                return result;
+            }
+            // mask upload failed -> fall through to HOST path
+        }
+#endif
         const MemorySpace home = col.tier();
         if (home != MemorySpace::HOST) { ++cold_borrows_; col.migrate_to(MemorySpace::HOST); }
-        const uint8_t* nulls = null_masks_.at(col_id).data();
-        const MatrixType ty = column_type(col_id);
+        const uint8_t* nulls = value_nulls(col_id, nn);
         uint64_t result;
         if (ty == MatrixType::I64) {
             const auto* v = reinterpret_cast<const int64_t*>(col.host_ptr());
-            const size_t nn = col.size_bytes() / sizeof(int64_t);
             const int64_t r = q.has_filter
                 ? matrix_cpu_reduce_pred_i64(v, nn, MatrixPredicateI64{q.cmp, q.lo_i64, q.hi_i64}, op, nulls)
-                : matrix_cpu_reduce_all_i64_nullable(v, nn, op, nulls);
+                : (nulls ? matrix_cpu_reduce_all_i64_nullable(v, nn, op, nulls)
+                         : matrix_cpu_reduce_all_i64(v, nn, op));
             result = static_cast<uint64_t>(r);
         } else if (ty == MatrixType::F64) {
             const auto* v = reinterpret_cast<const double*>(col.host_ptr());
-            const size_t nn = col.size_bytes() / sizeof(double);
             const double r = q.has_filter
                 ? matrix_cpu_reduce_pred_f64(v, nn, MatrixPredicateF64{q.cmp, q.lo_f64, q.hi_f64}, op, nulls)
-                : matrix_cpu_reduce_all_f64_nullable(v, nn, op, nulls);
+                : (nulls ? matrix_cpu_reduce_all_f64_nullable(v, nn, op, nulls)
+                         : matrix_cpu_reduce_all_f64(v, nn, op));
             result = matrix_bit_cast<uint64_t>(r);
         } else {
             const auto* v = reinterpret_cast<const uint32_t*>(col.host_ptr());
-            const size_t nn = col.size_bytes() / sizeof(uint32_t);
             result = q.has_filter
                 ? matrix_cpu_reduce_pred(v, nn, MatrixPredicate{q.cmp, q.threshold, q.upper}, op, nulls)
-                : matrix_cpu_reduce_all_nullable(v, nn, op, nulls);
+                : (nulls ? matrix_cpu_reduce_all_nullable(v, nn, op, nulls)
+                         : matrix_cpu_reduce_all(v, nn, op));
         }
         if (home != MemorySpace::HOST) col.migrate_to(home);
         maybe_rebalance();
@@ -1857,9 +1955,21 @@ private:
 #if defined(MATRIX_USE_CUDA)
         if (col.tier() == MemorySpace::DEVICE) {                    // GPU-3: reduce in VRAM, no borrow-down
             const size_t nvals = col.size_bytes() / sizeof(uint32_t);
-            const uint64_t result = matrix_gpu_reduce_dev_u32(col.device_ptr(), nvals, pred, op, has_filter);
-            maybe_rebalance();
-            return result;
+            const uint8_t* hnull = value_nulls(col_id, nvals);
+            uint8_t* dnull = nullptr;
+            bool mask_ok = true;
+            if (hnull) {
+                cudaError_t e = cudaMalloc((void**)&dnull, nvals);
+                if (e == cudaSuccess) e = cudaMemcpy(dnull, hnull, nvals, cudaMemcpyHostToDevice);
+                if (e != cudaSuccess) { if (dnull) cudaFree(dnull); dnull = nullptr; mask_ok = false; }
+            }
+            if (mask_ok) {
+                const uint64_t result = matrix_gpu_reduce_dev_u32(col.device_ptr(), nvals, pred, op, has_filter, dnull);
+                if (dnull) cudaFree(dnull);
+                maybe_rebalance();
+                return result;
+            }
+            // mask upload failed -> fall through to HOST path
         }
 #endif
 
@@ -1867,8 +1977,10 @@ private:
         if (home != MemorySpace::HOST) { ++cold_borrows_; col.migrate_to(MemorySpace::HOST); } // pull SSD->RAM to scan
         const uint32_t* vals = reinterpret_cast<const uint32_t*>(col.host_ptr());
         const size_t nvals = col.size_bytes() / sizeof(uint32_t);
-        const uint64_t result = has_filter ? matrix_cpu_reduce_pred(vals, nvals, pred, op)
-                                           : matrix_cpu_reduce_all(vals, nvals, op);
+        const uint8_t* nulls = value_nulls(col_id, nvals);
+        const uint64_t result = has_filter ? matrix_cpu_reduce_pred(vals, nvals, pred, op, nulls)
+                                           : (nulls ? matrix_cpu_reduce_all_nullable(vals, nvals, op, nulls)
+                                                    : matrix_cpu_reduce_all(vals, nvals, op));
         // ponytail: returning the borrow rewrites the COLD file each cold scan; skip-if-unchanged
         // (or a TierManager note_residency) is the upgrade path if cold-scan churn ever matters.
         if (home != MemorySpace::HOST) col.migrate_to(home);        // return the borrow
@@ -1899,17 +2011,31 @@ private:
 #if defined(MATRIX_USE_CUDA)
         if (col.tier() == MemorySpace::DEVICE) {                    // GPU-3: reduce in VRAM, no borrow-down
             const size_t nvals = col.size_bytes() / sizeof(int64_t);
-            const int64_t result = matrix_gpu_reduce_dev_i64(col.device_ptr(), nvals, pred, op, has_filter);
-            maybe_rebalance();
-            return result;
+            const uint8_t* hnull = value_nulls(col_id, nvals);
+            uint8_t* dnull = nullptr;
+            bool mask_ok = true;
+            if (hnull) {
+                cudaError_t e = cudaMalloc((void**)&dnull, nvals);
+                if (e == cudaSuccess) e = cudaMemcpy(dnull, hnull, nvals, cudaMemcpyHostToDevice);
+                if (e != cudaSuccess) { if (dnull) cudaFree(dnull); dnull = nullptr; mask_ok = false; }
+            }
+            if (mask_ok) {
+                const int64_t result = matrix_gpu_reduce_dev_i64(col.device_ptr(), nvals, pred, op, has_filter, dnull);
+                if (dnull) cudaFree(dnull);
+                maybe_rebalance();
+                return result;
+            }
+            // mask upload failed -> fall through to HOST path
         }
 #endif
         const MemorySpace home = col.tier();
         if (home != MemorySpace::HOST) { ++cold_borrows_; col.migrate_to(MemorySpace::HOST); }
         const int64_t* vals = reinterpret_cast<const int64_t*>(col.host_ptr());
         const size_t nvals = col.size_bytes() / sizeof(int64_t);
-        const int64_t result = has_filter ? matrix_cpu_reduce_pred_i64(vals, nvals, pred, op)
-                                          : matrix_cpu_reduce_all_i64(vals, nvals, op);
+        const uint8_t* nulls = value_nulls(col_id, nvals);
+        const int64_t result = has_filter ? matrix_cpu_reduce_pred_i64(vals, nvals, pred, op, nulls)
+                                          : (nulls ? matrix_cpu_reduce_all_i64_nullable(vals, nvals, op, nulls)
+                                                   : matrix_cpu_reduce_all_i64(vals, nvals, op));
         if (home != MemorySpace::HOST) col.migrate_to(home);
         maybe_rebalance();
         return result;
@@ -1925,17 +2051,31 @@ private:
 #if defined(MATRIX_USE_CUDA)
         if (col.tier() == MemorySpace::DEVICE) {                    // GPU-3: reduce in VRAM, no borrow-down
             const size_t nvals = col.size_bytes() / sizeof(double);
-            const double result = matrix_gpu_reduce_dev_f64(col.device_ptr(), nvals, pred, op, has_filter);
-            maybe_rebalance();
-            return result;
+            const uint8_t* hnull = value_nulls(col_id, nvals);
+            uint8_t* dnull = nullptr;
+            bool mask_ok = true;
+            if (hnull) {
+                cudaError_t e = cudaMalloc((void**)&dnull, nvals);
+                if (e == cudaSuccess) e = cudaMemcpy(dnull, hnull, nvals, cudaMemcpyHostToDevice);
+                if (e != cudaSuccess) { if (dnull) cudaFree(dnull); dnull = nullptr; mask_ok = false; }
+            }
+            if (mask_ok) {
+                const double result = matrix_gpu_reduce_dev_f64(col.device_ptr(), nvals, pred, op, has_filter, dnull);
+                if (dnull) cudaFree(dnull);
+                maybe_rebalance();
+                return result;
+            }
+            // mask upload failed -> fall through to HOST path
         }
 #endif
         const MemorySpace home = col.tier();
         if (home != MemorySpace::HOST) { ++cold_borrows_; col.migrate_to(MemorySpace::HOST); }
         const double* vals = reinterpret_cast<const double*>(col.host_ptr());
         const size_t nvals = col.size_bytes() / sizeof(double);
-        const double result = has_filter ? matrix_cpu_reduce_pred_f64(vals, nvals, pred, op)
-                                         : matrix_cpu_reduce_all_f64(vals, nvals, op);
+        const uint8_t* nulls = value_nulls(col_id, nvals);
+        const double result = has_filter ? matrix_cpu_reduce_pred_f64(vals, nvals, pred, op, nulls)
+                                         : (nulls ? matrix_cpu_reduce_all_f64_nullable(vals, nvals, op, nulls)
+                                                  : matrix_cpu_reduce_all_f64(vals, nvals, op));
         if (home != MemorySpace::HOST) col.migrate_to(home);
         maybe_rebalance();
         return result;

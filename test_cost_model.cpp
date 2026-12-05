@@ -61,11 +61,15 @@ int main() {
     FakeEngine cpu_eng, gpu_eng;
     Router router(&cpu_eng, &gpu_eng, CostModel(discrete));
 
-    // Point-op batch always routes to CPU.
+    // Point-op batch always routes to CPU (CPU-only by design: page-ownership KV store lives in CPU RAM).
     std::vector<DatabaseQuery> pts(4);
     for (auto& q : pts) q.opcode = OP_READ;
     router.route_batch(pts.data(), pts.size());
     assert(cpu_eng.batch_calls == 1 && gpu_eng.batch_calls == 0 && "point batch must hit CPU");
+    // Even with a GPU present and multiple batches, point ops NEVER route to GPU.
+    router.route_batch(pts.data(), pts.size());
+    router.route_batch(pts.data(), pts.size());
+    assert(cpu_eng.batch_calls == 3 && gpu_eng.batch_calls == 0 && "point batches must never hit GPU");
 
     // A scan over a DEVICE-placed column routes to GPU.
     const uint64_t big_id = router.place_scan_column(64u * 1024 * 1024); // returns a dataset id
