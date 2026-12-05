@@ -1529,7 +1529,7 @@ inline void matrix_gpu_vector_topk_dev_mand_devfilt(const float* d_vec, size_t n
 __host__ __device__ inline float m10_dequant_f16(const __half h) { return __half2float(h); }
 
 
-__host__ inline void matrix_gpu_vector_topk_dev_fp16(const __half* d_vecs, const float* d_query, const int* d_mask_or_null, int N, int D, int K, VectorTopKHit* out, int* out_n, const uint32_t* const* h_fcols_or_null=nullptr, const M10Filter* h_fs_or_null=nullptr, int fM=0) {
+__host__ inline void matrix_gpu_vector_topk_dev_fp16(const __half* d_vecs, const float* d_query, const int* d_mask_or_null, int N, int D, int K, VectorTopKHit* out, int* out_n, const uint32_t* const* h_fcols_or_null=nullptr, const M10Filter* h_fs_or_null=nullptr, int fM=0, size_t cap_out=0) {
     if (out_n) *out_n = 0;
     if (N <= 0 || D <= 0 || K <= 0) return;
     if (K > 32) K = 32;
@@ -1569,6 +1569,7 @@ __host__ inline void matrix_gpu_vector_topk_dev_fp16(const __half* d_vecs, const
 
     unsigned int hn = 0; cudaMemcpy(&hn, d_n, sizeof(hn), cudaMemcpyDeviceToHost);
     if (hn > cand) hn = (unsigned int)cand;
+    if (cap_out > 0 && hn > cap_out) hn = (unsigned int)cap_out;
     std::vector<uint32_t> h_ids(hn); std::vector<float> h_scores(hn);
     if (hn > 0) {
         cudaMemcpy(h_ids.data(), d_ids, hn * sizeof(uint32_t), cudaMemcpyDeviceToHost);
@@ -1584,7 +1585,7 @@ __host__ inline void matrix_gpu_vector_topk_dev_fp16(const __half* d_vecs, const
 }
 
 // Upload-free variant: caller owns device-resident fcols/fs (no per-call H2D).
-__host__ inline void matrix_gpu_vector_topk_dev_fp16_devfilt(const __half* d_vecs, const float* d_query, const int* d_mask_or_null, const uint32_t* const* d_fcols, const M10Filter* d_fs, int fM, size_t N, size_t D, int K, VectorTopKHit* out, int* out_n, uint32_t* d_out_ids_pre=nullptr, float* d_out_scores_pre=nullptr, unsigned* d_out_n_pre=nullptr, bool download=true) {
+__host__ inline void matrix_gpu_vector_topk_dev_fp16_devfilt(const __half* d_vecs, const float* d_query, const int* d_mask_or_null, const uint32_t* const* d_fcols, const M10Filter* d_fs, int fM, size_t N, size_t D, int K, VectorTopKHit* out, int* out_n, uint32_t* d_out_ids_pre=nullptr, float* d_out_scores_pre=nullptr, unsigned* d_out_n_pre=nullptr, bool download=true, size_t cap_out=0) {
     if (out_n) *out_n = 0;
     if (N <= 0 || D <= 0 || K <= 0) return;
     if (K > 32) K = 32;
@@ -1612,6 +1613,8 @@ __host__ inline void matrix_gpu_vector_topk_dev_fp16_devfilt(const __half* d_vec
     if (download) {
         unsigned int hn = 0; cudaMemcpy(&hn, d_n, sizeof(hn), cudaMemcpyDeviceToHost);
         if (hn > cand) hn = (unsigned int)cand;
+        if (cap_out > 0 && hn > cap_out) hn = (unsigned int)cap_out;
+    if (cap_out > 0 && hn > cap_out) hn = (unsigned int)cap_out;
         std::vector<uint32_t> h_ids(hn); std::vector<float> h_scores(hn);
         if (hn > 0) {
             cudaMemcpy(h_ids.data(), d_ids, hn * sizeof(uint32_t), cudaMemcpyDeviceToHost);
@@ -1624,7 +1627,7 @@ __host__ inline void matrix_gpu_vector_topk_dev_fp16_devfilt(const __half* d_vec
     if (!use_pre) { cudaFree(d_n); cudaFree(d_scores); cudaFree(d_ids); }
 }
 
-__host__ inline void matrix_gpu_vector_topk_dev_int8(const int8_t* d_vecs, const float* d_scales, float global_scale, const float* d_query, const int* d_mask_or_null, int N, int D, int K, VectorTopKHit* out, int* out_n, const uint32_t* const* h_fcols_or_null=nullptr, const M10Filter* h_fs_or_null=nullptr, int fM=0) {
+__host__ inline void matrix_gpu_vector_topk_dev_int8(const int8_t* d_vecs, const float* d_scales, float global_scale, const float* d_query, const int* d_mask_or_null, int N, int D, int K, VectorTopKHit* out, int* out_n, const uint32_t* const* h_fcols_or_null=nullptr, const M10Filter* h_fs_or_null=nullptr, int fM=0, size_t cap_out=0) {
     if (out_n) *out_n = 0;
     if (N <= 0 || D <= 0 || K <= 0) return;
     if (K > 32) K = 32;
@@ -1664,6 +1667,7 @@ __host__ inline void matrix_gpu_vector_topk_dev_int8(const int8_t* d_vecs, const
 
     unsigned int hn = 0; cudaMemcpy(&hn, d_n, sizeof(hn), cudaMemcpyDeviceToHost);
     if (hn > cand) hn = (unsigned int)cand;
+    if (cap_out > 0 && hn > cap_out) hn = (unsigned int)cap_out;
     std::vector<uint32_t> h_ids(hn); std::vector<float> h_scores(hn);
     if (hn > 0) {
         cudaMemcpy(h_ids.data(), d_ids, hn * sizeof(uint32_t), cudaMemcpyDeviceToHost);
@@ -1679,7 +1683,7 @@ __host__ inline void matrix_gpu_vector_topk_dev_int8(const int8_t* d_vecs, const
 }
 
 // Upload-free variant: caller owns device-resident fcols/fs (no per-call H2D).
-__host__ inline void matrix_gpu_vector_topk_dev_int8_devfilt(const int8_t* d_vecs, const float* d_scales, float global_scale, const float* d_query, const int* d_mask_or_null, const uint32_t* const* d_fcols, const M10Filter* d_fs, int fM, size_t N, size_t D, int K, VectorTopKHit* out, int* out_n, uint32_t* d_out_ids_pre=nullptr, float* d_out_scores_pre=nullptr, unsigned* d_out_n_pre=nullptr, bool download=true) {
+__host__ inline void matrix_gpu_vector_topk_dev_int8_devfilt(const int8_t* d_vecs, const float* d_scales, float global_scale, const float* d_query, const int* d_mask_or_null, const uint32_t* const* d_fcols, const M10Filter* d_fs, int fM, size_t N, size_t D, int K, VectorTopKHit* out, int* out_n, uint32_t* d_out_ids_pre=nullptr, float* d_out_scores_pre=nullptr, unsigned* d_out_n_pre=nullptr, bool download=true, size_t cap_out=0) {
     if (out_n) *out_n = 0;
     if (N <= 0 || D <= 0 || K <= 0) return;
     if (K > 32) K = 32;
@@ -1707,6 +1711,8 @@ __host__ inline void matrix_gpu_vector_topk_dev_int8_devfilt(const int8_t* d_vec
     if (download) {
         unsigned int hn = 0; cudaMemcpy(&hn, d_n, sizeof(hn), cudaMemcpyDeviceToHost);
         if (hn > cand) hn = (unsigned int)cand;
+        if (cap_out > 0 && hn > cap_out) hn = (unsigned int)cap_out;
+    if (cap_out > 0 && hn > cap_out) hn = (unsigned int)cap_out;
         std::vector<uint32_t> h_ids(hn); std::vector<float> h_scores(hn);
         if (hn > 0) {
             cudaMemcpy(h_ids.data(), d_ids, hn * sizeof(uint32_t), cudaMemcpyDeviceToHost);
