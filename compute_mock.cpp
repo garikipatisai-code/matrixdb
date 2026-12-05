@@ -1659,6 +1659,8 @@ private:
         if (!q.grouped && q.has_filter && q.filter_col != 0 && q.filter_col != q.value_col) {
             if (!catalog_has(q.filter_col) || column_type(q.filter_col) != MatrixType::U32) return MatrixQueryStatus::ERR_UNSUPPORTED_TYPE;
             if (column_rows(q.filter_col) != column_rows(q.value_col)) return MatrixQueryStatus::ERR_INVALID_GROUP;   // misaligned columns
+            // No silent drop: delta merge not implemented for cross-column filter path.
+            if (catalog_.at(q.value_col)->delta_count() != 0) return MatrixQueryStatus::ERR_UNSUPPORTED_TYPE;
             out.assign(1, scalar_cross_filter(q));
             return MatrixQueryStatus::OK;
         }
@@ -1671,6 +1673,8 @@ private:
             if (q.num_groups > max_query_groups_) return MatrixQueryStatus::ERR_TOO_MANY_GROUPS;
             if (column_rows(q.key_col) != column_rows(q.value_col) || column_rows(q.filter_col) != column_rows(q.value_col))
                 return MatrixQueryStatus::ERR_INVALID_GROUP;   // misaligned columns
+            // No silent drop: delta merge not implemented for cross-column grouped path.
+            if (catalog_.at(q.value_col)->delta_count() != 0) return MatrixQueryStatus::ERR_UNSUPPORTED_TYPE;
             grouped_cross_filter(q, out);
             return MatrixQueryStatus::OK;
         }
@@ -1685,10 +1689,14 @@ private:
                     || column_rows(q.key_col) != column_rows(q.value_col))
                     return MatrixQueryStatus::ERR_INVALID_GROUP;
                 if (q.num_groups > max_query_groups_) return MatrixQueryStatus::ERR_TOO_MANY_GROUPS;
+                // No silent drop: I64 grouped + pending deltas is not merged today.
+                if (catalog_.at(q.value_col)->delta_count() != 0) return MatrixQueryStatus::ERR_UNSUPPORTED_TYPE;
                 grouped_aggregate_i64(q.key_col, q.value_col, q.num_groups, q.agg,
                                       MatrixPredicateI64{q.cmp, q.lo_i64, q.hi_i64}, q.has_filter, out);
                 return MatrixQueryStatus::OK;
             }
+            // No silent drop: I64 scalar + pending deltas not merged.
+            if (catalog_.at(q.value_col)->delta_count() != 0) return MatrixQueryStatus::ERR_UNSUPPORTED_TYPE;
             if (null_masks_.count(q.value_col)) { out.assign(1, scalar_aggregate_nullable(q)); return MatrixQueryStatus::OK; }
             out.assign(1, static_cast<uint64_t>(
                 scan_tiered_column_i64(q.value_col, MatrixPredicateI64{q.cmp, q.lo_i64, q.hi_i64}, q.agg, q.has_filter)));
@@ -1702,10 +1710,14 @@ private:
                     || column_rows(q.key_col) != column_rows(q.value_col))
                     return MatrixQueryStatus::ERR_INVALID_GROUP;
                 if (q.num_groups > max_query_groups_) return MatrixQueryStatus::ERR_TOO_MANY_GROUPS;
+                // No silent drop: F64 grouped + pending deltas is not merged today.
+                if (catalog_.at(q.value_col)->delta_count() != 0) return MatrixQueryStatus::ERR_UNSUPPORTED_TYPE;
                 grouped_aggregate_f64(q.key_col, q.value_col, q.num_groups, q.agg,
                                       MatrixPredicateF64{q.cmp, q.lo_f64, q.hi_f64}, q.has_filter, out);
                 return MatrixQueryStatus::OK;
             }
+            // No silent drop: F64 scalar + pending deltas not merged.
+            if (catalog_.at(q.value_col)->delta_count() != 0) return MatrixQueryStatus::ERR_UNSUPPORTED_TYPE;
             if (null_masks_.count(q.value_col)) { out.assign(1, scalar_aggregate_nullable(q)); return MatrixQueryStatus::OK; }
             out.assign(1, matrix_bit_cast<uint64_t>(
                 scan_tiered_column_f64(q.value_col, MatrixPredicateF64{q.cmp, q.lo_f64, q.hi_f64}, q.agg, q.has_filter)));
@@ -1720,14 +1732,13 @@ private:
             // Reject it — typed-key grouping lands in DM-3b. (value_col is already known U32 here.)
             if (column_type(q.key_col) != MatrixType::U32) return MatrixQueryStatus::ERR_UNSUPPORTED_TYPE;
             if (q.num_groups > max_query_groups_) return MatrixQueryStatus::ERR_TOO_MANY_GROUPS;
+            // No silent drop: grouped U32 + pending deltas not merged.
+            if (catalog_.at(q.value_col)->delta_count() != 0) return MatrixQueryStatus::ERR_UNSUPPORTED_TYPE;
             if (q.has_filter) grouped_aggregate_pred(q.key_col, q.value_col, q.num_groups, q.agg, MatrixPredicate{q.cmp, q.threshold, q.upper}, out);
             else              grouped_aggregate(q.key_col, q.value_col, q.num_groups, q.agg, out);
         } else {
-            // Null-aware path: a column with a null mask skips NULL rows; the filter (if any) is applied too (DM-3j).
-            if (null_masks_.count(q.value_col))
-                out.assign(1, scalar_aggregate_nullable(q));
-            else
-                out.assign(1, scan_tiered_column(q.value_col, MatrixPredicate{q.cmp, q.threshold, q.upper}, q.agg, q.has_filter));
+            // U32 scalar: scan_tiered_column handles null mask, deltas, and DEVICE merge.
+            out.assign(1, scan_tiered_column(q.value_col, MatrixPredicate{q.cmp, q.threshold, q.upper}, q.agg, q.has_filter));
         }
         return MatrixQueryStatus::OK;
     }
@@ -1962,11 +1973,14 @@ private:
         for (const auto& d : deltas) ov[d.key] = d.value;
         auto matches = [&](uint32_t x) -> bool { return !has_filter || matrix_pred_match(x, pred); };
         auto base_is_null = [&](size_t i) -> bool { return nulls && nulls[i] != 0; };
+        auto u32_ok = [](uint64_t k, uint64_t v) -> bool {
+            return k <= (uint64_t)std::numeric_limits<uint32_t>::max() && v <= (uint64_t)std::numeric_limits<uint32_t>::max();
+        };
         uint64_t sum = 0, cnt = 0, minv = UINT64_MAX, maxv = 0;
         bool has = false;
         for (size_t i = 0; i < nvals; ++i) {
             auto it = ov.find(static_cast<uint64_t>(i));
-            const bool overridden = (it != ov.end());
+            const bool overridden = (it != ov.end() && u32_ok(it->first, it->second));
             if (!overridden && base_is_null(i)) continue;
             const uint32_t v = overridden ? static_cast<uint32_t>(it->second) : vals[i];
             if (!matches(v)) continue;
@@ -1977,6 +1991,7 @@ private:
         }
         for (const auto& kv : ov) {
             if (kv.first < static_cast<uint64_t>(nvals)) continue;
+            if (!u32_ok(kv.first, kv.second)) continue; // guard huge key/value
             const uint32_t v = static_cast<uint32_t>(kv.second);
             if (!matches(v)) continue;
             if (op == AGG_SUM) sum += v;
@@ -2031,16 +2046,23 @@ private:
                 excl.clear();
                 excl.reserve(ov.size());
                 for (const auto& kv : ov) {
-                    if (kv.first < static_cast<uint64_t>(nvals)) excl.push_back(static_cast<uint32_t>(kv.first));
+                    if (kv.first < static_cast<uint64_t>(nvals) &&
+                        kv.second <= (uint64_t)std::numeric_limits<uint32_t>::max())
+                        excl.push_back(static_cast<uint32_t>(kv.first));
                 }
                 std::sort(excl.begin(), excl.end());
                 uint32_t* d_excl = nullptr;
+                bool excl_ok = true;
                 if (!excl.empty()) {
                     cudaError_t e = cudaMalloc((void**)&d_excl, excl.size() * sizeof(uint32_t));
                     if (e == cudaSuccess) e = cudaMemcpy(d_excl, excl.data(), excl.size() * sizeof(uint32_t), cudaMemcpyHostToDevice);
-                    if (e != cudaSuccess) { if (d_excl) cudaFree(d_excl); d_excl = nullptr; /* alloc failed: fall through would be wrong; fail loud */ std::fprintf(stderr, "scan_tiered_column: excl upload failed\n"); std::abort(); }
+                    if (e != cudaSuccess) { if (d_excl) cudaFree(d_excl); d_excl = nullptr; excl_ok = false; }
                 }
-                const uint64_t base_res = matrix_gpu_reduce_dev_u32(col.device_ptr(), nvals, pred, op, has_filter, dnull, d_excl, excl.size());
+                if (!excl_ok) {
+                    if (dnull) cudaFree(dnull);
+                    // excl upload failed: fallback to HOST borrow+merge (mirror mask path)
+                } else {
+                const uint64_t base_res = matrix_gpu_reduce_dev_u32(col.device_ptr(), nvals, pred, op, has_filter, dnull, (excl.empty() ? nullptr : d_excl), excl.size());
                 if (d_excl) cudaFree(d_excl);
                 if (dnull) cudaFree(dnull);
 
@@ -2049,6 +2071,8 @@ private:
                 uint64_t d_sum = 0, d_cnt = 0, d_min = UINT64_MAX, d_max = 0;
                 bool d_has = false;
                 for (const auto& kv : ov) {
+                    if (kv.first > (uint64_t)std::numeric_limits<uint32_t>::max() ||
+                        kv.second > (uint64_t)std::numeric_limits<uint32_t>::max()) continue; // guard huge key/value
                     const uint32_t v = static_cast<uint32_t>(kv.second);
                     if (!matches(v)) continue;
                     if (op == AGG_SUM) d_sum += v;
@@ -2069,6 +2093,7 @@ private:
                 else /* COUNT or default */ result = base_res + d_cnt;
                 maybe_rebalance();
                 return result;
+                }
             }
             // Mask upload failed: fall through to HOST borrow + merge.
         }

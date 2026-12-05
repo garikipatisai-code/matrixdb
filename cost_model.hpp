@@ -27,7 +27,7 @@ public:
 
     // Predicted microseconds (exposed for tests / future tuning).
     double host_scan_us(size_t bytes) const {
-        return static_cast<double>(bytes) / CPU_SCAN_BPus;
+        return scan_us(MemorySpace::HOST, bytes);
     }
     double device_scan_us(size_t bytes, bool is_resident_on_device = true) const {
         // Transfer is 0 when resident (column already on device) or on unified memory (zero-copy).
@@ -35,12 +35,11 @@ public:
         const double transfer = (!is_resident_on_device && !mm_.is_unified())
                                     ? (static_cast<double>(bytes) / PCIE_H2D_BPus)
                                     : 0.0;
-        return LAUNCH_US + transfer + static_cast<double>(bytes) / GPU_SCAN_BPus;
+        return LAUNCH_US + transfer + static_cast<double>(bytes) / tier_physics(MemorySpace::DEVICE).scan_bytes_per_us;
     }
 
     // Predicted scan time (us) for `bytes` resident in tier `s`. Uses each tier's measured
-    // bandwidth from tier_model. This generalizes host_scan_us/device_scan_us to all tiers
-    // (the existing two stay for the router's HOST/DEVICE fast path and back-compat).
+    // bandwidth from tier_model. Single source of truth (tier_physics).
     double scan_us(MemorySpace s, size_t bytes) const {
         const TierPhysics p = tier_physics(s);
         const double launch = (s == MemorySpace::DEVICE) ? LAUNCH_US : 0.0;

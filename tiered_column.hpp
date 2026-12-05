@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -120,41 +121,43 @@ public:
         deltas_.clear();
     }
     // Fold pending u32 deltas into the HOST base (last-write-wins), then clear deltas.
-    // In-range keys overwrite base cells; out-of-range keys extend the base so semantics
-    // match scan_tiered_column_u32_merged (which treats them as extra rows). Requires HOST.
-    // Returns number of deltas remaining (0 on success; unchanged count if not HOST).
+    // In-range keys overwrite base cells. OOB keys are kept as deltas (sparse) to avoid
+    // materializing gaps / resize explosion. Invalid keys/values (not representable as U32)
+    // are skipped and counted. Requires HOST. Returns number of deltas remaining.
     size_t compact_u32_deltas() {
         std::lock_guard<std::mutex> lk(delta_mu_);
         if (deltas_.empty()) return 0;
         if (tier_ != MemorySpace::HOST) return deltas_.size();
         std::unordered_map<uint64_t, uint64_t> ov;
         ov.reserve(deltas_.size());
-        for (const auto& d : deltas_) ov[d.key] = d.value;
+        for (const auto& d : deltas_) ov[d.key] = d.value; // LWW
         deltas_.clear();
         const size_t nvals = size_ / sizeof(uint32_t);
-        uint64_t max_key = 0; bool has_oob = false;
-        for (const auto& kv : ov) {
-            if (kv.first >= static_cast<uint64_t>(nvals)) { has_oob = true; if (kv.first > max_key) max_key = kv.first; }
-        }
-        if (has_oob) {
-            const size_t new_nvals = static_cast<size_t>(max_key) + 1;
-            const size_t new_bytes = new_nvals * sizeof(uint32_t);
-            if (new_bytes > host_.size()) {
-                host_.resize(new_bytes, 0); // zero-fill new slots
-                size_ = new_bytes;
-            }
-        }
         uint32_t* base = reinterpret_cast<uint32_t*>(host_.data());
-        const size_t nvals2 = size_ / sizeof(uint32_t);
         for (const auto& kv : ov) {
-            if (kv.first < static_cast<uint64_t>(nvals2)) {
+            // U32-only gate / truncation guard: key and value must fit uint32.
+            if (kv.first > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max()) ||
+                kv.second > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
+                ++compact_skipped_;
+                continue; // skip invalid (cannot represent as U32 row/value)
+            }
+            if (kv.first < static_cast<uint64_t>(nvals)) {
                 base[kv.first] = static_cast<uint32_t>(kv.second);
             } else {
-                // Should not happen after extend; keep as delta to preserve semantics.
-                deltas_.push_back(ColumnDelta{kv.first, kv.second});
+                // Sparse OOB: keep as delta (no base extension / no gap materialization).
+                // Guard runaway OOB growth: if too many OOB deltas, skip + count.
+                if (deltas_.size() < MAX_DELTAS) {
+                    deltas_.push_back(ColumnDelta{kv.first, kv.second});
+                } else {
+                    ++compact_skipped_;
+                }
             }
         }
         return deltas_.size();
+    }
+    uint64_t compact_skipped() const {
+        std::lock_guard<std::mutex> lk(delta_mu_);
+        return compact_skipped_;
     }
 
 #if defined(MATRIX_USE_CUDA)
@@ -237,4 +240,5 @@ private:
     // writers (commit) and readers (scan) — (b) race-free under TSan.
     mutable std::mutex delta_mu_;
     std::vector<ColumnDelta> deltas_;
+    uint64_t compact_skipped_ = 0; // invalid/out-of-bounds deltas skipped during compaction
 };

@@ -20,18 +20,19 @@ struct TierPhysics {
     const char* concern;         // the tier's defining risk, for docs/telemetry
 };
 
-// First-estimate physics per tier (CALIBRATION TARGETS, like CostModel's constants).
-// VRAM/RAM scan numbers are measured; SSD and latencies are estimates to refine on the box.
+// Calibrated physics per tier (single source of truth for scan bandwidth).
+// Defaults: Quadro P2200 (CC6.1) measured 2026-12-05 (host 26.6 GB/s, GPU 157.9 GB/s).
+// Retune with --calibrate on other hardware.
 inline TierPhysics tier_physics(MemorySpace s) {
     switch (s) {
         case MemorySpace::DEVICE: // VRAM
-            return TierPhysics{240'000.0, 5.0, 16ull*1024*1024*1024, "scarce capacity; PCIe to reach"};
+            return TierPhysics{157'940.0, 5.0, 16ull*1024*1024*1024, "scarce capacity; PCIe to reach"};
         case MemorySpace::HOST:   // RAM
-            return TierPhysics{10'000.0, 0.1, 256ull*1024*1024*1024, "medium capacity"};
+            return TierPhysics{26'600.0, 0.1, 256ull*1024*1024*1024, "medium capacity"};
         case MemorySpace::COLD:   // SSD
             return TierPhysics{3'000.0, 100.0, 0 /*unbounded*/, "high latency; write wear; append-only"};
         case MemorySpace::UNIFIED:
-            return TierPhysics{240'000.0, 0.1, 0, "unified pool (future hardware)"};
+            return TierPhysics{157'940.0, 0.1, 0, "unified pool (future hardware)"};
     }
     return TierPhysics{1.0, 1.0, 0, "unknown"};
 }
