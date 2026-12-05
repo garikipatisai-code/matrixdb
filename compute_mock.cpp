@@ -111,6 +111,38 @@ static inline float matrix_vector_score(const float* row, const float* q, size_t
     if (nr <= 0.0f || nq <= 0.0f) return 0.0f;
     return dot / (std::sqrt(nr) * std::sqrt(nq));
 }
+
+#if defined(MATRIX_USE_CUDA)
+#include <cuda_fp16.h>
+// M10: FP16 CPU oracle — decode __half -> float then dot (vs FP32 oracle).
+static inline float matrix_vector_score_fp16(const __half* row, const float* q, size_t dim, bool cosine) {
+    float dot = 0.0f, nr = 0.0f, nq = 0.0f;
+    for (size_t i = 0; i < dim; ++i) {
+        float rv = __half2float(row[i]);
+        float qv = q[i];
+        dot += rv * qv;
+        nr += rv * rv;
+        nq += qv * qv;
+    }
+    if (!cosine) return dot;
+    if (nr <= 0.0f || nq <= 0.0f) return 0.0f;
+    return dot / (std::sqrt(nr) * std::sqrt(nq));
+}
+#endif
+// M10: INT8 CPU oracle — decode int8*scale -> float then dot (per-vector scale).
+static inline float matrix_vector_score_int8(const int8_t* row, float scale, const float* q, size_t dim, bool cosine) {
+    float dot = 0.0f, nr = 0.0f, nq = 0.0f;
+    for (size_t i = 0; i < dim; ++i) {
+        float rv = scale * static_cast<float>(row[i]);
+        float qv = q[i];
+        dot += rv * qv;
+        nr += rv * rv;
+        nq += qv * qv;
+    }
+    if (!cosine) return dot;
+    if (nr <= 0.0f || nq <= 0.0f) return 0.0f;
+    return dot / (std::sqrt(nr) * std::sqrt(nq));
+}
 struct _VecHit { uint32_t id; float score; };
 static inline bool _vec_hit_better(const _VecHit& a, const _VecHit& b) {
     if (a.score != b.score) return a.score > b.score;
@@ -185,6 +217,9 @@ static inline std::vector<VectorTopKHit> matrix_cpu_vector_topk(
     for (auto& h : all) out.push_back(VectorTopKHit{h.id, h.score});
     return out;
 }
+
+static bool m10_row_pass(const uint32_t* row_vals, const M10Filter* fs, int M){ for(int i=0;i<M;++i){ uint32_t v=row_vals[fs[i].col]; if(fs[i].kind==M10Filter::EQ){ if(v!=fs[i].lo) return false; } else if(fs[i].kind==M10Filter::LE){ if(v>fs[i].hi) return false; } else { if(v<fs[i].lo||v>fs[i].hi) return false; } } return true; }
+std::vector<VectorTopKHit> matrix_cpu_vector_topk_mand(const float* vecs, const float* query, int N, int D, int K, const M10Filter* fs, int M, const uint32_t* const* filter_cols){ std::vector<VectorTopKHit> acc; acc.reserve((size_t)N); uint32_t rv[4]; for(int r=0;r<N;++r){ for(int m=0;m<M;++m) rv[m]=filter_cols[m][r]; if(!m10_row_pass(rv,fs,M)) continue; float s=matrix_vector_score(&vecs[(size_t)r*D],query,D,false); if((int)acc.size()<K){ acc.push_back(VectorTopKHit{(uint32_t)r,s}); } else { int bi=0; for(size_t i=1;i<acc.size();++i) if(acc[i].score<acc[bi].score) bi=i; if(s>acc[bi].score) acc[bi]=VectorTopKHit{(uint32_t)r,s}; } } return acc; }
 
 class CPUMockEngine : public ComputeInterface {
 public:

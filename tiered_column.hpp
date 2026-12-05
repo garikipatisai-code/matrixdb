@@ -3,6 +3,7 @@
 #include "memory_model.hpp"
 #include <cstdint>
 #include <cstddef>
+#include <cstring>
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
@@ -14,6 +15,7 @@
 #include <unistd.h>   // getpid — per-process COLD-file namespace
 #if defined(MATRIX_USE_CUDA)
 #include <cuda_runtime.h>
+#include <cuda_fp16.h>
 #endif
 
 // Append-only delta record for HTAP freshness (M4): a committed point-op write (key=row,
@@ -28,6 +30,7 @@ struct ColumnDelta { uint64_t key = 0; uint64_t value = 0; };
 // same regardless of which tier holds the bytes. DEVICE requires a CUDA build.
 class TieredColumn {
 public:
+    TieredColumn() : id_(0), size_(0), tier_(MemorySpace::HOST) {}
     TieredColumn(uint64_t id, const unsigned char* bytes, size_t n)
         : id_(id), size_(n), tier_(MemorySpace::HOST), host_(bytes, bytes + n) {}
 
@@ -302,10 +305,14 @@ private:
 
 // M8: N×D float32 vector column, HOST/DEVICE resident (like TieredColumn).
 // D is generic (D=128 primary). No delta buffer (metadata deltas live on the U32 TieredColumn).
+// M10: extended with dtype (FP32/FP16/INT8) + DEVICE buffers for quantized storage; float32 ctor/API preserved.
 class VectorColumn {
 public:
+    enum class DType { FP32 = 0, FP16, INT8 };
+
     VectorColumn(uint64_t id, const float* data, size_t nrows, size_t dim)
-        : id_(id), rows_(nrows), dim_(dim), size_(nrows * dim * sizeof(float)),
+        : id_(id), rows_(nrows), dim_(dim), dtype_(DType::FP32),
+          size_(nrows * dim * sizeof(float)),
           tier_(MemorySpace::HOST), host_(data, data + nrows * dim) {}
 
     ~VectorColumn() { free_current(); }
@@ -317,10 +324,23 @@ public:
     size_t dim() const { return dim_; }
     size_t size_bytes() const { return size_; }
     uint64_t id() const { return id_; }
+    DType dtype() const { return dtype_; }
+    void set_dtype(DType d) { dtype_ = d; }
 
     const float* host_ptr() const { return tier_ == MemorySpace::HOST ? host_.data() : nullptr; }
 #if defined(MATRIX_USE_CUDA)
     const float* device_ptr() const { return (tier_ == MemorySpace::DEVICE) ? static_cast<const float*>(device_) : nullptr; }
+    // M10: quantized device buffers (DEVICE tier only).
+    const void* device_fp16() const { return device_fp16_; }
+    void* device_fp16() { return device_fp16_; }
+    void set_device_fp16(void* p) { device_fp16_ = p; }
+    const void* device_int8() const { return device_int8_; }
+    void* device_int8() { return device_int8_; }
+    void set_device_int8(void* p) { device_int8_ = p; }
+    float* scale() const { return scale_; }
+    void set_scale(float* s) { scale_ = s; }
+    float global_scale() const { return global_scale_; }
+    void set_global_scale(float s) { global_scale_ = s; }
 #endif
 
     void migrate_to(MemorySpace dest) {
@@ -369,12 +389,40 @@ private:
         cudaMemcpy(device_, b.data(), size_, cudaMemcpyHostToDevice);
     }
     void* device_ = nullptr;
+    void* device_fp16_ = nullptr;
+    void* device_int8_ = nullptr;
+    float* scale_ = nullptr;
+    float global_scale_ = 1.0f;
 #endif
 
     uint64_t id_;
     size_t rows_;
     size_t dim_;
     size_t size_;
+    DType dtype_ = DType::FP32;
     MemorySpace tier_;
     std::vector<float> host_;
+};
+
+// M10: dictionary-encoded string column. Reuses TieredColumn (HOST/DEVICE/COLD) for the
+// u32 code column; strings interned to codes. Delta buffer merged on scan (HTAP).
+struct DictStringColumn {
+    std::unordered_map<std::string, uint32_t> str2id;
+    std::vector<std::string> id2str;
+    TieredColumn codes;
+    ColumnDelta delta;
+    uint32_t intern(const std::string& s) {
+        auto it = str2id.find(s);
+        if (it != str2id.end()) return it->second;
+        uint32_t id = static_cast<uint32_t>(id2str.size());
+        str2id[s] = id;
+        id2str.push_back(s);
+        return id;
+    }
+    uint32_t id_of(const std::string& s) const {
+        auto it = str2id.find(s);
+        return it == str2id.end() ? UINT32_MAX : it->second;
+    }
+    TieredColumn& code_column() { return codes; }
+    ColumnDelta& get_delta() { return delta; }
 };
