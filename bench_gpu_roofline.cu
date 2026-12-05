@@ -88,10 +88,203 @@ static double host_mt_gbps(const uint32_t* data, size_t n) {
     return bytes / 1e9 / sec;
 }
 
+// --- HTAP bench (M5 Step3): HOST scan+merge vs DEVICE GPU + zero-borrow merge ---
+// Reuses the exclusion pattern from compute_cuda.cuh: sorted overridden-row indices,
+// binary search per row to skip base rows replaced by deltas; delta values folded separately.
+
+__device__ __forceinline__ bool htap_excluded_dev(uint32_t idx, const uint32_t* excl, size_t excl_n) {
+    if (!excl || excl_n == 0) return false;
+    size_t lo = 0, hi = excl_n;
+    while (lo < hi) {
+        size_t mid = lo + ((hi - lo) >> 1);
+        const uint32_t v = excl[mid];
+        if (v == idx) return true;
+        if (v < idx) lo = mid + 1; else hi = mid;
+    }
+    return false;
+}
+
+__global__ void k_sum_excl(const uint32_t* __restrict__ data, size_t n,
+                           const uint32_t* __restrict__ excl, size_t excl_n,
+                           unsigned long long* out) {
+    unsigned long long s = 0;
+    for (size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) {
+        if (!htap_excluded_dev((uint32_t)i, excl, excl_n)) s += data[i];
+    }
+    atomicAdd(out, s);
+}
+
+static bool host_excluded(uint32_t idx, const uint32_t* excl, size_t excl_n) {
+    if (!excl || excl_n == 0) return false;
+    size_t lo = 0, hi = excl_n;
+    while (lo < hi) {
+        size_t mid = lo + ((hi - lo) >> 1);
+        const uint32_t v = excl[mid];
+        if (v == idx) return true;
+        if (v < idx) lo = mid + 1; else hi = mid;
+    }
+    return false;
+}
+
+struct HtapDelta { uint32_t idx; uint32_t value; bool is_append; };
+
+static int run_htap_bench() {
+    cudaDeviceProp p; CK(cudaGetDeviceProperties(&p, 0));
+    const double peak = 2.0 * (double)p.memoryClockRate * 1e3 * (p.memoryBusWidth / 8) / 1e9;
+    std::printf("GPU: %s | theoretical peak DRAM ~ %.0f GB/s\n", p.name, peak);
+
+    const size_t N = (size_t)256 * 1024 * 1024 / 4; // 256 MB of u32 = 64M elements
+    const double bytes = (double)N * 4;
+    const int kDeltas = 1000;
+    const int kOverwrites = 500;
+    const int kAppends = kDeltas - kOverwrites;
+
+    std::printf("HTAP bench: N=%zu u32 (%.1f MB), deltas=%d (%d overwrites + %d appends)\n",
+                N, bytes / 1e6, kDeltas, kOverwrites, kAppends);
+
+    // Base data
+    std::vector<uint32_t> h(N);
+    for (size_t i = 0; i < N; ++i) h[i] = (uint32_t)(i * 2654435761u);
+
+    // 1000 deltas: 500 overwrites at deterministic scattered indices + 500 appends
+    std::vector<HtapDelta> deltas;
+    deltas.reserve(kDeltas);
+    std::vector<uint32_t> excl;
+    excl.reserve(kOverwrites);
+    // deterministic overwrite indices: spread across range, unique
+    for (int i = 0; i < kOverwrites; ++i) {
+        uint32_t idx = (uint32_t)(((uint64_t)i * 131542391u) % (uint32_t)N);
+        // ensure uniqueness by linear probe (deterministic)
+        // simple: make odd-spaced unique sequence
+        idx = (uint32_t)(( (uint64_t)i * (N / kOverwrites) + (i * 7u) ) % N);
+        excl.push_back(idx);
+    }
+    std::sort(excl.begin(), excl.end());
+    excl.erase(std::unique(excl.begin(), excl.end()), excl.end());
+    // if uniqueness collision reduced count, top up deterministically
+    for (uint32_t x = 1; excl.size() < (size_t)kOverwrites && x < N; x += 2) {
+        if (!host_excluded(x, excl.data(), excl.size())) {
+            // insert keeping sorted (small N here, fine)
+            auto it = std::lower_bound(excl.begin(), excl.end(), x);
+            if (it == excl.end() || *it != x) excl.insert(it, x);
+        }
+    }
+    // build overwrite deltas
+    for (size_t i = 0; i < excl.size(); ++i) {
+        HtapDelta d; d.idx = excl[i]; d.value = (uint32_t)(0xA0000000u ^ (uint32_t)i * 2654435761u); d.is_append = false;
+        deltas.push_back(d);
+    }
+    // 500 appends (indices beyond base; folded separately)
+    for (int i = 0; i < kAppends; ++i) {
+        HtapDelta d; d.idx = (uint32_t)(N + (size_t)i); d.value = (uint32_t)(0xB0000000u ^ (uint32_t)i * 1013904223u); d.is_append = true;
+        deltas.push_back(d);
+    }
+    const size_t excl_n = excl.size();
+    std::printf("exclusion list: %zu unique overwritten base indices, total deltas=%zu\n", excl_n, deltas.size());
+
+    // Precompute delta fold sum (CPU side, same for both paths) — this is the "merge" of delta values.
+    unsigned long long delta_fold_sum = 0;
+    for (size_t i = 0; i < deltas.size(); ++i) delta_fold_sum += deltas[i].value;
+
+    // ---- HOST: 12-thread (hardware_concurrency) scan+merge ----
+    unsigned hc = std::thread::hardware_concurrency();
+    if (hc == 0) hc = 1;
+    const unsigned T = hc;
+    const size_t chunk = (N + (size_t)T - 1) / (size_t)T;
+    auto host_scan_merge_once = [&]() -> unsigned long long {
+        std::vector<unsigned long long> partials(T, 0);
+        std::vector<std::thread> threads;
+        threads.reserve(T);
+        for (unsigned t = 0; t < T; ++t) {
+            const size_t begin = (size_t)t * chunk;
+            if (begin >= N) break;
+            const size_t end = std::min(N, begin + chunk);
+            threads.emplace_back([&, begin, end, t]() {
+                unsigned long long s = 0;
+                const uint32_t* basep = h.data();
+                const uint32_t* ex = excl.data();
+                for (size_t i = begin; i < end; ++i) {
+                    // exclusion pattern: skip base rows overridden by deltas
+                    if (!host_excluded((uint32_t)i, ex, excl_n)) s += basep[i];
+                }
+                partials[t] = s;
+            });
+        }
+        for (auto& th : threads) th.join();
+        unsigned long long base_sum = 0;
+        for (unsigned t = 0; t < partials.size(); ++t) base_sum += partials[t]; // ordered merge
+        // fold delta values (overwrites + appends) — zero-borrow merge contribution
+        return base_sum + delta_fold_sum;
+    };
+
+    volatile unsigned long long host_sink = host_scan_merge_once();
+    const int iters = 10;
+    auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < iters; ++i) host_sink = host_scan_merge_once();
+    auto t1 = std::chrono::steady_clock::now();
+    const double host_ms = std::chrono::duration<double, std::milli>(t1 - t0).count() / iters;
+    const unsigned long long host_result = (unsigned long long)host_sink;
+
+    // ---- DEVICE: GPU scan with exclusion + zero-borrow delta fold ----
+    uint32_t* d = nullptr; CK(cudaMalloc(&d, N * 4));
+    uint32_t* d_excl = nullptr; CK(cudaMalloc(&d_excl, excl_n * 4));
+    unsigned long long* d_out = nullptr; CK(cudaMalloc(&d_out, 8));
+    CK(cudaMemcpy(d, h.data(), N * 4, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_excl, excl.data(), excl_n * 4, cudaMemcpyHostToDevice));
+
+    const int TPB = 256, BLK = 4096;
+    // warmup
+    CK(cudaMemset(d_out, 0, 8));
+    k_sum_excl<<<BLK, TPB>>>(d, N, d_excl, excl_n, d_out);
+    CK(cudaGetLastError()); CK(cudaDeviceSynchronize());
+
+    cudaEvent_t ea, eb; CK(cudaEventCreate(&ea)); CK(cudaEventCreate(&eb));
+    CK(cudaEventRecord(ea));
+    for (int i = 0; i < iters; ++i) {
+        CK(cudaMemsetAsync(d_out, 0, 8));
+        k_sum_excl<<<BLK, TPB>>>(d, N, d_excl, excl_n, d_out);
+    }
+    CK(cudaEventRecord(eb));
+    CK(cudaEventSynchronize(eb));
+    float gpu_kernel_ms = 0; CK(cudaEventElapsedTime(&gpu_kernel_ms, ea, eb));
+    gpu_kernel_ms /= iters;
+    CK(cudaEventDestroy(ea)); CK(cudaEventDestroy(eb));
+
+    unsigned long long gpu_base_sum = 0;
+    CK(cudaMemcpy(&gpu_base_sum, d_out, 8, cudaMemcpyDeviceToHost));
+    // zero-borrow merge: fold delta values on CPU (no HOST migrate of base, no cold borrow)
+    const unsigned long long device_result = gpu_base_sum + delta_fold_sum;
+    const double gpu_total_ms = (double)gpu_kernel_ms; // fold is trivial (1000 adds) vs kernel; timed kernel dominates
+
+    // ---- report ----
+    const double host_gbps = bytes / 1e9 / (host_ms / 1e3);
+    const double gpu_gbps = bytes / 1e9 / (gpu_kernel_ms / 1e3);
+    const double speedup = host_ms / (double)gpu_kernel_ms;
+    std::printf("\n=== HTAP BENCH (M5 Step3) ===\n");
+    std::printf("threads(host): %u\n", T);
+    std::printf("base: %zu u32 (%.1f MB), deltas: %d (overwrites=%d, appends=%d), excl=%zu\n",
+                N, bytes / 1e6, kDeltas, kOverwrites, kAppends, excl_n);
+    std::printf("%-32s %10s %10s %10s\n", "path", "ms", "GB/s", "result");
+    std::printf("%-32s %10.3f %10.2f %10llu\n", "HOST MT scan+merge", host_ms, host_gbps, (unsigned long long)host_result);
+    std::printf("%-32s %10.3f %10.2f %10llu\n", "DEVICE GPU+zero-borrow merge", (double)gpu_kernel_ms, gpu_gbps, (unsigned long long)device_result);
+    std::printf("speedup (HOST/DEVICE): %.2fx\n", speedup);
+    std::printf("delta fold (CPU, zero-borrow): %llu (from %d deltas)\n", delta_fold_sum, kDeltas);
+    std::printf("correctness: %s\n", (host_result == device_result) ? "MATCH" : "MISMATCH");
+    std::printf("=== END HTAP BENCH ===\n");
+
+    cudaFree(d); cudaFree(d_excl); cudaFree(d_out);
+    return (host_result == device_result) ? 0 : 2;
+}
+
 int main(int argc, char** argv) {
     bool calibrate = false;
+    bool htap_bench = false;
     for (int i = 1; i < argc; ++i) {
         if (std::string(argv[i]) == "--calibrate") calibrate = true;
+        if (std::string(argv[i]) == "--htap-bench") htap_bench = true;
+    }
+    if (htap_bench) {
+        return run_htap_bench();
     }
 
     cudaDeviceProp p; CK(cudaGetDeviceProperties(&p, 0));

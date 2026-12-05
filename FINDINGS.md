@@ -335,5 +335,16 @@ the algorithm.
 - **M1b GPU-verified (2026-12-05, Quadro P2200 CC6.1, nvcc 12.4):** `test_gpu_catalog` ALL PASS (TGC_EXIT:0), `test_gpu_catalog_grouped` ALL PASS (TGCG_EXIT:0) incl. NULL masks U32/I64/F64. Calibration measured: host MT 26.60 GB/s (12 threads, 268MB), GPU resident 157.94 GB/s (79% of 200 GB/s peak), PCIe H2D 9.02 GB/s. Cost model assumed 10/240/12 vs measured 26.6/157.9/9.0 — retune deferred (note only).
 - **Open / not claimed:** host bind/drain under real network, cost-model retune to measured calibration, typed/grouped delta coverage, full run_tests timeout/SAN closure.
 
+## 9. 2026-12-05 M5 Step3 HTAP bench (GPU-verified, Quadro P2200 CC6.1)
+
+- **What:** `bench_gpu_roofline.cu --htap-bench` on 256MB U32 (N=67,108,864, 268.4 MB) with 1000 deltas (500 overwrites + 500 appends), exclusion list 500 unique overwritten base indices. Compares 12-thread HOST scan+merge (deterministic chunks, ordered merge, per-element binary-search exclusion) vs DEVICE GPU scan with same exclusion pattern + zero-borrow CPU delta fold (1000 values). GPU timed with CUDA events; host timed with steady_clock.
+- **Verified P2200 numbers (nvcc 12.4, `-O3 -std=c++17`):**
+  - HOST MT scan+merge (12 threads): **160.195 ms**, **1.68 GB/s**, result 144116249447635072
+  - DEVICE GPU + zero-borrow merge: **10.436 ms** (kernel), **25.72 GB/s**, result 144116249447635072
+  - Speedup (HOST/DEVICE): **15.35x**
+  - Delta fold (CPU, zero-borrow): 2,147,889,359,584 (1000 deltas); correctness: **MATCH**
+- **Verification:** `test_gpu_catalog` ALL PASS (TGC_EXIT:0), `test_gpu_catalog_grouped` ALL PASS (TGCG_EXIT:0), `test_gpu_htap_sync` ALL PASS (TGH_EXIT:0). `python3 make_notebook.py` regenerated (262 cells, 101 source files embedded).
+- **Note:** HOST path includes per-element binary-search exclusion over 500 indices (realistic merge cost; hurts SIMD/branches), which explains lower GB/s than the pure-scan host baseline (26.6 GB/s in §8). DEVICE applies same exclusion pattern in-kernel; delta fold stays on CPU (zero-borrow, no HOST migrate).
+
 *Living document — append as the engine matures. Numbers are snapshots; the lessons are
 the durable part.*
