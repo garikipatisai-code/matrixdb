@@ -1,0 +1,990 @@
+#pragma once
+// http_server.hpp — bounded HTTP/1.1 core for M12 T1a (hand-rolled, zero deps, C++17).
+// Thin adapter over CPUMockEngine: a loopback-only accept loop, a bounded request reader, and a
+// minimal JSON reader/writer. Opt-in via matrixdbd --http; the default TCP server is unchanged.
+// See docs/plans/m12-http.md (T1a). No chunked encoding, no TLS (both deferred).
+#include "server.hpp"          // CPUMockEngine + EngineStats (compute_mock.cpp included once via #pragma once)
+#include "tiered_column.hpp"   // M12 T1b: TieredColumn / VectorColumn / DictStringColumn (load_raw targets)
+#include "wal.hpp"             // M12 T1b: per-table WAL (GROUP_COMMIT)
+#if defined(MATRIX_USE_CUDA)
+#include "compactor.hpp"       // M12 T1b: on-demand Compactor (nvcc-only; wal=nullptr, never started here)
+#endif
+#include <sys/socket.h>
+#include <sys/time.h>          // struct timeval (SO_RCVTIMEO/SO_SNDTIMEO)
+#include <netinet/in.h>
+#include <netinet/tcp.h>       // TCP_NODELAY
+#include <unistd.h>
+#include <thread>
+#include <mutex>
+#include <atomic>
+#include <memory>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+#include <string>
+#include <cstring>
+#include <cstdio>
+#include <cctype>
+#include <cstdlib>
+#include <functional>
+#include <chrono>          // M12 T1c: gpu_ms timing
+#include <algorithm>       // M12 T1c: sort hits
+
+// ============================== Minimal JSON ==============================
+
+struct JVal {
+    enum T { NUL, NUM, STR, BOOL, ARR, OBJ } t = NUL;
+    double num = 0;
+    bool   b   = false;
+    std::string s;
+    std::vector<JVal> a;
+    std::vector<std::pair<std::string, JVal>> o;
+};
+
+namespace jdetail {
+
+struct Parser {
+    const char* p;
+    const char* e;
+    bool ok = true;
+
+    void ws() { while (p < e && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')) ++p; }
+
+    bool val(JVal& v, int d) {
+        if (d > 16) { ok = false; return false; }      // recursion depth cap
+        ws();
+        if (p >= e) { ok = false; return false; }
+        const char c = *p;
+        if (c == '{') return obj(v, d);
+        if (c == '[') return arr(v, d);
+        if (c == '"') { v.t = JVal::STR; return str(v.s); }
+        if (c == 't' || c == 'f') return boolean(v);
+        if (c == 'n') {
+            if (e - p >= 4 && std::strncmp(p, "null", 4) == 0) { p += 4; v.t = JVal::NUL; return true; }
+            ok = false; return false;
+        }
+        return num(v);
+    }
+
+    bool obj(JVal& v, int d) {
+        v.t = JVal::OBJ; ++p; ws();
+        if (p < e && *p == '}') { ++p; return true; }
+        while (true) {
+            ws();
+            JVal k;
+            if (!val(k, d + 1) || k.t != JVal::STR) { ok = false; return false; }
+            ws();
+            if (p >= e || *p != ':') { ok = false; return false; }
+            ++p;
+            JVal mv;
+            if (!val(mv, d + 1)) { ok = false; return false; }
+            v.o.emplace_back(std::move(k.s), std::move(mv));
+            ws();
+            if (p >= e) { ok = false; return false; }
+            if (*p == ',') { ++p; continue; }
+            if (*p == '}') { ++p; return true; }
+            ok = false; return false;
+        }
+    }
+
+    bool arr(JVal& v, int d) {
+        v.t = JVal::ARR; ++p; ws();
+        if (p < e && *p == ']') { ++p; return true; }
+        while (true) {
+            JVal mv;
+            if (!val(mv, d + 1)) { ok = false; return false; }
+            v.a.push_back(std::move(mv));
+            ws();
+            if (p >= e) { ok = false; return false; }
+            if (*p == ',') { ++p; continue; }
+            if (*p == ']') { ++p; return true; }
+            ok = false; return false;
+        }
+    }
+
+    bool str(std::string& out) {
+        ++p;                                            // opening quote
+        while (p < e) {
+            const char c = *p++;
+            if (c == '"') return true;
+            if (c == '\\') {
+                if (p >= e) { ok = false; return false; }
+                const char esc = *p++;
+                switch (esc) {
+                    case '"':  out += '"';  break;
+                    case '\\': out += '\\'; break;
+                    case '/':  out += '/';  break;
+                    case 'b':  out += '\b'; break;
+                    case 'f':  out += '\f'; break;
+                    case 'n':  out += '\n'; break;
+                    case 'r':  out += '\r'; break;
+                    case 't':  out += '\t'; break;
+                    case 'u': {
+                        if (e - p < 4) { ok = false; return false; }
+                        unsigned cp = 0;
+                        for (int i = 0; i < 4; ++i) {
+                            const char h = *p++; cp <<= 4;
+                            if      (h >= '0' && h <= '9') cp |= (unsigned)(h - '0');
+                            else if (h >= 'a' && h <= 'f') cp |= (unsigned)(h - 'a' + 10);
+                            else if (h >= 'A' && h <= 'F') cp |= (unsigned)(h - 'A' + 10);
+                            else { ok = false; return false; }
+                        }
+                        // encode BMP code point as UTF-8 (surrogate pairs not combined — basic support)
+                        if      (cp < 0x80)  out += (char)cp;
+                        else if (cp < 0x800) { out += (char)(0xC0 | (cp >> 6)); out += (char)(0x80 | (cp & 0x3F)); }
+                        else { out += (char)(0xE0 | (cp >> 12)); out += (char)(0x80 | ((cp >> 6) & 0x3F)); out += (char)(0x80 | (cp & 0x3F)); }
+                        break;
+                    }
+                    default: ok = false; return false;
+                }
+            } else {
+                out += c;
+            }
+        }
+        ok = false; return false;                        // unterminated string
+    }
+
+    bool boolean(JVal& v) {
+        if (e - p >= 4 && std::strncmp(p, "true", 4) == 0)  { p += 4; v.t = JVal::BOOL; v.b = true;  return true; }
+        if (e - p >= 5 && std::strncmp(p, "false", 5) == 0) { p += 5; v.t = JVal::BOOL; v.b = false; return true; }
+        ok = false; return false;
+    }
+
+    bool num(JVal& v) {
+        const char* st = p;
+        char* endp = nullptr;
+        const double d = std::strtod(st, &endp);
+        if (endp == st) { ok = false; return false; }
+        p = endp;
+        if (p > e) { ok = false; return false; }
+        v.t = JVal::NUM; v.num = d; return true;
+    }
+};
+
+} // namespace jdetail
+
+// Parse a JSON document of length n. Returns false on any malformed input (trailing garbage,
+// over-deep nesting, bad escape, empty). `s` must be readable for n bytes (a NUL at s[n] is assumed
+// by strtod, which std::string guarantees).
+inline bool jparse(const char* s, size_t n, JVal& out) {
+    jdetail::Parser ps{ s, s + n };
+    JVal tmp;
+    if (!ps.val(tmp, 0) || !ps.ok) return false;
+    ps.ws();
+    if (ps.p != ps.e) return false;                     // trailing garbage
+    out = std::move(tmp);
+    return true;
+}
+
+inline void jdump_str(std::string& o, const std::string& s) {
+    o += '"';
+    for (const char c : s) {
+        switch (c) {
+            case '"':  o += "\\\""; break;
+            case '\\': o += "\\\\"; break;
+            case '\n': o += "\\n";  break;
+            case '\r': o += "\\r";  break;
+            case '\t': o += "\\t";  break;
+            case '\b': o += "\\b";  break;
+            case '\f': o += "\\f";  break;
+            default:
+                if ((unsigned char)c < 0x20) { char b[8]; std::snprintf(b, sizeof(b), "\\u%04x", (unsigned char)c); o += b; }
+                else o += c;
+        }
+    }
+    o += '"';
+}
+
+inline std::string jdump(const JVal& v) {
+    std::string o;
+    switch (v.t) {
+        case JVal::NUL:  o += "null"; break;
+        case JVal::NUM:  { char b[64]; std::snprintf(b, sizeof(b), "%g", v.num); o += b; break; }
+        case JVal::BOOL: o += v.b ? "true" : "false"; break;
+        case JVal::STR:  jdump_str(o, v.s); break;
+        case JVal::ARR:
+            o += '[';
+            for (size_t i = 0; i < v.a.size(); ++i) { if (i) o += ','; o += jdump(v.a[i]); }
+            o += ']';
+            break;
+        case JVal::OBJ:
+            o += '{';
+            for (size_t i = 0; i < v.o.size(); ++i) { if (i) o += ','; jdump_str(o, v.o[i].first); o += ':'; o += jdump(v.o[i].second); }
+            o += '}';
+            break;
+    }
+    return o;
+}
+
+// ============================== HTTP/1.1 core ==============================
+
+struct Req {
+    std::string method;
+    std::string path;
+    std::string body;
+};
+
+// Safe suffix match: true iff `s` ends with `suffix` (bounds-checked, no off-by-one).
+inline bool ends_with(const std::string& s, const std::string& suffix) {
+    return s.size() >= suffix.size() &&
+           s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;
+}
+
+// Bounded request reader. Returns 0 on success (req filled), else the HTTP status to answer with.
+// Caps: request line <= 8 KiB, <= 64 headers, header block <= 32 KiB, JSON body <= 1 MiB.
+// Rejects Transfer-Encoding / Content-Encoding (400) and Expect (417); POST/PUT require Content-Length.
+inline int http_read_request(int fd, Req& req) {
+    const size_t kHeaderCap = 32u * 1024u;
+    const size_t kLineCap   = 8u * 1024u;
+    const long long kJsonCap = 1024LL * 1024LL;                 // 1 MiB JSON body cap
+    const long long kRawCap  = 1024LL * 1024LL * 1024LL;        // 1 GiB raw cap (M12 T1b load_raw)
+
+    std::string raw;
+    char tmp[4096];
+    size_t hdr_end = std::string::npos;
+    while (true) {
+        if (raw.size() > kHeaderCap) return 431;
+        const int n = (int)::recv(fd, tmp, sizeof(tmp), 0);
+        if (n <= 0) return 400;
+        raw.append(tmp, (size_t)n);
+        hdr_end = raw.find("\r\n\r\n");
+        if (hdr_end != std::string::npos) break;
+        if (raw.size() > kHeaderCap) return 431;
+    }
+    const std::string head = raw.substr(0, hdr_end);
+    std::string rest       = raw.substr(hdr_end + 4);
+
+    // split head into CRLF-separated lines
+    std::vector<std::string> lines;
+    size_t s = 0;
+    while (s < head.size()) {
+        const size_t e = head.find("\r\n", s);
+        if (e == std::string::npos) { lines.push_back(head.substr(s)); break; }
+        lines.push_back(head.substr(s, e - s));
+        s = e + 2;
+    }
+    if (lines.empty()) return 400;
+
+    // request line
+    const std::string& rl = lines[0];
+    if (rl.size() > kLineCap) return 400;
+    const size_t sp1 = rl.find(' ');
+    if (sp1 == std::string::npos) return 400;
+    const size_t sp2 = rl.find(' ', sp1 + 1);
+    if (sp2 == std::string::npos) return 400;
+    req.method = rl.substr(0, sp1);
+    req.path   = rl.substr(sp1 + 1, sp2 - sp1 - 1);
+    const std::string ver = rl.substr(sp2 + 1);
+    if (ver != "HTTP/1.1" && ver != "HTTP/1.0") return 400;
+
+    // headers
+    if (lines.size() - 1 > 64) return 400;
+    bool te = false, ce = false, expect = false;
+    long long content_length = -1;
+    for (size_t i = 1; i < lines.size(); ++i) {
+        const std::string& h = lines[i];
+        const size_t c = h.find(':');
+        if (c == std::string::npos) return 400;
+        std::string name = h.substr(0, c);
+        std::string val  = h.substr(c + 1);
+        const size_t vs = val.find_first_not_of(" \t");
+        val = (vs == std::string::npos) ? std::string() : val.substr(vs);
+        for (char& ch : name) ch = (char)std::tolower((unsigned char)ch);
+        if      (name == "transfer-encoding") te = true;
+        else if (name == "content-encoding")  ce = true;
+        else if (name == "expect")            expect = true;
+        else if (name == "content-length")    content_length = std::atoll(val.c_str());
+    }
+    if (te || ce) return 400;
+    if (expect)   return 417;
+
+    // body (POST/PUT require Content-Length; capped). The load_raw route carries a
+    // 1 GiB raw envelope, so its cap is raw+json; every other route stays at 1 MiB JSON.
+    if (req.method == "POST" || req.method == "PUT") {
+        if (content_length < 0) return 400;
+        const bool load_raw = ends_with(req.path, "/load_raw");
+        const long long cap = load_raw ? (kRawCap + kJsonCap + 8) : kJsonCap;
+        if (content_length > cap) return 413;
+        std::string body = rest;
+        while ((long long)body.size() < content_length) {
+            const int n = (int)::recv(fd, tmp, sizeof(tmp), 0);
+            if (n <= 0) return 400;
+            body.append(tmp, (size_t)n);
+        }
+        req.body = body.substr(0, (size_t)content_length);
+    }
+    return 0;
+}
+
+inline std::string http_reason(int code) {
+    switch (code) {
+        case 200: return "OK";
+        case 400: return "Bad Request";
+        case 404: return "Not Found";
+        case 405: return "Method Not Allowed";
+        case 413: return "Payload Too Large";
+        case 417: return "Expectation Failed";
+        case 431: return "Request Header Fields Too Large";
+        default:  return "Error";
+    }
+}
+
+inline std::string http_response(int code, const std::string& body) {
+    char hdr[256];
+    std::snprintf(hdr, sizeof(hdr),
+                  "HTTP/1.1 %d %s\r\nContent-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
+                  code, http_reason(code).c_str(), body.size());
+    return std::string(hdr) + body;
+}
+
+// M12 T1b: a loaded table — columnar payloads resident in VRAM (no commit).
+// meta: u32/i64/f64 TieredColumns (HOST). dicts: DictStringColumn (codes migrated to DEVICE).
+// vecs: VectorColumn (fp32/fp16/int8, migrated to DEVICE). Per u32 meta column: a WAL
+// (GROUP_COMMIT, only when a wal_dir is configured) + an on-demand Compactor (never started).
+struct M12Table {
+    struct MetaWal {
+        std::unique_ptr<WAL> wal;                 // null when no wal_dir configured
+        uint32_t col_idx = 0;                     // descriptor index (0-based across meta+dict cols)
+#if defined(MATRIX_USE_CUDA)
+        std::unique_ptr<Compactor> comp;          // created, NOT started (on-demand compact_once)
+#endif
+    };
+    std::mutex mu;
+    uint64_t rows = 0;
+    std::unordered_map<std::string, std::unique_ptr<TieredColumn>> meta;
+    std::unordered_map<std::string, std::unique_ptr<DictStringColumn>> dicts;
+    std::unordered_map<std::string, std::unique_ptr<VectorColumn>> vecs;
+    std::unordered_map<std::string, std::unique_ptr<MetaWal>> meta_wal;
+};
+
+class HttpServer {
+public:
+    explicit HttpServer(CPUMockEngine& eng) : eng_(eng) {}
+
+    // M12 T1b: directory the per-table WALs live in (empty -> no WAL, compactor still on-demand).
+    void set_wal_dir(std::string dir) { wal_dir_ = std::move(dir); }
+
+    bool start(uint16_t port) {
+        const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        if (fd < 0) return false;
+        int one = 1;
+        ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        sockaddr_in a{};
+        a.sin_family      = AF_INET;
+        a.sin_port        = htons(port);
+        a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);     // loopback bind only (127.0.0.1)
+        if (::bind(fd, (sockaddr*)&a, sizeof(a)) < 0) { ::close(fd); return false; }
+        if (::listen(fd, 128) < 0)                    { ::close(fd); return false; }
+        listen_fd_ = fd;
+        running_.store(true, std::memory_order_release);
+        accept_thread_ = std::thread([this] { accept_loop(); });
+        return true;
+    }
+
+    void stop() {
+        running_.store(false, std::memory_order_release);
+        if (listen_fd_ >= 0) ::shutdown(listen_fd_, SHUT_RDWR);   // unblock accept()
+        if (accept_thread_.joinable()) accept_thread_.join();
+        std::vector<std::thread> w;
+        { std::lock_guard<std::mutex> lk(workers_mu_); w.swap(workers_); }
+        for (auto& t : w) if (t.joinable()) t.join();
+        if (listen_fd_ >= 0) { ::close(listen_fd_); listen_fd_ = -1; }
+    }
+
+    bool running() const { return running_.load(std::memory_order_acquire); }
+
+    static bool valid_table_name(const std::string& n) {
+        if (n.empty() || n.size() > 64) return false;
+        for (const char c : n)
+            if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                  (c >= '0' && c <= '9') || c == '_' || c == '-')) return false;
+        return true;
+    }
+
+private:
+    void accept_loop() {
+        while (running_.load(std::memory_order_acquire)) {
+            sockaddr_in cli{};
+            socklen_t cl = sizeof(cli);
+            const int cfd = ::accept(listen_fd_, (sockaddr*)&cli, &cl);
+            if (cfd < 0) { if (!running_.load(std::memory_order_acquire)) break; continue; }
+            if (conn_count_.load(std::memory_order_acquire) >= 64) { ::close(cfd); continue; }  // max 64 concurrent
+            conn_count_.fetch_add(1, std::memory_order_acq_rel);
+            { std::lock_guard<std::mutex> lk(workers_mu_); workers_.emplace_back([this, cfd] { handle_conn(cfd); }); }
+        }
+    }
+
+    void handle_conn(int fd) {
+        timeval tv{ 30, 0 };                                            // 30s recv/send timeouts
+        ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+        int one = 1;
+        ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+
+        Req req;
+        const int rc = http_read_request(fd, req);
+        std::string resp;
+        if (rc != 0) {
+            resp = http_response(rc, http_error_json("bad request"));
+        } else {
+            int status = 200;
+            const std::string body = dispatch(req, status);
+            resp = http_response(status, body);
+        }
+        size_t off = 0;
+        while (off < resp.size()) {
+            const int n = (int)::send(fd, resp.data() + off, resp.size() - off, MSG_NOSIGNAL);
+            if (n <= 0) break;
+            off += (size_t)n;
+        }
+        ::close(fd);
+        conn_count_.fetch_sub(1, std::memory_order_acq_rel);
+    }
+
+    std::string dispatch(const Req& req, int& status) {
+        if (req.path == "/health") {
+            if (req.method != "GET") { status = 405; return http_error_json("method not allowed"); }
+            status = 200;
+            return health_json();
+        }
+        // M12 T1b: POST /tables/{name}/load_raw  (envelope + vectors/meta/dict into VRAM, no commit)
+        if (req.path.size() > 18 &&
+            req.path.compare(0, 8, "/tables/") == 0 &&
+            ends_with(req.path, "/load_raw")) {
+            if (req.method != "POST") { status = 405; return http_error_json("method not allowed"); }
+            const std::string name = req.path.substr(8, req.path.size() - 8 - 9);
+            return load_raw(name, req.body, status);
+        }
+        // M12 T1c: POST /tables/{name}/aggregate  (scalar or grouped GPU reduce over a u32 meta column)
+        else if (req.path.size() > 18 &&
+            req.path.compare(0, 8, "/tables/") == 0 &&
+            ends_with(req.path, "/aggregate")) {
+            if (req.method != "POST") { status = 405; return http_error_json("method not allowed"); }
+            const std::string name = req.path.substr(8, req.path.size() - 8 - 10);
+            return aggregate(name, req.body, status);
+        }
+        // M12: POST /tables/{name}/upsert  (WAL append + commit, then publish delta; ACK after commit)
+        else if (req.path.size() > 15 &&
+            req.path.compare(0, 8, "/tables/") == 0 &&
+            ends_with(req.path, "/upsert")) {
+            if (req.method != "POST") { status = 405; return http_error_json("method not allowed"); }
+            const std::string name = req.path.substr(8, req.path.size() - 8 - 7);
+            return upsert(name, req.body, status);
+        }
+        else if (ends_with(req.path, "/vector_search") && req.method == "POST") { if (req.path.size() > 23) { std::string tname = req.path.substr(8, req.path.size() - 8 - 14); status = 200; return vector_search(tname, req.body, status); } else { status = 404; return std::string("{\"ok\":false,\"error\":\"not found\"}"); } }
+        status = 404;
+        return http_error_json("not found");
+    }
+
+    std::string health_json() {
+        std::string o = "{\"ok\":true,\"gpu\":";
+#if defined(MATRIX_USE_CUDA)
+        o += "true";
+#else
+        o += "false";
+#endif
+        o += ",\"tables\":[],\"cold_borrows\":" + std::to_string(eng_.stats().cold_borrows) +
+             ",\"wal_checkpoint_lsn\":0,\"delta_count\":0}";
+        return o;
+    }
+
+    static std::string http_error_json(const char* msg) {
+        JVal e; e.t = JVal::OBJ;
+        JVal ok;  ok.t = JVal::BOOL; ok.b = false;
+        JVal m;   m.t = JVal::STR; m.s = msg;
+        e.o.emplace_back("ok", std::move(ok));
+        e.o.emplace_back("error", std::move(m));
+        return jdump(e);
+    }
+
+    // M12 T1b: POST /tables/{name}/load_raw. Envelope = LE32 json_len | JSON | raw bytes.
+    // Validates the column table (kinds/offsets/bytes), then loads each column into a
+    // resident M12Table (meta/dict/vec migrated to DEVICE; u32 meta gets a WAL+Compactor).
+    // Returns the reply JSON; on error sets `status` (400/413) and returns an error JSON.
+    static const JVal* jget(const JVal& o, const char* k) {
+        if (o.t != JVal::OBJ) return nullptr;
+        for (const auto& p : o.o) if (p.first == k) return &p.second;
+        return nullptr;
+    }
+    static std::string jstr(const JVal* v) { return (v && v->t == JVal::STR) ? v->s : std::string(); }
+    static double jnum(const JVal* v)     { return (v && v->t == JVal::NUM) ? v->num : 0.0; }
+
+    std::string load_raw(const std::string& name, const std::string& body, int& status) {
+        const long long kJsonCap = 1024LL * 1024LL;
+        auto fail = [&](int st, const char* msg) -> std::string { status = st; return http_error_json(msg); };
+        if (body.size() < 4) return fail(400, "envelope too short");
+        uint32_t json_len = (uint32_t)(unsigned char)body[0] |
+                            ((uint32_t)(unsigned char)body[1] << 8) |
+                            ((uint32_t)(unsigned char)body[2] << 16) |
+                            ((uint32_t)(unsigned char)body[3] << 24);
+        if ((long long)json_len > kJsonCap) return fail(413, "json too large");
+        if ((size_t)4 + json_len > body.size()) return fail(400, "truncated json");
+        JVal root;
+        if (!jparse(body.data() + 4, json_len, root) || root.t != JVal::OBJ) return fail(400, "bad json");
+        const size_t raw_off = (size_t)4 + json_len;
+        const size_t raw_len = body.size() - raw_off;
+        const JVal* rowsv = jget(root, "rows");
+        const JVal* colsv = jget(root, "columns");
+        if (!rowsv || rowsv->t != JVal::NUM || !colsv || colsv->t != JVal::ARR) return fail(400, "missing rows/columns");
+        const uint64_t rows = (uint64_t)jnum(rowsv);
+        const std::vector<JVal>& cols = colsv->a;
+        // ---- validate column table: kinds, exact bytes, contiguous offsets, dup names ----
+        uint64_t expect_off = 0;
+        std::unordered_set<std::string> seen;
+        for (const JVal& c : cols) {
+            const std::string cn = jstr(jget(c, "name"));
+            const std::string ck = jstr(jget(c, "kind"));
+            if (!valid_table_name(cn)) return fail(400, "bad column name");
+            if (!seen.insert(cn).second) return fail(400, "duplicate column");
+            const double offd = jnum(jget(c, "offset"));
+            const double bytd = jnum(jget(c, "bytes"));
+            uint64_t exp;
+            if      (ck == "u32")  exp = rows * 4;
+            else if (ck == "i64")  exp = rows * 8;
+            else if (ck == "f64")  exp = rows * 8;
+            else if (ck == "dict") exp = rows * 4;
+            else if (ck == "vec")  exp = rows * (uint64_t)jnum(jget(c, "dim")) * 4;
+            else return fail(400, "unknown kind");
+            if ((uint64_t)bytd != exp) return fail(400, "byte count mismatch");
+            if ((uint64_t)offd != expect_off) return fail(400, "non-contiguous offset");
+            expect_off += exp;
+        }
+        if (expect_off != raw_len) return fail(400, "raw length mismatch");
+
+        // ---- register / create table, then load under its lock ----
+        std::shared_ptr<M12Table> table;
+        {
+            std::lock_guard<std::mutex> lk(tables_mu_);
+            auto it = tables_.find(name);
+            if (it == tables_.end()) table = tables_[name] = std::make_shared<M12Table>();
+            else                    table = it->second;
+        }
+        std::lock_guard<std::mutex> tlk(table->mu);
+        table->rows = rows;
+        const unsigned char* raw = reinterpret_cast<const unsigned char*>(body.data()) + raw_off;
+        size_t nvec = 0, nmeta = 0, ndict = 0;
+        uint32_t colIndex = 0;   // descriptor index across meta+dict columns (WAL col_id)
+        for (const JVal& c : cols) {
+            const std::string cn = jstr(jget(c, "name"));
+            const std::string ck = jstr(jget(c, "kind"));
+            const uint64_t off = (uint64_t)jnum(jget(c, "offset"));
+            const uint64_t byts = (uint64_t)jnum(jget(c, "bytes"));
+            const unsigned char* p = raw + off;
+            const uint64_t id = (uint64_t)std::hash<std::string>{}(cn);
+            if (ck == "vec") {
+                const size_t dim = (size_t)jnum(jget(c, "dim"));
+                const float* data = reinterpret_cast<const float*>(p);
+                auto vc = std::make_unique<VectorColumn>(id, data, (size_t)rows, dim);
+                const std::string dt = jstr(jget(c, "dtype"));
+                if      (dt == "FP16") vc->set_dtype(VectorColumn::DType::FP16);
+                else if (dt == "INT8") vc->set_dtype(VectorColumn::DType::INT8);
+                else                   vc->set_dtype(VectorColumn::DType::FP32);
+                vc->migrate_to(MemorySpace::DEVICE);
+                table->vecs[cn] = std::move(vc);
+                ++nvec;
+            } else if (ck == "dict") {
+                auto d = std::make_unique<DictStringColumn>();
+                const JVal* strs = jget(c, "strings");
+                if (strs && strs->t == JVal::ARR) {
+                    uint32_t di = 0;
+                    for (const JVal& s : strs->a) if (s.t == JVal::STR) {
+                        d->str2id[s.s] = di; d->id2str.push_back(s.s); ++di;
+                    }
+                }
+                d->codes.append_bytes(p, (size_t)byts);
+                d->codes.migrate_to(MemorySpace::DEVICE);
+                // M12: dict codes get a MetaWal (comp over dict.codes) + WAL replay on reload.
+                {
+                    auto mw = std::make_unique<M12Table::MetaWal>();
+                    mw->col_idx = colIndex;
+                    if (!wal_dir_.empty()) {
+                        auto w = std::make_unique<WAL>();
+                        if (w->open(wal_dir_ + "/" + name + "_" + cn + ".wal", WalSync::GROUP_COMMIT))
+                            mw->wal = std::move(w);
+                    }
+                    if (mw->wal) {
+                        TieredColumn* colp = &d->codes;
+                        mw->wal->replay([&](const WalRecord& r) {
+                            if (r.row_id < rows) colp->append_delta(r.row_id, r.value);
+                        });
+                    }
+#if defined(MATRIX_USE_CUDA)
+                    mw->comp = std::make_unique<Compactor>(d->codes, nullptr, 2000, std::chrono::milliseconds(100)); // no WAL truncate: base not persisted, WAL is source of replay
+#endif
+                    table->meta_wal[cn] = std::move(mw);
+                }
+                ++colIndex;
+                table->dicts[cn] = std::move(d);
+                ++ndict;
+            } else { // u32 / i64 / f64
+                auto col = std::make_unique<TieredColumn>(id, p, (size_t)byts);
+                col->migrate_to(MemorySpace::DEVICE);
+                const uint32_t myIdx = colIndex++;
+                if (ck == "u32") {
+                    auto mw = std::make_unique<M12Table::MetaWal>();
+                    mw->col_idx = myIdx;
+                    if (!wal_dir_.empty()) {
+                        auto w = std::make_unique<WAL>();
+                        if (w->open(wal_dir_ + "/" + name + "_" + cn + ".wal", WalSync::GROUP_COMMIT))
+                            mw->wal = std::move(w);
+                    }
+                    // M12: replay committed WAL records into the column's delta buffer on reload.
+                    if (mw->wal) {
+                        TieredColumn* colp = col.get();
+                        mw->wal->replay([&](const WalRecord& r) {
+                            if (r.row_id < rows) colp->append_delta(r.row_id, r.value);
+                        });
+                    }
+#if defined(MATRIX_USE_CUDA)
+                    mw->comp = std::make_unique<Compactor>(*col, nullptr, 2000, std::chrono::milliseconds(100)); // no WAL truncate: base not persisted, WAL is source of replay
+#endif
+                    table->meta_wal[cn] = std::move(mw);
+                }
+                table->meta[cn] = std::move(col);
+                ++nmeta;
+            }
+        }
+        status = 200;
+        return std::string("{\"ok\":true,\"rows\":") + std::to_string(rows) +
+               ",\"vectors\":" + std::to_string(nvec) +
+               ",\"meta\":" + std::to_string(nmeta) +
+               ",\"dicts\":" + std::to_string(ndict) +
+               ",\"cold_borrows\":" + std::to_string(eng_.stats().cold_borrows) + "}";
+    }
+
+    // M12 T1c: POST /tables/{name}/aggregate. Scalar or grouped GPU reduce over a u32 meta
+    // column with an optional same-column predicate. No commit; D4-compacts dirty u32 meta first.
+    std::string aggregate(const std::string& name, const std::string& body, int& status) {
+        auto fail = [&](int st, const char* msg) -> std::string { status = st; return http_error_json(msg); };
+        JVal root;
+        if (!jparse(body.data(), body.size(), root) || root.t != JVal::OBJ) return fail(400, "bad json");
+        std::shared_ptr<M12Table> table;
+        {
+            std::lock_guard<std::mutex> lk(tables_mu_);
+            auto it = tables_.find(name);
+            if (it == tables_.end()) return fail(404, "no such table");
+            table = it->second;
+        }
+        std::lock_guard<std::mutex> tlk(table->mu);
+#if defined(MATRIX_USE_CUDA)
+        // D4: fold dirty u32 meta columns on-device before the scan (zero HOST borrow).
+        for (auto& kv : table->meta_wal) {
+            auto& mw = *kv.second;
+            if (!mw.comp) continue;
+            auto colit = table->meta.find(kv.first);
+            if (colit != table->meta.end()) {
+                if (colit->second->delta_count() > 0)
+                    mw.comp->compact_once((uint32_t*)colit->second->device_ptr(), table->rows);
+            } else {
+                auto dit = table->dicts.find(kv.first);
+                if (dit != table->dicts.end() && dit->second->codes.delta_count() > 0)
+                    mw.comp->compact_once((uint32_t*)dit->second->codes.device_ptr(), table->rows);
+            }
+        }
+        // resolve aggregate column (u32 meta only)
+        const std::string colname = jstr(jget(root, "col"));
+        auto colit = table->meta.find(colname);
+        if (colit == table->meta.end()) return fail(400, "no such meta column");
+        TieredColumn* col = colit->second.get();
+        // op: sum -> AGG_SUM, count -> AGG_COUNT
+        const std::string opname = jstr(jget(root, "op"));
+        MatrixAggOp op;
+        if      (opname == "sum")   op = AGG_SUM;
+        else if (opname == "count") op = AGG_COUNT;
+        else return fail(400, "bad op");
+        // where: same aggregate column only (scope note) -> MatrixPredicate
+        MatrixPredicate pred{};
+        bool has_where = false;
+        const JVal* wv = jget(root, "where");
+        if (wv && wv->t == JVal::OBJ) {
+            if (jstr(jget(*wv, "col")) != colname) return fail(400, "where column must equal aggregate column");
+            const std::string kind = jstr(jget(*wv, "kind"));
+            if      (kind == "eq")      { pred.cmp = MatrixCmp::EQ;      pred.a = (uint32_t)jnum(jget(*wv, "value")); pred.b = pred.a; }
+            else if (kind == "le")      { pred.cmp = MatrixCmp::LE;      pred.a = (uint32_t)jnum(jget(*wv, "value")); pred.b = pred.a; }
+            else if (kind == "between") { pred.cmp = MatrixCmp::BETWEEN; pred.a = (uint32_t)jnum(jget(*wv, "lo")); pred.b = (uint32_t)jnum(jget(*wv, "hi")); }
+            else return fail(400, "bad where kind");
+            has_where = true;
+        }
+        const size_t rows = table->rows;
+        uint64_t deltas = 0;
+        for (auto& kv : table->meta) deltas += kv.second->delta_count();
+        const auto t0 = std::chrono::high_resolution_clock::now();
+        const JVal* gbv = jget(root, "group_by");
+        std::string out;
+        if (!gbv || gbv->t == JVal::NUL) {
+            // scalar reduce
+            const uint64_t value = matrix_gpu_reduce_dev_u32(col->device_ptr(), rows, pred, op, has_where, nullptr, nullptr, 0, nullptr);
+            cudaDeviceSynchronize();
+            const auto t1 = std::chrono::high_resolution_clock::now();
+            const double gpu_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+            out = "{\"ok\":true,\"value\":" + std::to_string(value) + ",\"gpu_ms\":";
+            { char b[32]; std::snprintf(b, sizeof(b), "%g", gpu_ms); out += b; }
+            out += ",\"cold_borrows\":" + std::to_string(eng_.stats().cold_borrows) +
+                   ",\"deltas\":" + std::to_string(deltas) + "}";
+        } else {
+            // grouped reduce: group col must be dict (codes) or u32 meta
+            const std::string gbname = jstr(gbv);
+            const void* keys_dev;
+            uint32_t num_groups;
+            auto dit  = table->dicts.find(gbname);
+            auto gmit = table->meta.find(gbname);
+            if (dit != table->dicts.end()) {
+                keys_dev   = dit->second->codes.device_ptr();
+                num_groups = (uint32_t)dit->second->id2str.size();
+            } else if (gmit != table->meta.end()) {
+                keys_dev   = gmit->second->device_ptr();
+                num_groups = 1024;
+            } else return fail(400, "bad group_by column");
+            std::vector<uint64_t> g(num_groups);
+            matrix_gpu_group_reduce_dev(keys_dev, col->device_ptr(), rows, num_groups, op, pred, has_where, g.data());
+            cudaDeviceSynchronize();
+            const auto t1 = std::chrono::high_resolution_clock::now();
+            const double gpu_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+            out = "{\"ok\":true,\"groups\":[";
+            for (uint32_t i = 0; i < num_groups; ++i) {
+                if (i) out += ',';
+                out += "{\"id\":" + std::to_string(i) + ",\"value\":" + std::to_string(g[i]) + "}";
+            }
+            out += "],\"gpu_ms\":"; { char b[32]; std::snprintf(b, sizeof(b), "%g", gpu_ms); out += b; }
+            out += ",\"cold_borrows\":" + std::to_string(eng_.stats().cold_borrows) +
+                   ",\"deltas\":" + std::to_string(deltas) + "}";
+        }
+        status = 200;
+        return out;
+#else
+        (void)body;
+        return fail(400, "cuda required");
+#endif
+    }
+
+    // M12 T1c: POST /tables/{name}/vector_search. Parses the query, compacts dirty u32
+    // meta columns (D4), uploads query + filter column pointers + M10Filters, runs the
+    // fused FP32 mand_devfilt top-K kernel, and returns ids/scores (score desc, row asc).
+    std::string vector_search(const std::string& name, const std::string& body, int& status) {
+        auto fail = [&](int st, const char* msg) -> std::string { status = st; return http_error_json(msg); };
+        JVal root;
+        if (!jparse(body.data(), body.size(), root) || root.t != JVal::OBJ) return fail(400, "bad json");
+        std::shared_ptr<M12Table> table;
+        {
+            std::lock_guard<std::mutex> lk(tables_mu_);
+            auto it = tables_.find(name);
+            if (it == tables_.end()) return fail(404, "no such table");
+            table = it->second;
+        }
+        std::lock_guard<std::mutex> tlk(table->mu);
+#if defined(MATRIX_USE_CUDA)
+        // D4: fold dirty u32 meta columns on-device before the scan (zero HOST borrow).
+        for (auto& kv : table->meta_wal) {
+            auto& mw = *kv.second;
+            if (!mw.comp) continue;
+            auto colit = table->meta.find(kv.first);
+            if (colit != table->meta.end()) {
+                if (colit->second->delta_count() > 0)
+                    mw.comp->compact_once((uint32_t*)colit->second->device_ptr(), table->rows);
+            } else {
+                auto dit = table->dicts.find(kv.first);
+                if (dit != table->dicts.end() && dit->second->codes.delta_count() > 0)
+                    mw.comp->compact_once((uint32_t*)dit->second->codes.device_ptr(), table->rows);
+            }
+        }
+        // vector column
+        const std::string vecname = jstr(jget(root, "vec"));
+        auto vit = table->vecs.find(vecname);
+        if (vit == table->vecs.end()) return fail(400, "no such vector column");
+        VectorColumn* vec = vit->second.get();
+        const size_t dim = vec->dim();
+        // query (size must equal dim)
+        const JVal* qv = jget(root, "query");
+        if (!qv || qv->t != JVal::ARR) return fail(400, "missing query");
+        std::vector<float> query;
+        query.reserve(qv->a.size());
+        for (const JVal& e : qv->a) query.push_back((float)jnum(&e));
+        if (query.size() != dim) return fail(400, "query dim mismatch");
+        // k in 1..100
+        const int k = (int)jnum(jget(root, "k"));
+        if (k < 1 || k > 100) return fail(400, "k out of range");
+        // quant: fp16/int8 select the quantized device kernels; fp32 (default) is unchanged.
+        const std::string quant = jstr(jget(root, "quant"));
+        if (!quant.empty() && quant != "fp32" && quant != "fp16" && quant != "int8") return fail(400, "unknown quant");
+        if (quant == "fp16" && vec->dtype() != VectorColumn::DType::FP16) return fail(400, "quant dtype mismatch");
+        if (quant == "int8" && vec->dtype() != VectorColumn::DType::INT8) return fail(400, "quant dtype mismatch");
+        const JVal* cosv = jget(root, "cosine");
+        const bool cosine = cosv && cosv->t == JVal::BOOL && cosv->b;
+        // filters (<=4): each resolves to a device u32 column pointer + M10Filter
+        std::vector<const uint32_t*> fptrs;
+        std::vector<M10Filter> fs;
+        const JVal* fv = jget(root, "filters");
+        if (fv && fv->t == JVal::ARR) {
+            if (fv->a.size() > 4) return fail(400, "too many filters");
+            for (const JVal& f : fv->a) {
+                const std::string col = jstr(jget(f, "col"));
+                const std::string kind = jstr(jget(f, "kind"));
+                M10Filter mf{}; mf.col = (uint32_t)fs.size();
+                const uint32_t* colptr = nullptr;
+                auto dit = table->dicts.find(col);
+                auto mit = table->meta_wal.find(col);
+                if (dit != table->dicts.end()) {
+                    if (kind != "eq") return fail(400, "dict filter eq only");
+                    const uint32_t code = dit->second->id_of(jstr(jget(f, "value")));
+                    if (code == UINT32_MAX) return fail(400, "unknown dict value");
+                    mf.kind = M10Filter::EQ; mf.lo = code; mf.hi = code;
+                    colptr = (const uint32_t*)dit->second->codes.device_ptr();
+                } else if (mit != table->meta_wal.end()) {
+                    colptr = (const uint32_t*)table->meta[col]->device_ptr();
+                    if      (kind == "eq")      { mf.kind = M10Filter::EQ;      mf.lo = (uint32_t)jnum(jget(f, "value")); mf.hi = mf.lo; }
+                    else if (kind == "le")      { mf.kind = M10Filter::LE;      mf.lo = 0; mf.hi = (uint32_t)jnum(jget(f, "value")); }
+                    else if (kind == "between") { mf.kind = M10Filter::BETWEEN; mf.lo = (uint32_t)jnum(jget(f, "lo")); mf.hi = (uint32_t)jnum(jget(f, "hi")); }
+                    else return fail(400, "bad filter kind");
+                } else return fail(400, "unknown filter column");
+                fptrs.push_back(colptr);
+                fs.push_back(mf);
+            }
+        }
+        const size_t rows = table->rows;
+        int grid = (int)((rows + 255) / 256); if (grid > 1024) grid = 1024; if (grid < 1) grid = 1;
+        const size_t cand = (size_t)grid * (size_t)(k > 1 ? k : 1);
+        const int fM = (int)fptrs.size();
+        float* d_query = nullptr; uint32_t** d_fptrs = nullptr; M10Filter* d_fs = nullptr;
+        cudaMalloc(&d_query, dim * sizeof(float));
+        cudaMemcpy(d_query, query.data(), dim * sizeof(float), cudaMemcpyHostToDevice);
+        if (fM > 0) {
+            cudaMalloc(&d_fptrs, (size_t)fM * sizeof(uint32_t*));
+            cudaMemcpy(d_fptrs, fptrs.data(), (size_t)fM * sizeof(uint32_t*), cudaMemcpyHostToDevice);
+            cudaMalloc(&d_fs, (size_t)fM * sizeof(M10Filter));
+            cudaMemcpy(d_fs, fs.data(), (size_t)fM * sizeof(M10Filter), cudaMemcpyHostToDevice);
+        }
+        std::vector<std::pair<float, uint32_t>> hits;
+        const auto t0 = std::chrono::high_resolution_clock::now();
+        if (quant == "fp16" || quant == "int8") {
+            std::vector<VectorTopKHit> out(cand); int on = 0;
+            if (quant == "fp16")
+                matrix_gpu_vector_topk_dev_fp16_devfilt((const __half*)vec->device_fp16(), d_query, nullptr, (const uint32_t* const*)d_fptrs, d_fs, fM, rows, dim, k, out.data(), &on, nullptr, nullptr, nullptr, true, cand);
+            else
+                matrix_gpu_vector_topk_dev_int8_devfilt((const int8_t*)vec->device_int8(), vec->scale(), vec->global_scale(), d_query, nullptr, (const uint32_t* const*)d_fptrs, d_fs, fM, rows, dim, k, out.data(), &on, nullptr, nullptr, nullptr, true, cand);
+            hits.reserve((size_t)on);
+            for (int i = 0; i < on; ++i) hits.emplace_back(out[i].score, out[i].row_id);
+        } else {
+            uint32_t* d_ids = nullptr; float* d_scores = nullptr; unsigned* d_n = nullptr;
+            cudaMalloc(&d_ids, cand * sizeof(uint32_t));
+            cudaMalloc(&d_scores, cand * sizeof(float));
+            cudaMalloc(&d_n, sizeof(unsigned));
+            matrix_gpu_vector_topk_dev_mand_devfilt(vec->device_ptr(), rows, dim,
+                                                    (const uint32_t* const*)d_fptrs, d_fs, fM,
+                                                    d_query, k, cosine, d_ids, d_scores, d_n);
+            cudaDeviceSynchronize();
+            unsigned n = 0;
+            cudaMemcpy(&n, d_n, sizeof(unsigned), cudaMemcpyDeviceToHost);
+            if (n > cand) n = (unsigned)cand;
+            std::vector<uint32_t> h_ids(n);
+            std::vector<float> h_scores(n);
+            if (n > 0) {
+                cudaMemcpy(h_ids.data(), d_ids, (size_t)n * sizeof(uint32_t), cudaMemcpyDeviceToHost);
+                cudaMemcpy(h_scores.data(), d_scores, (size_t)n * sizeof(float), cudaMemcpyDeviceToHost);
+            }
+            cudaFree(d_ids); cudaFree(d_scores); cudaFree(d_n);
+            hits.reserve(n);
+            for (unsigned i = 0; i < n; ++i) hits.emplace_back(h_scores[i], h_ids[i]);
+        }
+        cudaDeviceSynchronize();
+        const auto t1 = std::chrono::high_resolution_clock::now();
+        cudaFree(d_query);
+        if (fM > 0) { cudaFree(d_fptrs); cudaFree(d_fs); }
+        std::sort(hits.begin(), hits.end(), [](const auto& a, const auto& b) {
+            if (a.first != b.first) return a.first > b.first;   // score desc
+            return a.second < b.second;                          // row asc
+        });
+        if ((int)hits.size() > k) hits.resize((size_t)k);
+        const double gpu_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        uint64_t deltas = 0;
+        for (auto& kv : table->meta) deltas += kv.second->delta_count();
+        std::string out = "{\"ok\":true,\"ids\":[";
+        for (size_t i = 0; i < hits.size(); ++i) { if (i) out += ','; out += std::to_string(hits[i].second); }
+        out += "],\"scores\":[";
+        for (size_t i = 0; i < hits.size(); ++i) { if (i) out += ','; char b[32]; std::snprintf(b, sizeof(b), "%g", hits[i].first); out += b; }
+        out += "],\"gpu_ms\":"; { char b[32]; std::snprintf(b, sizeof(b), "%g", gpu_ms); out += b; }
+        out += ",\"deltas\":" + std::to_string(deltas);
+        out += ",\"cold_borrows\":" + std::to_string(eng_.stats().cold_borrows) + "}";
+        status = 200;
+        return out;
+#else
+        (void)body;
+        return fail(400, "cuda required");
+#endif
+    }
+
+    // M12: POST /tables/{name}/upsert. WAL append (col_idx,row,val) -> commit -> publish delta.
+    // ACK only after commit; comp.note/notify after the delta is published.
+    std::string upsert(const std::string& name, const std::string& body, int& status) {
+        auto fail = [&](int st, const char* msg) -> std::string { status = st; return http_error_json(msg); };
+        JVal root;
+        if (!jparse(body.data(), body.size(), root) || root.t != JVal::OBJ) return fail(400, "bad json");
+        std::shared_ptr<M12Table> table;
+        {
+            std::lock_guard<std::mutex> lk(tables_mu_);
+            auto it = tables_.find(name);
+            if (it == tables_.end()) return fail(404, "no such table");
+            table = it->second;
+        }
+        std::lock_guard<std::mutex> tlk(table->mu);
+        // resolve column -> meta_wal entry (u32 meta or dict)
+        const std::string colname = jstr(jget(root, "col"));
+        auto mwit = table->meta_wal.find(colname);
+        if (mwit == table->meta_wal.end()) return fail(404, "no such column");
+        M12Table::MetaWal& mw = *mwit->second;
+        if (!mw.wal) return fail(500, "no wal");
+        // value: numeric "value" (u32) else "value_str" -> dict.str2id (404 if missing)
+        uint64_t val = 0;
+        const JVal* vv = jget(root, "value");
+        const JVal* vs = jget(root, "value_str");
+        if (vv && vv->t == JVal::NUM) {
+            val = (uint64_t)(uint32_t)vv->num;
+        } else if (vs && vs->t == JVal::STR) {
+            auto dit = table->dicts.find(colname);
+            if (dit == table->dicts.end()) return fail(400, "not a dict column");
+            auto iit = dit->second->str2id.find(vs->s);
+            if (iit == dit->second->str2id.end()) return fail(404, "unknown dict value");
+            val = iit->second;
+        } else return fail(400, "missing value");
+        const uint64_t row = (uint64_t)jnum(jget(root, "row"));
+        if (row >= table->rows) return fail(400, "row out of range");
+        // resolve target column (u32 meta or dict.codes)
+        TieredColumn* col = nullptr;
+        auto mit = table->meta.find(colname);
+        if (mit != table->meta.end()) col = mit->second.get();
+        else {
+            auto dit = table->dicts.find(colname);
+            if (dit == table->dicts.end()) return fail(500, "column missing");
+            col = &dit->second->codes;
+        }
+        // 1. durable log first; 2. commit (ACK only after this)
+        uint64_t lsn = mw.wal->append(mw.col_idx, row, val);
+        if (!lsn) return fail(500, "wal append failed");
+        if (!mw.wal->commit()) return fail(500, "wal commit failed");
+        // 3. publish delta (compact + retry once on cap)
+        if (!col->append_delta(row, val)) {
+#if defined(MATRIX_USE_CUDA)
+            if (mw.comp) mw.comp->compact_once((uint32_t*)col->device_ptr(), table->rows);
+#endif
+            if (!col->append_delta(row, val)) return fail(500, "delta cap full");
+        }
+        // 4. record durable lsn + wake worker
+#if defined(MATRIX_USE_CUDA)
+        if (mw.comp) { mw.comp->note(lsn); mw.comp->notify(); }
+#endif
+        status = 200;
+        return std::string("{\"ok\":true,\"lsn\":") + std::to_string(lsn) +
+               ",\"delta_count\":" + std::to_string(col->delta_count()) + "}";
+    }
+
+    CPUMockEngine& eng_;
+    std::string       wal_dir_;   // M12 T1b: per-table WAL directory (empty -> no WAL)
+    int listen_fd_ = -1;
+    std::atomic<bool> running_{ false };
+    std::atomic<int>  conn_count_{ 0 };
+    std::thread       accept_thread_;
+    std::vector<std::thread> workers_;
+    std::mutex        workers_mu_;
+
+    std::unordered_map<std::string, std::shared_ptr<M12Table>> tables_;   // M12 table registry (placeholder)
+    std::mutex tables_mu_;
+};

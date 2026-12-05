@@ -11,6 +11,7 @@
 // docs/superpowers/specs/2026-06-30-matrixdb-networked-serving-design.md for the protocol + the TLS/
 // concurrency/deployment plan (the parts that need a real host or a vetted TLS library).
 #include "server_tcp.hpp"
+#include "http_server.hpp"   // M12 T1a: opt-in HTTP/1.1 core (--http); shares server.hpp via #pragma once
 #if defined(MATRIX_USE_CUDA)
 #include "compute_cuda.cuh"   // CUDAGPUEngine (DEVICE scan engine)
 #include "router.hpp"         // Router: HOST/DEVICE placement for scan dispatch
@@ -23,9 +24,17 @@
 #include <cstring>
 #include <iostream>
 #include <string>
+#include <sys/stat.h>   // mkdir (M12 --wal dir)
+#include <chrono>       // sleep loop (--http wait)
 
 static std::atomic<bool> g_stop{false};
 static std::atomic<int>  g_srv_fd{-1};
+
+// mkdir -p equivalent (single level is enough for T1a; ignores EEXIST).
+static void ensure_dir(const std::string& dir) {
+    if (dir.empty()) return;
+    ::mkdir(dir.c_str(), 0755);   // <sys/stat.h> via server_tcp.hpp -> <sys/socket.h> chain; declared in <sys/stat.h>
+}
 
 static void on_signal(int) {
     g_stop.store(true, std::memory_order_release);
@@ -34,12 +43,15 @@ static void on_signal(int) {
 }
 
 int main(int argc, char** argv) {
-    if (argc < 2) { std::cerr << "usage: matrixdbd <port> [--open <snapshot>] [--token <token>]\n"; return 2; }
+    if (argc < 2) { std::cerr << "usage: matrixdbd <port> [--open <snapshot>] [--token <token>] [--http] [--wal <dir>]\n"; return 2; }
     const uint16_t port = static_cast<uint16_t>(std::strtoul(argv[1], nullptr, 10));
-    std::string snapshot, token;
-    for (int i = 2; i + 1 < argc; i += 2) {
-        if      (std::strcmp(argv[i], "--open")  == 0) snapshot = argv[i + 1];
-        else if (std::strcmp(argv[i], "--token") == 0) token    = argv[i + 1];
+    std::string snapshot, token, wal_dir;
+    bool http_mode = false;
+    for (int i = 2; i < argc; ++i) {
+        if      (std::strcmp(argv[i], "--open")  == 0 && i + 1 < argc) snapshot  = argv[++i];
+        else if (std::strcmp(argv[i], "--token") == 0 && i + 1 < argc) token     = argv[++i];
+        else if (std::strcmp(argv[i], "--http")  == 0) http_mode = true;
+        else if (std::strcmp(argv[i], "--wal")   == 0 && i + 1 < argc) wal_dir   = argv[++i];
         else { std::cerr << "matrixdbd: unknown option " << argv[i] << "\n"; return 2; }
     }
     std::signal(SIGPIPE, SIG_IGN);   // a peer hanging up mid-send must not kill the server (EPIPE surfaces instead)
@@ -69,6 +81,25 @@ int main(int argc, char** argv) {
         std::cerr << "matrixdbd: GPU engine wired (DEVICE scans routed via Router)\n";
     }
 #endif
+
+    if (http_mode) {
+        // M12 T1a: opt-in HTTP/1.1 core. Engine stays the in-memory CPUMockEngine; --wal only
+        // prepares the directory the M12 tables will own their WALs in (engine WAL is for kv, unused here).
+        if (!wal_dir.empty()) ensure_dir(wal_dir);
+        HttpServer srv(eng);
+        srv.set_wal_dir(wal_dir);
+        if (!srv.start(port)) {
+            std::cerr << "matrixdbd: could not bind/listen on port " << port
+                      << " (note: bind is blocked in the build sandbox — run this on a real host)\n";
+            return 1;
+        }
+        std::cerr << "matrixdbd: serving HTTP/1.1 on 127.0.0.1:" << port
+                  << (wal_dir.empty() ? "" : " (wal dir " + wal_dir + ")") << "\n";
+        while (!g_stop.load(std::memory_order_acquire))
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        srv.stop();
+        return 0;
+    }
 
     int rc;
     if (token.empty()) {
