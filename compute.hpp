@@ -1,10 +1,14 @@
 #pragma once
 
 #include "types.hpp"
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <limits>
+#include <thread>
+#include <vector>
 
 // memcpy-based bit_cast (the well-defined type-pun): identical to std::bit_cast but works under C++17
 // too. The engine packs typed results (double/int64) into a uint64 out vector via this; std::bit_cast
@@ -15,6 +19,46 @@ inline To matrix_bit_cast(const From& src) {
     To dst;
     std::memcpy(&dst, &src, sizeof(To));
     return dst;
+}
+
+// --- M2: deterministic MT partition helpers (CPU reduces) ---
+// Fixed thread count from hardware_concurrency; deterministic contiguous chunking; ordered merge.
+inline unsigned matrix_cpu_mt_threads() {
+    unsigned hc = std::thread::hardware_concurrency();
+    unsigned T = (hc == 0) ? 1u : hc;
+    return (T > 8u) ? 8u : T;
+}
+inline bool matrix_cpu_use_mt(size_t n) { return n >= 262144u && matrix_cpu_mt_threads() > 1u; }
+// Grouped MT guard: avoid OOM from per-thread partials (parts * num_groups * 8 bytes).
+inline bool matrix_cpu_group_use_mt(size_t n, uint32_t num_groups) {
+    if (!matrix_cpu_use_mt(n) || num_groups == 0) return false;
+    const unsigned T = matrix_cpu_mt_threads();
+    return (static_cast<uint64_t>(num_groups) * static_cast<uint64_t>(T)) <= (1u << 28);
+}
+inline void matrix_cpu_mt_for(size_t n, const std::function<void(size_t,size_t,unsigned)>& fn) {
+    const unsigned T = matrix_cpu_mt_threads();
+    const size_t chunk = (n + static_cast<size_t>(T) - 1) / static_cast<size_t>(T);
+    std::vector<std::thread> threads;
+    threads.reserve(T);
+    try {
+        for (unsigned t = 0; t < T; ++t) {
+            const size_t begin = static_cast<size_t>(t) * chunk;
+            if (begin >= n) break;
+            const size_t end = std::min(n, begin + chunk);
+            threads.emplace_back([&, begin, end, t]() { fn(begin, end, t); });
+        }
+    } catch (...) {
+        const size_t started = threads.size();
+        for (auto& th : threads) th.join();
+        for (size_t t = started; t < static_cast<size_t>(T); ++t) {
+            const size_t begin = t * chunk;
+            if (begin >= n) break;
+            const size_t end = std::min(n, begin + chunk);
+            fn(begin, end, static_cast<unsigned>(t));
+        }
+        return;
+    }
+    for (auto& th : threads) th.join();
 }
 
 /**
@@ -141,12 +185,40 @@ inline uint64_t matrix_cpu_reduce(const uint32_t* v, size_t n, uint32_t threshol
 // COUNT -> n; SUM -> Σv (u64); MIN/MAX over all (empty sentinels MIN UINT64_MAX / MAX 0 reachable
 // only when n==0). Separate from matrix_cpu_reduce (which always filters value>threshold) — clearer
 // than threading if constexpr through its four per-op loops.
-inline uint64_t matrix_cpu_reduce_all(const uint32_t* v, size_t n, MatrixAggOp op) {
+inline uint64_t matrix_cpu_reduce_all(const uint32_t* __restrict v, size_t n, MatrixAggOp op) {
+    if (op == AGG_COUNT) return n;
+    if (!matrix_cpu_use_mt(n)) {
+        switch (op) {
+            case AGG_SUM: { uint64_t s = 0; for (size_t i = 0; i < n; ++i) s += v[i]; return s; }
+            case AGG_MIN: { uint64_t m = UINT64_MAX; for (size_t i = 0; i < n; ++i) { const uint32_t x = v[i]; if (x < m) m = x; } return m; }
+            case AGG_MAX: { uint64_t m = 0; for (size_t i = 0; i < n; ++i) { const uint32_t x = v[i]; if (x > m) m = x; } return m; }
+            default:      return n;
+        }
+    }
+    const unsigned T = matrix_cpu_mt_threads();
+    const size_t chunk = (n + static_cast<size_t>(T) - 1) / static_cast<size_t>(T);
+    const unsigned parts = static_cast<unsigned>((n + chunk - 1) / chunk);
+    std::vector<uint64_t> partials(parts, (op == AGG_MIN) ? UINT64_MAX : 0);
+    std::vector<std::thread> threads;
+    threads.reserve(parts);
+    for (unsigned t = 0; t < parts; ++t) {
+        const size_t begin = static_cast<size_t>(t) * chunk;
+        const size_t end = std::min(n, begin + chunk);
+        threads.emplace_back([&, begin, end, t]() {
+            switch (op) {
+                case AGG_SUM: { uint64_t s = 0; const uint32_t* __restrict p = v + begin; const size_t c = end - begin; for (size_t i = 0; i < c; ++i) s += p[i]; partials[t] = s; break; }
+                case AGG_MIN: { uint64_t m = UINT64_MAX; const uint32_t* __restrict p = v + begin; const size_t c = end - begin; for (size_t i = 0; i < c; ++i) { const uint32_t x = p[i]; if (x < m) m = x; } partials[t] = m; break; }
+                case AGG_MAX: { uint64_t m = 0; const uint32_t* __restrict p = v + begin; const size_t c = end - begin; for (size_t i = 0; i < c; ++i) { const uint32_t x = p[i]; if (x > m) m = x; } partials[t] = m; break; }
+                default:      partials[t] = (end - begin); break;
+            }
+        });
+    }
+    for (auto& th : threads) th.join();
+    // Ordered merge (deterministic).
     switch (op) {
-        case AGG_SUM: { uint64_t s = 0; for (size_t i = 0; i < n; ++i) s += v[i]; return s; }
-        case AGG_MIN: { uint64_t m = UINT64_MAX; for (size_t i = 0; i < n; ++i) if (v[i] < m) m = v[i]; return m; }
-        case AGG_MAX: { uint64_t m = 0; for (size_t i = 0; i < n; ++i) if (v[i] > m) m = v[i]; return m; }
-        case AGG_COUNT:
+        case AGG_SUM: { uint64_t s = 0; for (unsigned t = 0; t < parts; ++t) s += partials[t]; return s; }
+        case AGG_MIN: { uint64_t m = UINT64_MAX; for (unsigned t = 0; t < parts; ++t) if (partials[t] < m) m = partials[t]; return m; }
+        case AGG_MAX: { uint64_t m = 0; for (unsigned t = 0; t < parts; ++t) if (partials[t] > m) m = partials[t]; return m; }
         default:      return n;
     }
 }
@@ -154,13 +226,46 @@ inline uint64_t matrix_cpu_reduce_all(const uint32_t* v, size_t n, MatrixAggOp o
 // Null-aware unfiltered scalar reduce over a uint32 column (DM-3j): rows where nulls[i] != 0 are SKIPPED
 // (SQL NULL semantics — COUNT counts non-null, SUM/MIN/MAX ignore nulls). Empty/all-null sentinels match
 // matrix_cpu_reduce (COUNT/SUM 0, MIN UINT64_MAX, MAX 0). `nulls` has one byte per row.
-inline uint64_t matrix_cpu_reduce_all_nullable(const uint32_t* v, size_t n, MatrixAggOp op, const uint8_t* nulls) {
+inline uint64_t matrix_cpu_reduce_all_nullable(const uint32_t* __restrict v, size_t n, MatrixAggOp op, const uint8_t* __restrict nulls) {
+    if (!nulls) return matrix_cpu_reduce_all(v, n, op);
+    if (!matrix_cpu_use_mt(n)) {
+        switch (op) {
+            case AGG_SUM: { uint64_t s = 0; for (size_t i = 0; i < n; ++i) if (!nulls[i]) s += v[i]; return s; }
+            case AGG_MIN: { uint64_t m = UINT64_MAX; for (size_t i = 0; i < n; ++i) { const uint32_t x = v[i]; if (!nulls[i] && x < m) m = x; } return m; }
+            case AGG_MAX: { uint64_t m = 0; for (size_t i = 0; i < n; ++i) { const uint32_t x = v[i]; if (!nulls[i] && x > m) m = x; } return m; }
+            case AGG_COUNT:
+            default:      { uint64_t c = 0; for (size_t i = 0; i < n; ++i) c += (!nulls[i]); return c; }
+        }
+    }
+    const unsigned T = matrix_cpu_mt_threads();
+    const size_t chunk = (n + static_cast<size_t>(T) - 1) / static_cast<size_t>(T);
+    const unsigned parts = static_cast<unsigned>((n + chunk - 1) / chunk);
+    std::vector<uint64_t> partials(parts, (op == AGG_MIN) ? UINT64_MAX : 0);
+    std::vector<std::thread> threads;
+    threads.reserve(parts);
+    for (unsigned t = 0; t < parts; ++t) {
+        const size_t begin = static_cast<size_t>(t) * chunk;
+        const size_t end = std::min(n, begin + chunk);
+        threads.emplace_back([&, begin, end, t]() {
+            const uint32_t* __restrict pv = v + begin;
+            const uint8_t* __restrict pn = nulls + begin;
+            const size_t c = end - begin;
+            switch (op) {
+                case AGG_SUM: { uint64_t s = 0; for (size_t i = 0; i < c; ++i) if (!pn[i]) s += pv[i]; partials[t] = s; break; }
+                case AGG_MIN: { uint64_t m = UINT64_MAX; for (size_t i = 0; i < c; ++i) { const uint32_t x = pv[i]; if (!pn[i] && x < m) m = x; } partials[t] = m; break; }
+                case AGG_MAX: { uint64_t m = 0; for (size_t i = 0; i < c; ++i) { const uint32_t x = pv[i]; if (!pn[i] && x > m) m = x; } partials[t] = m; break; }
+                case AGG_COUNT:
+                default: { uint64_t cnt = 0; for (size_t i = 0; i < c; ++i) cnt += (!pn[i]); partials[t] = cnt; break; }
+            }
+        });
+    }
+    for (auto& th : threads) th.join();
     switch (op) {
-        case AGG_SUM: { uint64_t s = 0; for (size_t i = 0; i < n; ++i) if (!nulls || !nulls[i]) s += v[i]; return s; }
-        case AGG_MIN: { uint64_t m = UINT64_MAX; for (size_t i = 0; i < n; ++i) if ((!nulls || !nulls[i]) && v[i] < m) m = v[i]; return m; }
-        case AGG_MAX: { uint64_t m = 0; for (size_t i = 0; i < n; ++i) if ((!nulls || !nulls[i]) && v[i] > m) m = v[i]; return m; }
+        case AGG_SUM: { uint64_t s = 0; for (unsigned t = 0; t < parts; ++t) s += partials[t]; return s; }
+        case AGG_MIN: { uint64_t m = UINT64_MAX; for (unsigned t = 0; t < parts; ++t) if (partials[t] < m) m = partials[t]; return m; }
+        case AGG_MAX: { uint64_t m = 0; for (unsigned t = 0; t < parts; ++t) if (partials[t] > m) m = partials[t]; return m; }
         case AGG_COUNT:
-        default:      { uint64_t c = 0; for (size_t i = 0; i < n; ++i) c += (!nulls || !nulls[i]); return c; }
+        default: { uint64_t s = 0; for (unsigned t = 0; t < parts; ++t) s += partials[t]; return s; }
     }
 }
 
@@ -171,25 +276,87 @@ enum class MatrixType : uint32_t { U32 = 0, I64, F64 };   // F64 == 2 (DM-3e)
 // Signed unfiltered scalar reduce over an int64 column (the int64 sibling of matrix_cpu_reduce_all).
 // COUNT -> n; SUM -> Σv (int64; see the overflow note in the design); MIN/MAX over all (empty
 // sentinels MIN INT64_MAX / MAX INT64_MIN, reachable only when n == 0).
-inline int64_t matrix_cpu_reduce_all_i64(const int64_t* v, size_t n, MatrixAggOp op) {
+inline int64_t matrix_cpu_reduce_all_i64(const int64_t* __restrict v, size_t n, MatrixAggOp op) {
+    if (op == AGG_COUNT) return static_cast<int64_t>(n);
+    if (!matrix_cpu_use_mt(n)) {
+        switch (op) {
+            case AGG_SUM: { int64_t s = 0; for (size_t i = 0; i < n; ++i) s += v[i]; return s; }
+            case AGG_MIN: { int64_t m = INT64_MAX; for (size_t i = 0; i < n; ++i) { const int64_t x = v[i]; if (x < m) m = x; } return m; }
+            case AGG_MAX: { int64_t m = INT64_MIN; for (size_t i = 0; i < n; ++i) { const int64_t x = v[i]; if (x > m) m = x; } return m; }
+            default:      return static_cast<int64_t>(n);
+        }
+    }
+    const unsigned T = matrix_cpu_mt_threads();
+    const size_t chunk = (n + static_cast<size_t>(T) - 1) / static_cast<size_t>(T);
+    const unsigned parts = static_cast<unsigned>((n + chunk - 1) / chunk);
+    std::vector<int64_t> partials(parts, (op == AGG_MIN) ? INT64_MAX : (op == AGG_MAX ? INT64_MIN : 0));
+    std::vector<std::thread> threads;
+    threads.reserve(parts);
+    for (unsigned t = 0; t < parts; ++t) {
+        const size_t begin = static_cast<size_t>(t) * chunk;
+        const size_t end = std::min(n, begin + chunk);
+        threads.emplace_back([&, begin, end, t]() {
+            const int64_t* __restrict p = v + begin;
+            const size_t c = end - begin;
+            switch (op) {
+                case AGG_SUM: { int64_t s = 0; for (size_t i = 0; i < c; ++i) s += p[i]; partials[t] = s; break; }
+                case AGG_MIN: { int64_t m = INT64_MAX; for (size_t i = 0; i < c; ++i) { const int64_t x = p[i]; if (x < m) m = x; } partials[t] = m; break; }
+                case AGG_MAX: { int64_t m = INT64_MIN; for (size_t i = 0; i < c; ++i) { const int64_t x = p[i]; if (x > m) m = x; } partials[t] = m; break; }
+                default:      partials[t] = static_cast<int64_t>(c); break;
+            }
+        });
+    }
+    for (auto& th : threads) th.join();
     switch (op) {
-        case AGG_SUM: { int64_t s = 0; for (size_t i = 0; i < n; ++i) s += v[i]; return s; }
-        case AGG_MIN: { int64_t m = INT64_MAX; for (size_t i = 0; i < n; ++i) if (v[i] < m) m = v[i]; return m; }
-        case AGG_MAX: { int64_t m = INT64_MIN; for (size_t i = 0; i < n; ++i) if (v[i] > m) m = v[i]; return m; }
-        case AGG_COUNT:
+        case AGG_SUM: { int64_t s = 0; for (unsigned t = 0; t < parts; ++t) s += partials[t]; return s; }
+        case AGG_MIN: { int64_t m = INT64_MAX; for (unsigned t = 0; t < parts; ++t) if (partials[t] < m) m = partials[t]; return m; }
+        case AGG_MAX: { int64_t m = INT64_MIN; for (unsigned t = 0; t < parts; ++t) if (partials[t] > m) m = partials[t]; return m; }
         default:      return static_cast<int64_t>(n);
     }
 }
 
 // Null-aware int64 reduce (DM-3j across types): skip rows where nulls[i] != 0. Sentinels match
 // matrix_cpu_reduce_all_i64 (SUM/COUNT 0, MIN INT64_MAX, MAX INT64_MIN).
-inline int64_t matrix_cpu_reduce_all_i64_nullable(const int64_t* v, size_t n, MatrixAggOp op, const uint8_t* nulls) {
+inline int64_t matrix_cpu_reduce_all_i64_nullable(const int64_t* __restrict v, size_t n, MatrixAggOp op, const uint8_t* __restrict nulls) {
+    if (!nulls) return matrix_cpu_reduce_all_i64(v, n, op);
+    if (!matrix_cpu_use_mt(n)) {
+        switch (op) {
+            case AGG_SUM: { int64_t s = 0; for (size_t i = 0; i < n; ++i) if (!nulls[i]) s += v[i]; return s; }
+            case AGG_MIN: { int64_t m = INT64_MAX; for (size_t i = 0; i < n; ++i) { const int64_t x = v[i]; if (!nulls[i] && x < m) m = x; } return m; }
+            case AGG_MAX: { int64_t m = INT64_MIN; for (size_t i = 0; i < n; ++i) { const int64_t x = v[i]; if (!nulls[i] && x > m) m = x; } return m; }
+            case AGG_COUNT:
+            default:      { int64_t c = 0; for (size_t i = 0; i < n; ++i) c += (!nulls[i]); return c; }
+        }
+    }
+    const unsigned T = matrix_cpu_mt_threads();
+    const size_t chunk = (n + static_cast<size_t>(T) - 1) / static_cast<size_t>(T);
+    const unsigned parts = static_cast<unsigned>((n + chunk - 1) / chunk);
+    std::vector<int64_t> partials(parts, (op == AGG_MIN) ? INT64_MAX : (op == AGG_MAX ? INT64_MIN : 0));
+    std::vector<std::thread> threads;
+    threads.reserve(parts);
+    for (unsigned t = 0; t < parts; ++t) {
+        const size_t begin = static_cast<size_t>(t) * chunk;
+        const size_t end = std::min(n, begin + chunk);
+        threads.emplace_back([&, begin, end, t]() {
+            const int64_t* __restrict pv = v + begin;
+            const uint8_t* __restrict pn = nulls + begin;
+            const size_t c = end - begin;
+            switch (op) {
+                case AGG_SUM: { int64_t s = 0; for (size_t i = 0; i < c; ++i) if (!pn[i]) s += pv[i]; partials[t] = s; break; }
+                case AGG_MIN: { int64_t m = INT64_MAX; for (size_t i = 0; i < c; ++i) { const int64_t x = pv[i]; if (!pn[i] && x < m) m = x; } partials[t] = m; break; }
+                case AGG_MAX: { int64_t m = INT64_MIN; for (size_t i = 0; i < c; ++i) { const int64_t x = pv[i]; if (!pn[i] && x > m) m = x; } partials[t] = m; break; }
+                case AGG_COUNT:
+                default: { int64_t cnt = 0; for (size_t i = 0; i < c; ++i) cnt += (!pn[i]); partials[t] = cnt; break; }
+            }
+        });
+    }
+    for (auto& th : threads) th.join();
     switch (op) {
-        case AGG_SUM: { int64_t s = 0; for (size_t i = 0; i < n; ++i) if (!nulls || !nulls[i]) s += v[i]; return s; }
-        case AGG_MIN: { int64_t m = INT64_MAX; for (size_t i = 0; i < n; ++i) if ((!nulls || !nulls[i]) && v[i] < m) m = v[i]; return m; }
-        case AGG_MAX: { int64_t m = INT64_MIN; for (size_t i = 0; i < n; ++i) if ((!nulls || !nulls[i]) && v[i] > m) m = v[i]; return m; }
+        case AGG_SUM: { int64_t s = 0; for (unsigned t = 0; t < parts; ++t) s += partials[t]; return s; }
+        case AGG_MIN: { int64_t m = INT64_MAX; for (unsigned t = 0; t < parts; ++t) if (partials[t] < m) m = partials[t]; return m; }
+        case AGG_MAX: { int64_t m = INT64_MIN; for (unsigned t = 0; t < parts; ++t) if (partials[t] > m) m = partials[t]; return m; }
         case AGG_COUNT:
-        default:      { int64_t c = 0; for (size_t i = 0; i < n; ++i) c += (!nulls || !nulls[i]); return c; }
+        default: { int64_t s = 0; for (unsigned t = 0; t < parts; ++t) s += partials[t]; return s; }
     }
 }
 
@@ -215,14 +382,46 @@ inline bool matrix_pred_match(uint32_t v, const MatrixPredicate& p) {
 // Predicate-aware filtered scalar reduce — the general sibling of matrix_cpu_reduce. Same empty-set
 // sentinels (COUNT/SUM 0, MIN UINT64_MAX, MAX 0; see the MAX caveat in the design). matrix_cpu_reduce
 // (the GT fast path) is intentionally left untouched so the id-0 oracle scan is byte-identical.
-inline uint64_t matrix_cpu_reduce_pred(const uint32_t* v, size_t n, const MatrixPredicate& p, MatrixAggOp op,
-                                       const uint8_t* nulls = nullptr) {
+inline uint64_t matrix_cpu_reduce_pred(const uint32_t* __restrict v, size_t n, const MatrixPredicate& p, MatrixAggOp op,
+                                       const uint8_t* __restrict nulls = nullptr) {
+    if (!matrix_cpu_use_mt(n)) {
+        switch (op) {
+            case AGG_SUM: { uint64_t s = 0; for (size_t i = 0; i < n; ++i) if ((!nulls || !nulls[i]) && matrix_pred_match(v[i], p)) s += v[i]; return s; }
+            case AGG_MIN: { uint64_t m = UINT64_MAX; for (size_t i = 0; i < n; ++i) if ((!nulls || !nulls[i]) && matrix_pred_match(v[i], p) && v[i] < m) m = v[i]; return m; }
+            case AGG_MAX: { uint64_t m = 0; for (size_t i = 0; i < n; ++i) if ((!nulls || !nulls[i]) && matrix_pred_match(v[i], p) && v[i] > m) m = v[i]; return m; }
+            case AGG_COUNT:
+            default:      { uint64_t c = 0; for (size_t i = 0; i < n; ++i) c += ((!nulls || !nulls[i]) && matrix_pred_match(v[i], p)); return c; }
+        }
+    }
+    const unsigned T = matrix_cpu_mt_threads();
+    const size_t chunk = (n + static_cast<size_t>(T) - 1) / static_cast<size_t>(T);
+    const unsigned parts = static_cast<unsigned>((n + chunk - 1) / chunk);
+    std::vector<uint64_t> partials(parts, (op == AGG_MIN) ? UINT64_MAX : 0);
+    std::vector<std::thread> threads;
+    threads.reserve(parts);
+    for (unsigned t = 0; t < parts; ++t) {
+        const size_t begin = static_cast<size_t>(t) * chunk;
+        const size_t end = std::min(n, begin + chunk);
+        threads.emplace_back([&, begin, end, t]() {
+            const uint32_t* __restrict pv = v + begin;
+            const uint8_t* __restrict pn = nulls ? (nulls + begin) : nullptr;
+            const size_t c = end - begin;
+            switch (op) {
+                case AGG_SUM: { uint64_t s = 0; for (size_t i = 0; i < c; ++i) { const uint32_t x = pv[i]; if ((!pn || !pn[i]) && matrix_pred_match(x, p)) s += x; } partials[t] = s; break; }
+                case AGG_MIN: { uint64_t m = UINT64_MAX; for (size_t i = 0; i < c; ++i) { const uint32_t x = pv[i]; if ((!pn || !pn[i]) && matrix_pred_match(x, p) && x < m) m = x; } partials[t] = m; break; }
+                case AGG_MAX: { uint64_t m = 0; for (size_t i = 0; i < c; ++i) { const uint32_t x = pv[i]; if ((!pn || !pn[i]) && matrix_pred_match(x, p) && x > m) m = x; } partials[t] = m; break; }
+                case AGG_COUNT:
+                default: { uint64_t cnt = 0; for (size_t i = 0; i < c; ++i) { const uint32_t x = pv[i]; cnt += ((!pn || !pn[i]) && matrix_pred_match(x, p)); } partials[t] = cnt; break; }
+            }
+        });
+    }
+    for (auto& th : threads) th.join();
     switch (op) {
-        case AGG_SUM: { uint64_t s = 0; for (size_t i = 0; i < n; ++i) if ((!nulls || !nulls[i]) && matrix_pred_match(v[i], p)) s += v[i]; return s; }
-        case AGG_MIN: { uint64_t m = UINT64_MAX; for (size_t i = 0; i < n; ++i) if ((!nulls || !nulls[i]) && matrix_pred_match(v[i], p) && v[i] < m) m = v[i]; return m; }
-        case AGG_MAX: { uint64_t m = 0; for (size_t i = 0; i < n; ++i) if ((!nulls || !nulls[i]) && matrix_pred_match(v[i], p) && v[i] > m) m = v[i]; return m; }
+        case AGG_SUM: { uint64_t s = 0; for (unsigned t = 0; t < parts; ++t) s += partials[t]; return s; }
+        case AGG_MIN: { uint64_t m = UINT64_MAX; for (unsigned t = 0; t < parts; ++t) if (partials[t] < m) m = partials[t]; return m; }
+        case AGG_MAX: { uint64_t m = 0; for (unsigned t = 0; t < parts; ++t) if (partials[t] > m) m = partials[t]; return m; }
         case AGG_COUNT:
-        default:      { uint64_t c = 0; for (size_t i = 0; i < n; ++i) c += ((!nulls || !nulls[i]) && matrix_pred_match(v[i], p)); return c; }
+        default: { uint64_t s = 0; for (unsigned t = 0; t < parts; ++t) s += partials[t]; return s; }
     }
 }
 
@@ -246,39 +445,136 @@ inline bool matrix_pred_match_i64(int64_t v, const MatrixPredicateI64& p) {
 // Filtered signed scalar reduce — the int64 sibling of matrix_cpu_reduce_pred. Same empty sentinels as
 // matrix_cpu_reduce_all_i64 (SUM/COUNT 0, MIN INT64_MAX, MAX INT64_MIN; the MAX sentinel is ambiguous
 // only for a column literally containing INT64_MIN — read COUNT).
-inline int64_t matrix_cpu_reduce_pred_i64(const int64_t* v, size_t n, const MatrixPredicateI64& p, MatrixAggOp op,
-                                          const uint8_t* nulls = nullptr) {
+inline int64_t matrix_cpu_reduce_pred_i64(const int64_t* __restrict v, size_t n, const MatrixPredicateI64& p, MatrixAggOp op,
+                                          const uint8_t* __restrict nulls = nullptr) {
+    if (!matrix_cpu_use_mt(n)) {
+        switch (op) {
+            case AGG_SUM: { int64_t s = 0; for (size_t i = 0; i < n; ++i) if ((!nulls || !nulls[i]) && matrix_pred_match_i64(v[i], p)) s += v[i]; return s; }
+            case AGG_MIN: { int64_t m = INT64_MAX; for (size_t i = 0; i < n; ++i) if ((!nulls || !nulls[i]) && matrix_pred_match_i64(v[i], p) && v[i] < m) m = v[i]; return m; }
+            case AGG_MAX: { int64_t m = INT64_MIN; for (size_t i = 0; i < n; ++i) if ((!nulls || !nulls[i]) && matrix_pred_match_i64(v[i], p) && v[i] > m) m = v[i]; return m; }
+            case AGG_COUNT:
+            default:      { int64_t c = 0; for (size_t i = 0; i < n; ++i) c += ((!nulls || !nulls[i]) && matrix_pred_match_i64(v[i], p)); return c; }
+        }
+    }
+    const unsigned T = matrix_cpu_mt_threads();
+    const size_t chunk = (n + static_cast<size_t>(T) - 1) / static_cast<size_t>(T);
+    const unsigned parts = static_cast<unsigned>((n + chunk - 1) / chunk);
+    std::vector<int64_t> partials(parts, (op == AGG_MIN) ? INT64_MAX : (op == AGG_MAX ? INT64_MIN : 0));
+    std::vector<std::thread> threads;
+    threads.reserve(parts);
+    for (unsigned t = 0; t < parts; ++t) {
+        const size_t begin = static_cast<size_t>(t) * chunk;
+        const size_t end = std::min(n, begin + chunk);
+        threads.emplace_back([&, begin, end, t]() {
+            const int64_t* __restrict pv = v + begin;
+            const uint8_t* __restrict pn = nulls ? (nulls + begin) : nullptr;
+            const size_t c = end - begin;
+            switch (op) {
+                case AGG_SUM: { int64_t s = 0; for (size_t i = 0; i < c; ++i) { const int64_t x = pv[i]; if ((!pn || !pn[i]) && matrix_pred_match_i64(x, p)) s += x; } partials[t] = s; break; }
+                case AGG_MIN: { int64_t m = INT64_MAX; for (size_t i = 0; i < c; ++i) { const int64_t x = pv[i]; if ((!pn || !pn[i]) && matrix_pred_match_i64(x, p) && x < m) m = x; } partials[t] = m; break; }
+                case AGG_MAX: { int64_t m = INT64_MIN; for (size_t i = 0; i < c; ++i) { const int64_t x = pv[i]; if ((!pn || !pn[i]) && matrix_pred_match_i64(x, p) && x > m) m = x; } partials[t] = m; break; }
+                case AGG_COUNT:
+                default: { int64_t cnt = 0; for (size_t i = 0; i < c; ++i) { const int64_t x = pv[i]; cnt += ((!pn || !pn[i]) && matrix_pred_match_i64(x, p)); } partials[t] = cnt; break; }
+            }
+        });
+    }
+    for (auto& th : threads) th.join();
     switch (op) {
-        case AGG_SUM: { int64_t s = 0; for (size_t i = 0; i < n; ++i) if ((!nulls || !nulls[i]) && matrix_pred_match_i64(v[i], p)) s += v[i]; return s; }
-        case AGG_MIN: { int64_t m = INT64_MAX; for (size_t i = 0; i < n; ++i) if ((!nulls || !nulls[i]) && matrix_pred_match_i64(v[i], p) && v[i] < m) m = v[i]; return m; }
-        case AGG_MAX: { int64_t m = INT64_MIN; for (size_t i = 0; i < n; ++i) if ((!nulls || !nulls[i]) && matrix_pred_match_i64(v[i], p) && v[i] > m) m = v[i]; return m; }
+        case AGG_SUM: { int64_t s = 0; for (unsigned t = 0; t < parts; ++t) s += partials[t]; return s; }
+        case AGG_MIN: { int64_t m = INT64_MAX; for (unsigned t = 0; t < parts; ++t) if (partials[t] < m) m = partials[t]; return m; }
+        case AGG_MAX: { int64_t m = INT64_MIN; for (unsigned t = 0; t < parts; ++t) if (partials[t] > m) m = partials[t]; return m; }
         case AGG_COUNT:
-        default:      { int64_t c = 0; for (size_t i = 0; i < n; ++i) c += ((!nulls || !nulls[i]) && matrix_pred_match_i64(v[i], p)); return c; }
+        default: { int64_t s = 0; for (unsigned t = 0; t < parts; ++t) s += partials[t]; return s; }
     }
 }
 
 // Unfiltered scalar reduce over a double column. COUNT (double)n; SUM Σv; MIN/MAX over all (empty
 // sentinels MIN +inf, MAX -inf). IEEE: NaN values are skipped by MIN/MAX (NaN compares false) and
 // poison SUM (NaN propagates) — documented, not special-cased.
-inline double matrix_cpu_reduce_all_f64(const double* v, size_t n, MatrixAggOp op) {
+inline double matrix_cpu_reduce_all_f64(const double* __restrict v, size_t n, MatrixAggOp op) {
+    if (op == AGG_COUNT) return static_cast<double>(n);
+    if (!matrix_cpu_use_mt(n)) {
+        switch (op) {
+            case AGG_SUM: { double s = 0.0; for (size_t i = 0; i < n; ++i) s += v[i]; return s; }
+            case AGG_MIN: { double m = std::numeric_limits<double>::infinity();  for (size_t i = 0; i < n; ++i) { const double x = v[i]; if (x < m) m = x; } return m; }
+            case AGG_MAX: { double m = -std::numeric_limits<double>::infinity(); for (size_t i = 0; i < n; ++i) { const double x = v[i]; if (x > m) m = x; } return m; }
+            default:      return static_cast<double>(n);
+        }
+    }
+    const unsigned T = matrix_cpu_mt_threads();
+    const size_t chunk = (n + static_cast<size_t>(T) - 1) / static_cast<size_t>(T);
+    const unsigned parts = static_cast<unsigned>((n + chunk - 1) / chunk);
+    std::vector<double> partials(parts, (op == AGG_MIN) ? std::numeric_limits<double>::infinity()
+                                            : (op == AGG_MAX ? -std::numeric_limits<double>::infinity() : 0.0));
+    std::vector<std::thread> threads;
+    threads.reserve(parts);
+    for (unsigned t = 0; t < parts; ++t) {
+        const size_t begin = static_cast<size_t>(t) * chunk;
+        const size_t end = std::min(n, begin + chunk);
+        threads.emplace_back([&, begin, end, t]() {
+            const double* __restrict p = v + begin;
+            const size_t c = end - begin;
+            switch (op) {
+                case AGG_SUM: { double s = 0.0; for (size_t i = 0; i < c; ++i) s += p[i]; partials[t] = s; break; } // sequential chunk sum
+                case AGG_MIN: { double m = std::numeric_limits<double>::infinity();  for (size_t i = 0; i < c; ++i) { const double x = p[i]; if (x < m) m = x; } partials[t] = m; break; }
+                case AGG_MAX: { double m = -std::numeric_limits<double>::infinity(); for (size_t i = 0; i < c; ++i) { const double x = p[i]; if (x > m) m = x; } partials[t] = m; break; }
+                default:      partials[t] = static_cast<double>(c); break;
+            }
+        });
+    }
+    for (auto& th : threads) th.join();
+    // Ordered merge (deterministic per fixed T). f64 SUM merged left-to-right; not ST-identical (FP non-assoc) — expect epsilon, not bit-exact.
     switch (op) {
-        case AGG_SUM: { double s = 0.0; for (size_t i = 0; i < n; ++i) s += v[i]; return s; }
-        case AGG_MIN: { double m = std::numeric_limits<double>::infinity();  for (size_t i = 0; i < n; ++i) if (v[i] < m) m = v[i]; return m; }
-        case AGG_MAX: { double m = -std::numeric_limits<double>::infinity(); for (size_t i = 0; i < n; ++i) if (v[i] > m) m = v[i]; return m; }
-        case AGG_COUNT:
+        case AGG_SUM: { double s = 0.0; for (unsigned t = 0; t < parts; ++t) s += partials[t]; return s; }
+        case AGG_MIN: { double m = std::numeric_limits<double>::infinity();  for (unsigned t = 0; t < parts; ++t) if (partials[t] < m) m = partials[t]; return m; }
+        case AGG_MAX: { double m = -std::numeric_limits<double>::infinity(); for (unsigned t = 0; t < parts; ++t) if (partials[t] > m) m = partials[t]; return m; }
         default:      return static_cast<double>(n);
     }
 }
 
 // Null-aware double reduce (DM-3j across types): skip rows where nulls[i] != 0. Sentinels match
 // matrix_cpu_reduce_all_f64 (SUM/COUNT 0, MIN +inf, MAX -inf). COUNT returns the non-null count.
-inline double matrix_cpu_reduce_all_f64_nullable(const double* v, size_t n, MatrixAggOp op, const uint8_t* nulls) {
+inline double matrix_cpu_reduce_all_f64_nullable(const double* __restrict v, size_t n, MatrixAggOp op, const uint8_t* __restrict nulls) {
+    if (!nulls) return matrix_cpu_reduce_all_f64(v, n, op);
+    if (!matrix_cpu_use_mt(n)) {
+        switch (op) {
+            case AGG_SUM: { double s = 0.0; for (size_t i = 0; i < n; ++i) if (!nulls[i]) s += v[i]; return s; }
+            case AGG_MIN: { double m = std::numeric_limits<double>::infinity();  for (size_t i = 0; i < n; ++i) { const double x = v[i]; if (!nulls[i] && x < m) m = x; } return m; }
+            case AGG_MAX: { double m = -std::numeric_limits<double>::infinity(); for (size_t i = 0; i < n; ++i) { const double x = v[i]; if (!nulls[i] && x > m) m = x; } return m; }
+            case AGG_COUNT:
+            default:      { double c = 0.0; for (size_t i = 0; i < n; ++i) c += (!nulls[i]) ? 1.0 : 0.0; return c; }
+        }
+    }
+    const unsigned T = matrix_cpu_mt_threads();
+    const size_t chunk = (n + static_cast<size_t>(T) - 1) / static_cast<size_t>(T);
+    const unsigned parts = static_cast<unsigned>((n + chunk - 1) / chunk);
+    std::vector<double> partials(parts, (op == AGG_MIN) ? std::numeric_limits<double>::infinity()
+                                            : (op == AGG_MAX ? -std::numeric_limits<double>::infinity() : 0.0));
+    std::vector<std::thread> threads;
+    threads.reserve(parts);
+    for (unsigned t = 0; t < parts; ++t) {
+        const size_t begin = static_cast<size_t>(t) * chunk;
+        const size_t end = std::min(n, begin + chunk);
+        threads.emplace_back([&, begin, end, t]() {
+            const double* __restrict pv = v + begin;
+            const uint8_t* __restrict pn = nulls + begin;
+            const size_t c = end - begin;
+            switch (op) {
+                case AGG_SUM: { double s = 0.0; for (size_t i = 0; i < c; ++i) if (!pn[i]) s += pv[i]; partials[t] = s; break; }
+                case AGG_MIN: { double m = std::numeric_limits<double>::infinity();  for (size_t i = 0; i < c; ++i) { const double x = pv[i]; if (!pn[i] && x < m) m = x; } partials[t] = m; break; }
+                case AGG_MAX: { double m = -std::numeric_limits<double>::infinity(); for (size_t i = 0; i < c; ++i) { const double x = pv[i]; if (!pn[i] && x > m) m = x; } partials[t] = m; break; }
+                case AGG_COUNT:
+                default: { double cnt = 0.0; for (size_t i = 0; i < c; ++i) cnt += (!pn[i]) ? 1.0 : 0.0; partials[t] = cnt; break; }
+            }
+        });
+    }
+    for (auto& th : threads) th.join();
     switch (op) {
-        case AGG_SUM: { double s = 0.0; for (size_t i = 0; i < n; ++i) if (!nulls || !nulls[i]) s += v[i]; return s; }
-        case AGG_MIN: { double m = std::numeric_limits<double>::infinity();  for (size_t i = 0; i < n; ++i) if ((!nulls || !nulls[i]) && v[i] < m) m = v[i]; return m; }
-        case AGG_MAX: { double m = -std::numeric_limits<double>::infinity(); for (size_t i = 0; i < n; ++i) if ((!nulls || !nulls[i]) && v[i] > m) m = v[i]; return m; }
+        case AGG_SUM: { double s = 0.0; for (unsigned t = 0; t < parts; ++t) s += partials[t]; return s; } // ordered merge
+        case AGG_MIN: { double m = std::numeric_limits<double>::infinity();  for (unsigned t = 0; t < parts; ++t) if (partials[t] < m) m = partials[t]; return m; }
+        case AGG_MAX: { double m = -std::numeric_limits<double>::infinity(); for (unsigned t = 0; t < parts; ++t) if (partials[t] > m) m = partials[t]; return m; }
         case AGG_COUNT:
-        default:      { double c = 0.0; for (size_t i = 0; i < n; ++i) c += (!nulls || !nulls[i]) ? 1.0 : 0.0; return c; }
+        default: { double s = 0.0; for (unsigned t = 0; t < parts; ++t) s += partials[t]; return s; }
     }
 }
 
@@ -295,14 +591,47 @@ inline bool matrix_pred_match_f64(double v, const MatrixPredicateF64& p) {
         default:                 return v >  p.a;
     }
 }
-inline double matrix_cpu_reduce_pred_f64(const double* v, size_t n, const MatrixPredicateF64& p, MatrixAggOp op,
-                                         const uint8_t* nulls = nullptr) {
+inline double matrix_cpu_reduce_pred_f64(const double* __restrict v, size_t n, const MatrixPredicateF64& p, MatrixAggOp op,
+                                         const uint8_t* __restrict nulls = nullptr) {
+    if (!matrix_cpu_use_mt(n)) {
+        switch (op) {
+            case AGG_SUM: { double s = 0.0; for (size_t i = 0; i < n; ++i) if ((!nulls || !nulls[i]) && matrix_pred_match_f64(v[i], p)) s += v[i]; return s; }
+            case AGG_MIN: { double m = std::numeric_limits<double>::infinity();  for (size_t i = 0; i < n; ++i) if ((!nulls || !nulls[i]) && matrix_pred_match_f64(v[i], p) && v[i] < m) m = v[i]; return m; }
+            case AGG_MAX: { double m = -std::numeric_limits<double>::infinity(); for (size_t i = 0; i < n; ++i) if ((!nulls || !nulls[i]) && matrix_pred_match_f64(v[i], p) && v[i] > m) m = v[i]; return m; }
+            case AGG_COUNT:
+            default:      { double c = 0.0; for (size_t i = 0; i < n; ++i) c += ((!nulls || !nulls[i]) && matrix_pred_match_f64(v[i], p)) ? 1.0 : 0.0; return c; }
+        }
+    }
+    const unsigned T = matrix_cpu_mt_threads();
+    const size_t chunk = (n + static_cast<size_t>(T) - 1) / static_cast<size_t>(T);
+    const unsigned parts = static_cast<unsigned>((n + chunk - 1) / chunk);
+    std::vector<double> partials(parts, (op == AGG_MIN) ? std::numeric_limits<double>::infinity()
+                                            : (op == AGG_MAX ? -std::numeric_limits<double>::infinity() : 0.0));
+    std::vector<std::thread> threads;
+    threads.reserve(parts);
+    for (unsigned t = 0; t < parts; ++t) {
+        const size_t begin = static_cast<size_t>(t) * chunk;
+        const size_t end = std::min(n, begin + chunk);
+        threads.emplace_back([&, begin, end, t]() {
+            const double* __restrict pv = v + begin;
+            const uint8_t* __restrict pn = nulls ? (nulls + begin) : nullptr;
+            const size_t c = end - begin;
+            switch (op) {
+                case AGG_SUM: { double s = 0.0; for (size_t i = 0; i < c; ++i) { const double x = pv[i]; if ((!pn || !pn[i]) && matrix_pred_match_f64(x, p)) s += x; } partials[t] = s; break; }
+                case AGG_MIN: { double m = std::numeric_limits<double>::infinity();  for (size_t i = 0; i < c; ++i) { const double x = pv[i]; if ((!pn || !pn[i]) && matrix_pred_match_f64(x, p) && x < m) m = x; } partials[t] = m; break; }
+                case AGG_MAX: { double m = -std::numeric_limits<double>::infinity(); for (size_t i = 0; i < c; ++i) { const double x = pv[i]; if ((!pn || !pn[i]) && matrix_pred_match_f64(x, p) && x > m) m = x; } partials[t] = m; break; }
+                case AGG_COUNT:
+                default: { double cnt = 0.0; for (size_t i = 0; i < c; ++i) { const double x = pv[i]; cnt += ((!pn || !pn[i]) && matrix_pred_match_f64(x, p)) ? 1.0 : 0.0; } partials[t] = cnt; break; }
+            }
+        });
+    }
+    for (auto& th : threads) th.join();
     switch (op) {
-        case AGG_SUM: { double s = 0.0; for (size_t i = 0; i < n; ++i) if ((!nulls || !nulls[i]) && matrix_pred_match_f64(v[i], p)) s += v[i]; return s; }
-        case AGG_MIN: { double m = std::numeric_limits<double>::infinity();  for (size_t i = 0; i < n; ++i) if ((!nulls || !nulls[i]) && matrix_pred_match_f64(v[i], p) && v[i] < m) m = v[i]; return m; }
-        case AGG_MAX: { double m = -std::numeric_limits<double>::infinity(); for (size_t i = 0; i < n; ++i) if ((!nulls || !nulls[i]) && matrix_pred_match_f64(v[i], p) && v[i] > m) m = v[i]; return m; }
+        case AGG_SUM: { double s = 0.0; for (unsigned t = 0; t < parts; ++t) s += partials[t]; return s; } // ordered merge
+        case AGG_MIN: { double m = std::numeric_limits<double>::infinity();  for (unsigned t = 0; t < parts; ++t) if (partials[t] < m) m = partials[t]; return m; }
+        case AGG_MAX: { double m = -std::numeric_limits<double>::infinity(); for (unsigned t = 0; t < parts; ++t) if (partials[t] > m) m = partials[t]; return m; }
         case AGG_COUNT:
-        default:      { double c = 0.0; for (size_t i = 0; i < n; ++i) c += ((!nulls || !nulls[i]) && matrix_pred_match_f64(v[i], p)) ? 1.0 : 0.0; return c; }
+        default: { double s = 0.0; for (unsigned t = 0; t < parts; ++t) s += partials[t]; return s; }
     }
 }
 
@@ -345,23 +674,81 @@ enum class MatrixQueryStatus { OK, ERR_UNKNOWN_COLUMN, ERR_INVALID_GROUP, ERR_TO
 // the op branch is inside the loop because grouped reduction is scatter-bound (random out[k] writes),
 // not branch-bound.
 template <bool Filtered>
-inline void matrix_group_reduce_impl(const uint32_t* keys, const uint32_t* values, size_t n,
+inline void matrix_group_reduce_impl(const uint32_t* __restrict keys, const uint32_t* __restrict values, size_t n,
                                      uint32_t num_groups, MatrixAggOp op, const MatrixPredicate& pred, uint64_t* out,
-                                     const uint8_t* nulls = nullptr) {
+                                     const uint8_t* __restrict nulls = nullptr) {
     const uint64_t init = (op == AGG_MIN) ? UINT64_MAX : 0;
     for (uint32_t g = 0; g < num_groups; ++g) out[g] = init;
-    for (size_t i = 0; i < n; ++i) {
-        if (nulls && nulls[i]) continue;                     // NULL row: excluded from every group aggregate
-        const uint32_t k = keys[i];
-        if (k >= num_groups) continue;                       // out-of-range key: ignored
-        const uint32_t v = values[i];
-        if constexpr (Filtered) { if (!matrix_pred_match(v, pred)) continue; }  // WHERE predicate
+    if (!matrix_cpu_group_use_mt(n, num_groups)) {
+        for (size_t i = 0; i < n; ++i) {
+            if (nulls && nulls[i]) continue;                     // NULL row: excluded from every group aggregate
+            const uint32_t k = keys[i];
+            if (k >= num_groups) continue;                       // out-of-range key: ignored
+            const uint32_t v = values[i];
+            if constexpr (Filtered) { if (!matrix_pred_match(v, pred)) continue; }  // WHERE predicate
+            switch (op) {
+                case AGG_SUM:   out[k] += v; break;
+                case AGG_MIN:   if (v < out[k]) out[k] = v; break;
+                case AGG_MAX:   if (v > out[k]) out[k] = v; break;
+                case AGG_COUNT:
+                default:        out[k] += 1; break;
+            }
+        }
+        return;
+    }
+    // MT: per-thread partial out buffers (deterministic contiguous chunks), then ordered merge.
+    const unsigned T = matrix_cpu_mt_threads();
+    const size_t chunk = (n + static_cast<size_t>(T) - 1) / static_cast<size_t>(T);
+    const unsigned parts = static_cast<unsigned>((n + chunk - 1) / chunk);
+    std::vector<std::vector<uint64_t>> partials(parts, std::vector<uint64_t>(num_groups, init));
+    std::vector<std::thread> threads;
+    threads.reserve(parts);
+    try {
+        for (unsigned t = 0; t < parts; ++t) {
+            const size_t begin = static_cast<size_t>(t) * chunk;
+            const size_t end = std::min(n, begin + chunk);
+            threads.emplace_back([&, begin, end, t]() {
+                uint64_t* __restrict lo = partials[t].data();
+                const uint32_t* __restrict pk = keys + begin;
+                const uint32_t* __restrict pv = values + begin;
+                const uint8_t* __restrict pn = nulls ? (nulls + begin) : nullptr;
+                const size_t c = end - begin;
+                for (size_t i = 0; i < c; ++i) {
+                    if (pn && pn[i]) continue;
+                    const uint32_t k = pk[i];
+                    if (k >= num_groups) continue;
+                    const uint32_t v = pv[i];
+                    if constexpr (Filtered) { if (!matrix_pred_match(v, pred)) continue; }
+                    switch (op) {
+                        case AGG_SUM:   lo[k] += v; break;
+                        case AGG_MIN:   if (v < lo[k]) lo[k] = v; break;
+                        case AGG_MAX:   if (v > lo[k]) lo[k] = v; break;
+                        case AGG_COUNT:
+                        default:        lo[k] += 1; break;
+                    }
+                }
+            });
+        }
+    } catch (...) {
+        for (auto& th : threads) th.join();
+        throw;
+    }
+    for (auto& th : threads) th.join();
+    // Ordered merge (deterministic): combine partials in thread-index order.
+    for (unsigned t = 0; t < parts; ++t) {
+        const uint64_t* __restrict po = partials[t].data();
         switch (op) {
-            case AGG_SUM:   out[k] += v; break;
-            case AGG_MIN:   if (v < out[k]) out[k] = v; break;
-            case AGG_MAX:   if (v > out[k]) out[k] = v; break;
+            case AGG_SUM:
             case AGG_COUNT:
-            default:        out[k] += 1; break;
+                for (uint32_t g = 0; g < num_groups; ++g) out[g] += po[g];
+                break;
+            case AGG_MIN:
+                for (uint32_t g = 0; g < num_groups; ++g) { const uint64_t v = po[g]; if (v < out[g]) out[g] = v; }
+                break;
+            case AGG_MAX:
+            default:
+                for (uint32_t g = 0; g < num_groups; ++g) { const uint64_t v = po[g]; if (v > out[g]) out[g] = v; }
+                break;
         }
     }
 }
@@ -386,23 +773,79 @@ inline void matrix_cpu_group_reduce_pred(const uint32_t* keys, const uint32_t* v
 // sentinels: COUNT/SUM 0, MIN INT64_MAX, MAX INT64_MIN. NOTE: MAX inits to INT64_MIN (not 0) because
 // int64 values may be negative. Filtered applies the int64 predicate.
 template <bool Filtered>
-inline void matrix_group_reduce_i64_impl(const uint32_t* keys, const int64_t* values, size_t n,
+inline void matrix_group_reduce_i64_impl(const uint32_t* __restrict keys, const int64_t* __restrict values, size_t n,
                                          uint32_t num_groups, MatrixAggOp op, const MatrixPredicateI64& pred, int64_t* out,
-                                         const uint8_t* nulls = nullptr) {
-    for (uint32_t g = 0; g < num_groups; ++g)
-        out[g] = (op == AGG_MIN) ? INT64_MAX : (op == AGG_MAX ? INT64_MIN : 0);
-    for (size_t i = 0; i < n; ++i) {
-        if (nulls && nulls[i]) continue;                     // NULL row: excluded
-        const uint32_t k = keys[i];
-        if (k >= num_groups) continue;
-        const int64_t v = values[i];
-        if constexpr (Filtered) { if (!matrix_pred_match_i64(v, pred)) continue; }
+                                         const uint8_t* __restrict nulls = nullptr) {
+    const int64_t init = (op == AGG_MIN) ? INT64_MAX : (op == AGG_MAX ? INT64_MIN : 0);
+    for (uint32_t g = 0; g < num_groups; ++g) out[g] = init;
+    if (!matrix_cpu_group_use_mt(n, num_groups)) {
+        for (size_t i = 0; i < n; ++i) {
+            if (nulls && nulls[i]) continue;                     // NULL row: excluded
+            const uint32_t k = keys[i];
+            if (k >= num_groups) continue;
+            const int64_t v = values[i];
+            if constexpr (Filtered) { if (!matrix_pred_match_i64(v, pred)) continue; }
+            switch (op) {
+                case AGG_SUM:   out[k] += v; break;
+                case AGG_MIN:   if (v < out[k]) out[k] = v; break;
+                case AGG_MAX:   if (v > out[k]) out[k] = v; break;
+                case AGG_COUNT:
+                default:        out[k] += 1; break;
+            }
+        }
+        return;
+    }
+    const unsigned T = matrix_cpu_mt_threads();
+    const size_t chunk = (n + static_cast<size_t>(T) - 1) / static_cast<size_t>(T);
+    const unsigned parts = static_cast<unsigned>((n + chunk - 1) / chunk);
+    std::vector<std::vector<int64_t>> partials(parts, std::vector<int64_t>(num_groups, init));
+    std::vector<std::thread> threads;
+    threads.reserve(parts);
+    try {
+        for (unsigned t = 0; t < parts; ++t) {
+            const size_t begin = static_cast<size_t>(t) * chunk;
+            const size_t end = std::min(n, begin + chunk);
+            threads.emplace_back([&, begin, end, t]() {
+                int64_t* __restrict lo = partials[t].data();
+                const uint32_t* __restrict pk = keys + begin;
+                const int64_t* __restrict pv = values + begin;
+                const uint8_t* __restrict pn = nulls ? (nulls + begin) : nullptr;
+                const size_t c = end - begin;
+                for (size_t i = 0; i < c; ++i) {
+                    if (pn && pn[i]) continue;
+                    const uint32_t k = pk[i];
+                    if (k >= num_groups) continue;
+                    const int64_t v = pv[i];
+                    if constexpr (Filtered) { if (!matrix_pred_match_i64(v, pred)) continue; }
+                    switch (op) {
+                        case AGG_SUM:   lo[k] += v; break;
+                        case AGG_MIN:   if (v < lo[k]) lo[k] = v; break;
+                        case AGG_MAX:   if (v > lo[k]) lo[k] = v; break;
+                        case AGG_COUNT:
+                        default:        lo[k] += 1; break;
+                    }
+                }
+            });
+        }
+    } catch (...) {
+        for (auto& th : threads) th.join();
+        throw;
+    }
+    for (auto& th : threads) th.join();
+    for (unsigned t = 0; t < parts; ++t) {
+        const int64_t* __restrict po = partials[t].data();
         switch (op) {
-            case AGG_SUM:   out[k] += v; break;
-            case AGG_MIN:   if (v < out[k]) out[k] = v; break;
-            case AGG_MAX:   if (v > out[k]) out[k] = v; break;
+            case AGG_SUM:
             case AGG_COUNT:
-            default:        out[k] += 1; break;
+                for (uint32_t g = 0; g < num_groups; ++g) out[g] += po[g];
+                break;
+            case AGG_MIN:
+                for (uint32_t g = 0; g < num_groups; ++g) { const int64_t v = po[g]; if (v < out[g]) out[g] = v; }
+                break;
+            case AGG_MAX:
+            default:
+                for (uint32_t g = 0; g < num_groups; ++g) { const int64_t v = po[g]; if (v > out[g]) out[g] = v; }
+                break;
         }
     }
 }
@@ -420,24 +863,81 @@ inline void matrix_cpu_group_reduce_i64_pred(const uint32_t* keys, const int64_t
 // accumulators; empty-group sentinels COUNT/SUM 0.0, MIN +inf, MAX -inf (MAX inits -inf so a negative
 // group yields the right max). Filtered applies the double predicate.
 template <bool Filtered>
-inline void matrix_group_reduce_f64_impl(const uint32_t* keys, const double* values, size_t n,
+inline void matrix_group_reduce_f64_impl(const uint32_t* __restrict keys, const double* __restrict values, size_t n,
                                          uint32_t num_groups, MatrixAggOp op, const MatrixPredicateF64& pred, double* out,
-                                         const uint8_t* nulls = nullptr) {
-    for (uint32_t g = 0; g < num_groups; ++g)
-        out[g] = (op == AGG_MIN) ? std::numeric_limits<double>::infinity()
-               : (op == AGG_MAX ? -std::numeric_limits<double>::infinity() : 0.0);
-    for (size_t i = 0; i < n; ++i) {
-        if (nulls && nulls[i]) continue;                     // NULL row: excluded
-        const uint32_t k = keys[i];
-        if (k >= num_groups) continue;
-        const double v = values[i];
-        if constexpr (Filtered) { if (!matrix_pred_match_f64(v, pred)) continue; }
+                                         const uint8_t* __restrict nulls = nullptr) {
+    const double init = (op == AGG_MIN) ? std::numeric_limits<double>::infinity()
+                      : (op == AGG_MAX ? -std::numeric_limits<double>::infinity() : 0.0);
+    for (uint32_t g = 0; g < num_groups; ++g) out[g] = init;
+    if (!matrix_cpu_group_use_mt(n, num_groups)) {
+        for (size_t i = 0; i < n; ++i) {
+            if (nulls && nulls[i]) continue;                     // NULL row: excluded
+            const uint32_t k = keys[i];
+            if (k >= num_groups) continue;
+            const double v = values[i];
+            if constexpr (Filtered) { if (!matrix_pred_match_f64(v, pred)) continue; }
+            switch (op) {
+                case AGG_SUM:   out[k] += v; break;
+                case AGG_MIN:   if (v < out[k]) out[k] = v; break;
+                case AGG_MAX:   if (v > out[k]) out[k] = v; break;
+                case AGG_COUNT:
+                default:        out[k] += 1.0; break;
+            }
+        }
+        return;
+    }
+    const unsigned T = matrix_cpu_mt_threads();
+    const size_t chunk = (n + static_cast<size_t>(T) - 1) / static_cast<size_t>(T);
+    const unsigned parts = static_cast<unsigned>((n + chunk - 1) / chunk);
+    std::vector<std::vector<double>> partials(parts, std::vector<double>(num_groups, init));
+    std::vector<std::thread> threads;
+    threads.reserve(parts);
+    try {
+        for (unsigned t = 0; t < parts; ++t) {
+            const size_t begin = static_cast<size_t>(t) * chunk;
+            const size_t end = std::min(n, begin + chunk);
+            threads.emplace_back([&, begin, end, t]() {
+                double* __restrict lo = partials[t].data();
+                const uint32_t* __restrict pk = keys + begin;
+                const double* __restrict pv = values + begin;
+                const uint8_t* __restrict pn = nulls ? (nulls + begin) : nullptr;
+                const size_t c = end - begin;
+                for (size_t i = 0; i < c; ++i) {
+                    if (pn && pn[i]) continue;
+                    const uint32_t k = pk[i];
+                    if (k >= num_groups) continue;
+                    const double v = pv[i];
+                    if constexpr (Filtered) { if (!matrix_pred_match_f64(v, pred)) continue; }
+                    switch (op) {
+                        case AGG_SUM:   lo[k] += v; break;
+                        case AGG_MIN:   if (v < lo[k]) lo[k] = v; break;
+                        case AGG_MAX:   if (v > lo[k]) lo[k] = v; break;
+                        case AGG_COUNT:
+                        default:        lo[k] += 1.0; break;
+                    }
+                }
+            });
+        }
+    } catch (...) {
+        for (auto& th : threads) th.join();
+        throw;
+    }
+    for (auto& th : threads) th.join();
+    // Ordered merge (deterministic per fixed T). f64 SUM merged left-to-right per group; not ST-identical (FP non-assoc) — expect epsilon, not bit-exact.
+    for (unsigned t = 0; t < parts; ++t) {
+        const double* __restrict po = partials[t].data();
         switch (op) {
-            case AGG_SUM:   out[k] += v; break;
-            case AGG_MIN:   if (v < out[k]) out[k] = v; break;
-            case AGG_MAX:   if (v > out[k]) out[k] = v; break;
+            case AGG_SUM:
             case AGG_COUNT:
-            default:        out[k] += 1.0; break;
+                for (uint32_t g = 0; g < num_groups; ++g) out[g] += po[g];
+                break;
+            case AGG_MIN:
+                for (uint32_t g = 0; g < num_groups; ++g) { const double v = po[g]; if (v < out[g]) out[g] = v; }
+                break;
+            case AGG_MAX:
+            default:
+                for (uint32_t g = 0; g < num_groups; ++g) { const double v = po[g]; if (v > out[g]) out[g] = v; }
+                break;
         }
     }
 }

@@ -28,11 +28,12 @@ public:
     double host_scan_us(size_t bytes) const {
         return static_cast<double>(bytes) / CPU_SCAN_BPus;
     }
-    double device_scan_us(size_t bytes) const {
-        // Transfer is amortized to 0 today (a column is placed once and scanned many).
-        // Both branches are 0.0 ON PURPOSE: this is the seam where the discrete one-time
-        // transfer term will go; UNIFIED stays 0. Deliberately inert until calibrated.
-        const double transfer = mm_.is_unified() ? 0.0 : 0.0;
+    double device_scan_us(size_t bytes, bool is_resident_on_device = true) const {
+        // Transfer is 0 when resident (column already on device) or on unified memory (zero-copy).
+        // When not resident on a discrete GPU, charge a one-time PCIe H2D transfer.
+        const double transfer = (!is_resident_on_device && !mm_.is_unified())
+                                    ? (static_cast<double>(bytes) / PCIE_H2D_BPus)
+                                    : 0.0;
         return LAUNCH_US + transfer + static_cast<double>(bytes) / GPU_SCAN_BPus;
     }
 
@@ -59,9 +60,10 @@ public:
 
 private:
     // --- measured constants (bytes per microsecond) — CALIBRATION TARGETS ---
-    static constexpr double CPU_SCAN_BPus = 10'000.0;   // ~10 GB/s  (measured)
-    static constexpr double GPU_SCAN_BPus = 240'000.0;  // ~240 GB/s (measured at 64 MB)
-    static constexpr double LAUNCH_US     = 30.0;       // per-scan GPU launch floor (measured)
+    static constexpr double CPU_SCAN_BPus  = 10'000.0;   // ~10 GB/s   (measured)
+    static constexpr double GPU_SCAN_BPus  = 240'000.0;  // ~240 GB/s  (measured at 64 MB)
+    static constexpr double LAUNCH_US      = 30.0;       // per-scan GPU launch floor (measured)
+    static constexpr double PCIE_H2D_BPus  = 12'000.0;   // ~12 GB/s   PCIe H2D (calibration target)
 
     MemoryModel mm_;
     bool gpu_available_;

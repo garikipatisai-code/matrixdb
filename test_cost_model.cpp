@@ -83,6 +83,38 @@ int main() {
     router.route_scan(ssmall, small_id);
     assert(cpu_eng.scan_calls == 1 && "small scan must hit CPU");
 
+    // --- M2: resident vs non-resident device scan cost ---
+    {
+        CostModel cmr(discrete);
+        const size_t bytes = 64u * 1024 * 1024; // 64 MB
+        const double res = cmr.device_scan_us(bytes, true);
+        const double res_default = cmr.device_scan_us(bytes); // back-compat default (resident)
+        assert(res == res_default && "default is resident (back-compat)");
+        const double nonres = cmr.device_scan_us(bytes, false);
+        assert(nonres > res && "non-resident must include PCIe H2D transfer");
+        const double delta = nonres - res;
+        const double expected_pcie = static_cast<double>(bytes) / 12000.0; // 12 GB/s = 12000 B/us
+        const double err = delta > expected_pcie ? (delta - expected_pcie) : (expected_pcie - delta);
+        assert(err < 1.0 && "PCIe delta must be bytes/12000 (12 GB/s)");
+        // monotonic in bytes for both modes
+        bool mono_res = true, mono_nonres = true;
+        double prev_r = 0.0, prev_n = 0.0;
+        for (size_t b = 256; b <= (1u << 27); b *= 2) {
+            const double r = cmr.device_scan_us(b, true);
+            const double n = cmr.device_scan_us(b, false);
+            if (b > 256) {
+                if (r < prev_r) mono_res = false;
+                if (n < prev_n) mono_nonres = false;
+            }
+            prev_r = r; prev_n = n;
+        }
+        assert(mono_res && "resident device_scan_us must be monotonic in bytes");
+        assert(mono_nonres && "non-resident device_scan_us must be monotonic in bytes");
+        // non-resident 64MB should be meaningfully slower (PCIe dominates over scan)
+        assert(nonres > res * 2.0 && "64MB non-resident should be meaningfully slower (PCIe dominates)");
+        std::printf("PASS: resident/non-resident cost model\n");
+    }
+
     // --- Tier-aware cost: scan time per tier, and migration cost ---
     {
         CostModel tcm(discrete);

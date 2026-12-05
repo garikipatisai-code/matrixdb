@@ -202,7 +202,8 @@ inline std::vector<uint8_t> serve_core(CPUMockEngine& eng, const AccessPolicy& p
         case ReqKind::GET:   authorized = policy.can_read(principal);  break;
         case ReqKind::PUT:   authorized = policy.can_write(principal); break;
         case ReqKind::QUERY: authorized = policy.can_query(principal, req.query.value_col)
-                                 && (!req.query.grouped || policy.can_query(principal, req.query.key_col)); break;
+                                 && (!req.query.grouped || policy.can_query(principal, req.query.key_col))
+                                 && (req.query.filter_col == 0 || req.query.filter_col == req.query.value_col || policy.can_query(principal, req.query.filter_col)); break;
         case ReqKind::HEALTH: authorized = true; break;   // operational status (no data) — always probeable
         case ReqKind::STATS:  authorized = true; break;   // operational metrics (no row data) — always readable
     }
