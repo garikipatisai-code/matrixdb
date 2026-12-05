@@ -1,0 +1,7 @@
+{
+  "plan": "docs/plans/m11-wal.md",
+  "plan_sha256": "5695ad71dd3388fe3560e8f4de14b099b81ec9cfe1ba08150f882ee5ecea0c8e",
+  "tasks": [
+    {"task": "T1-wal", "verify": "/tmp/t1wal PASS 5000/27/checkpoint", "exit": 0, "at": "2026-12-05T20:44:26Z"}
+  ]
+}
