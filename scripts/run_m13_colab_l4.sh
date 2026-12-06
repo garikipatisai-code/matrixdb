@@ -110,14 +110,16 @@ nvcc -O3 -std=c++17 -arch="sm_${SM}" -DMATRIX_USE_CUDA -Xcompiler -fPIC,-pthread
 export MATRIXDB_LIB="$PWD/libmatrixdb_embedded.so"
 echo "built ${MATRIXDB_LIB}"
 
-# Python venv (reuse if present); fallback to system python3 if ensurepip is broken.
+# Python venv (reuse if present+working pip); fallback to system python3 if ensurepip is broken.
 VDIR="/tmp/opencode/m13/venv"
 VENV_OK=1
 PIPFLAGS=""
-if [[ -x "${VDIR}/bin/python" ]]; then
+if [[ -x "${VDIR}/bin/python" ]] && "${VDIR}/bin/python" -m pip --version >/dev/null 2>&1; then
   echo "Reusing venv ${VDIR}"
   PYBIN="${VDIR}/bin/python"
 else
+  # Stale/broken venv (e.g. missing pip/broken ensurepip) — remove and recreate. Fixed path only.
+  rm -rf "${VDIR}"
   echo "Creating venv ${VDIR}"
   if python3 -m venv "${VDIR}" 2>/dev/null; then
     PYBIN="${VDIR}/bin/python"
