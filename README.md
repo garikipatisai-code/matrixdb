@@ -103,6 +103,19 @@ print(c.aggregate("docs", "price", op="sum", group_by="tenant"))
 
 Run: `pip install -e ./python` then `matrixdbd 8080 --http --wal ./wal`.
 
+## M13 final 1M head-to-head (P2200, 2026-12-05)
+
+Final 1M (N=1,000,000 dim=128 K=10 muts=1000, fp16, threads=12, WAL=True, sel 0.1028, 2 warmups, median/p99 x10; P2200 CC6.1, git=b36e52b, duckdb=2.0.1, qdrant_client=1.20.0, bin sha b6c8174ca094c25c). Post-M12 E2E (§17).
+
+| Workload | MatrixDB med/p99 (ms) | Qdrant med/p99 (ms) | DuckDB med/p99 (ms) | Recall / Parity |
+|---|---:|---:|---:|---:|
+| P1 mutations (1k, client API) | 506.368 / 521.078 | 12.053 / 13.440 | 595.220 / 623.400 | — |
+| P2 AND top-K (sel 0.1028) | 5.971 / 7.669 | 20795.321 / 21710.505 | 60.501 / 67.961 | recall 1.00 / 1.00 / 1.00 |
+| P3 GROUP BY (unfiltered) | 1.411 / 2.224 | N/A | 4.732 / 5.688 (filt 4.861 / 5.829) | parity True |
+
+Repro: `bash scripts/run_m13_colab_l4.sh`
+Caveat: Qdrant in-process `:memory:` (+payload indexes/DOT/default HNSW, 17-21s filtered scan) = honest local-mode cost; P1 is client-API cost (MDB 2xHTTP/row, Qdrant in-process, DuckDB 1 txn) — not an engine win; DuckDB brute-force (no vector index); MDB wall reported (handicaps MDB); P3 MDB unfiltered only (M12 limit) vs DuckDB filt+unfilt, Qdrant N/A; fp16, recall 1.00 exact.
+
 ## 3-GPU scaling (T4 + L4 verified)
 
 Cross-GPU reproduction of the M7 DuckDB head-to-head and the M8 hybrid vector top-K, via the

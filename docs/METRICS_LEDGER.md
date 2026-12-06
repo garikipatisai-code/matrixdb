@@ -201,3 +201,31 @@ b1c7dd7, 387853d, 52cdfd7, 3bcb057, 690da12, 004a18d, f25abde, 0d0ff2a, ed600ae,
 - k≤32.
 - Security probe outcome: SEC_OK F1/F2/F6 (F1 overflow + F2 traversal + F5 reload + F6 quant FIXED, probe-verified).
 - torn-tail repair + catalog persistence queued.
+
+---
+
+## M13-KILLSHOT-1M — Final 1M head-to-head (GPU-verified, Quadro P2200 CC6.1)
+
+- **Config:** exit 0, git=b36e52b, duckdb=2.0.1 qdrant_client=1.20.0 quant=fp16 threads=12 WAL=True, selectivity 0.1028 (102792/1000000), 2 warmups, median/p99 x10, N=1000000 dim=128 K=10 muts=1000.
+- **Provenance:** bin sha b6c8174ca094c25c, threads=12, WAL on, tenant dict ['globex','acme'], top2_pre=[5,956147].
+
+| Workload | Metric | MatrixDB | Qdrant | DuckDB |
+|---|---|---:|---:|---:|
+| P1 mutations (1k, write, client API) | med / p99 ms | 506.368 / 521.078 | 12.053 / 13.440 | 595.220 / 623.400 |
+| P2 AND top-K (sel 0.1028) | med / p99 ms (recall) | 5.971 / 7.669 (1.00) | 20795.321 / 21710.505 (1.00) | 60.501 / 67.961 (1.00) |
+| P3 GROUP BY (unfiltered) | med / p99 ms | 1.411 / 2.224 | N/A | 4.732 / 5.688 |
+| P3 GROUP BY (filtered, DuckDB only) | med / p99 ms | N/A (M12 where==agg-col limit) | N/A | 4.861 / 5.829 |
+| Parity | — | True | — | True (all) |
+
+**Caveats:**
+- Qdrant in-process `:memory:` (transport favors Qdrant) + payload indexes created (KEYWORD/KEYWORD/INTEGER) + DOT + default HNSW + 17-21s filtered scan = honest local-mode cost.
+- P1 = client API cost (transports differ: MDB 2xHTTP/row, Qdrant 1 in-process call/row, DuckDB 1 txn) — do NOT headline as engine win.
+- DuckDB = brute-force scan, no vector index.
+- MatrixDB gpu_ms internal vs HTTP wall — table reports wall (client-observed, handicaps MDB).
+- P3 asymmetry: MDB unfiltered only (M12 where==agg-col limit) vs DuckDB filtered+unfiltered rows; Qdrant GROUP BY N/A (not zero).
+- fp16 quant disclosed, recall 1.00 exact.
+- nproc=12, P2200 CC6.1.
+- S1/S2 micro: WAL GROUP 2.43M / SYNC 1.40M ops/s, replay 22.5ms (tmpfs caveat, M11 rig).
+- SMOKE (100k, exit 0): recall 1.00x3, P3 parity True, SMOKE_OK.
+- Critics: fairness PASS-with-debt (no strawman; disclosures applied); security PASS-with-debt (D1 mkdtemp outdir + sha print; D2 pinned checkout/pins; no traced remote path).
+- Commits: prior b36e52b; this step pending.

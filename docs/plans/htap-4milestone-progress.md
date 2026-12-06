@@ -54,3 +54,14 @@
 - Regressions: C++/CUDA suites re-run in M12 gate (no numbers claimed).
 - M13 QUEUED (industry head-to-head). L4 10M still queued-blocked (colab-mcp absent); sub-5 ms claim UNVERIFIED; no L4 numbers invented.
 - Canonical: docs/METRICS_LEDGER.md §M12-HTTP-E2E; FINDINGS.md §17. No code changes in this docs append. No commit (separate step).
+
+## M13 Final 1M Head-to-Head (2026-12-05, docs append) — VERIFIED (P2200)
+
+- M13 VERIFIED (P2200 CC6.1 sm_61, full 1M): exit 0, git=b36e52b, duckdb=2.0.1 qdrant_client=1.20.0, quant=fp16, threads=12, WAL=True, sel 0.1028 (102792/1000000), 2 warmups, median/p99 x10, N=1000000 dim=128 K=10 muts=1000; bin sha b6c8174ca094c25c; tenant dict ['globex','acme']; top2_pre=[5,956147].
+- P1 mutations (1k, client API): MatrixDB 506.368/521.078 ms; Qdrant 12.053/13.440 ms; DuckDB 595.220/623.400 ms.
+- P2 AND top-K (sel 0.1028): MatrixDB 5.971/7.669 ms recall 1.00; Qdrant 20795.321/21710.505 ms recall 1.00; DuckDB 60.501/67.961 ms recall 1.00.
+- P3 GROUP BY (unfiltered): MatrixDB 1.411/2.224 ms; Qdrant N/A; DuckDB filtered 4.861/5.829 ms, unfiltered 4.732/5.688 ms. Parity all True.
+- SMOKE (100k, exit 0): recall 1.00x3, P3 parity True, SMOKE_OK.
+- Critics: fairness PASS-with-debt (no strawman; disclosures applied); security PASS-with-debt (D1 mkdtemp outdir + sha print; D2 pinned checkout/pins; no traced remote path).
+- Brain/status: M13 VERIFIED (P2200 full 1M). M12/M11/M10.1 locked. Colab: L4 script ready (`scripts/run_m13_colab_l4.sh`), L4 run queued (not executed here).
+- Canonical: docs/METRICS_LEDGER.md §M13-KILLSHOT-1M; FINDINGS.md §18; README M13 section. No code changes. No commit (separate step).

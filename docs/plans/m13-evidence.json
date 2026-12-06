@@ -1,0 +1,24 @@
+{
+  "plan": "docs/plans/m13-killshot.md",
+  "plan_sha256": "313a6a5a020958be8876b0afbe4c98eeabac8b3ccd6afc81ceff03dbf0f20a70",
+  "tasks": [
+    {
+      "id": "T1",
+      "name": "smoke",
+      "verify": "smoke exit 0",
+      "status": "pass"
+    },
+    {
+      "id": "T2",
+      "name": "full 1M",
+      "verify": "--rows 1000000 exit 0",
+      "status": "pass"
+    },
+    {
+      "id": "T3",
+      "name": "script syntax+help",
+      "verify": "--help exit 0",
+      "status": "pass"
+    }
+  ]
+}
