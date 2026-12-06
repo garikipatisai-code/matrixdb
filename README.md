@@ -168,6 +168,26 @@ NVIDIA L4, 23034 MiB, compute 8.9; nvcc 13.0 (V13.0.88); nproc 12; 52 GiB RAM. R
 
 Caveats: L4 HBM peak ≈300 GB/s — resident-equivalent >peak comes from ~90% predicate rejection before vector load (both numbers shown). P1 is client-API cost (embedded per-mutation loop vs HTTP single GROUP_COMMIT batch vs Qdrant in-process vs DuckDB 1 txn) — not an engine race. Qdrant local `:memory:` (+payload-index no-op and >20k-point warnings; 19.4 s scan = honest local cost). DuckDB brute-force `array_dot_product`, no index. P3 MDB unfiltered-only (M12 where==agg-col). Jittered tiles are distribution-faithful, not identical. No L4 10M Qdrant (out of scope).
 
+## v1.0 — Production Core (M15, 2026-12-06)
+
+Durable, restartable server core: state survives `SIGKILL` and reloads from snapshots with `--data-dir` alone; WAL is bounded; live insert/delete persist across restart; filtered `GROUP BY` and quantized cosine search are exact and scaled-parity checked; bearer-token auth gates HTTP.
+
+```sh
+matrixdbd 8080 --http --data-dir ./data --wal ./wal --api-key SECRET
+```
+
+**Features**
+- **Durable snapshots + reload** — atomic `meta.json` / `vec_v.f32` / `dict_tenant.u32` / `meta_price.bin`; auto-reload on restart (`--data-dir` only).
+- **Bounded WAL** — checkpoint/truncate; 0 B observed at all probe boundaries.
+- **Insert / delete** — tombstone-based; deletions and inserted rows survive `SIGKILL` (`ids_after_restart=[12,46,86,0,62]`).
+- **Filtered `GROUP BY` + scalar exact** — e.g. `g0=3600 g1=3675`.
+- **Cosine search** — FP16/INT8 quantized with scaled-dot parity (`scaled_same=True`); exact recall verified (FP16 recall 1.00, INT8 recall 1.00).
+- **Bearer auth** — `Authorization: Bearer SECRET`; wrong/missing token → 401, `/health` exempt, open when no key set.
+
+Verified: `tests/test_m15_v1_prod.py` PASS (`M15_PROD_OK` exit 0; CASE1–CASE5 incl zero-reload SIGKILL restart and auth). Commits 2ec249c (Step1), e5df18e (Step2); Step3 test pending commit. Canonical numbers: `docs/METRICS_LEDGER.md` §M15-PROD-V1.
+
+Caveats: persistence serialization uses `migrate_to(HOST)` (snapshot path only; query-path `cold_borrows` stays 0); insert is O(N) column rebuild (v1); tombstone mask device buffer allocated per query when deletions exist; WAL bound probe truncates immediately after snapshot (proves bound + crash parity, not WAL-only durability); i64/f64 column WAL replay limitation noted.
+
 ## 3-GPU scaling (T4 + L4 verified)
 
 Cross-GPU reproduction of the M7 DuckDB head-to-head and the M8 hybrid vector top-K, via the

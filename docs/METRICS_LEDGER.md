@@ -292,3 +292,31 @@ b1c7dd7, 387853d, 52cdfd7, 3bcb057, 690da12, 004a18d, f25abde, 0d0ff2a, ed600ae,
 - Real SIFT provenance + tiling documented; jitter makes tiles non-identical but distribution-faithful.
 - No L4 10M Qdrant (out of scope).
 - fp16/int8 quant disclosed; nproc=12.
+
+---
+
+## M15-PROD-V1 — Production v1.0 Core (verified, docs append)
+
+- **Features shipped:** durable snapshots (`--data-dir`) + auto-reload on restart; bounded WAL (checkpoint/truncate); live insert/delete (tombstones, survive SIGKILL); filtered `GROUP BY` + scalar exact; quantized (FP16/INT8) cosine search with scaled-dot parity; bearer-token auth (health exempt). Commits 2ec249c (Step1), e5df18e (Step2); Step3 (`tests/test_m15_v1_prod.py`) pending commit.
+- **Probe table (quoted from verified runs):**
+
+| Probe | Result |
+|---|---|
+| Step1 snapshot+restart (SIGKILL, `--data-dir` only) | snapshot files atomically (meta.json/vec_v.f32/dict_tenant.u32/meta_price.bin) sizes verified; sum 9900→10672; S1 9900, S2 10672, search ids [0,2,4,6,8] |
+| Step1 WAL bound | 0 B observed at all boundaries; restart parity 59900 across 50 upserts |
+| M15B delete survives SIGKILL | M15B_OK A=12 priceA=12 S1=9900 S2=9888 S3=9888 |
+| M15C insert/delete | M15C_OK A=12 ids_after_restart=[12,46,86,0,62] (insert row 200 top1, delete restores) |
+| M15D1 filtered GROUP BY | M15D1_OK g0=3600 g1=3675 (filtered GROUP BY + scalar exact) |
+| M15E quantized cosine | M15E_OK FP16/INT8 top1=399 recall=5 scaled_same=True |
+| M15F auth | M15F_OK 6/6 (401 no/wrong bearer, 200 valid, health exempt, open default) |
+| Step3 production test | tests/test_m15_v1_prod.py PASS: CASE1_OK A=54 S=25524; CASE2_OK g0=6000 g1=6125; CASE3_OK FP16 top1=236 recall=1.00; CASE3_OK INT8 top1=336 recall=1.00; CASE4_OK (zero-reload restart after SIGKILL); CASE5_OK (auth/security); M15_PROD_OK exit 0 |
+
+- **Restart/auth evidence:** SIGKILL restart with `--data-dir` only reconstructs state from snapshots (sum 9900→10672, search ids [0,2,4,6,8]); Step3 CASE4_OK zero-reload restart after SIGKILL; auth 6/6 (401 no/wrong bearer, 200 valid, `/health` exempt, open-when-no-key default). WAL bounded probe: 0 B observed at all boundaries, restart parity 59900 across 50 upserts.
+- **Test fixes discovered:** dot-MIPS nudge must be q-aligned; restart test must stop prior daemon (SO_REUSEADDR without REUSEPORT).
+- **Caveats (explicit):**
+  - WAL bounded probe truncated immediately after snapshot — proves bound + crash parity, **not** WAL-only durability.
+  - Persistence serialization uses `migrate_to(HOST)` (snapshot path, not query path; `cold_borrows` on queries stays 0).
+  - Insert is O(N) column rebuild (v1, documented).
+  - Tombstone mask device buffer per query when deletions exist.
+  - Auth: `/health` exempt.
+  - i64/f64 column WAL replay limitation noted.
