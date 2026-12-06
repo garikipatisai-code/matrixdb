@@ -14,6 +14,10 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>       // TCP_NODELAY
 #include <unistd.h>
+#include <sys/stat.h>          // M15: mkdir for persistence roots
+#include <fcntl.h>             // M15: open/O_DIRECTORY for atomic writes
+#include <dirent.h>            // M15: (best-effort directory handling)
+#include <cerrno>              // M15: errno/EEXIST
 #include <thread>
 #include <mutex>
 #include <atomic>
@@ -388,7 +392,13 @@ public:
     // M12 T1b: directory the per-table WALs live in (empty -> no WAL, compactor still on-demand).
     void set_wal_dir(std::string dir) { wal_dir_ = std::move(dir); }
 
+    // M15 Step-1a: root directory for per-table column snapshots (empty -> no persistence).
+    std::string data_dir_;
+    void set_data_dir(std::string d) { data_dir_ = std::move(d); }
+
     bool start(uint16_t port) {
+        // M15 Step-2: rehydrate persisted tables from --data-dir before serving.
+        if (!data_dir_.empty()) load_all_tables();
         const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
         if (fd < 0) return false;
         int one = 1;
@@ -412,6 +422,14 @@ public:
         // B8: workers are detached; stop() closes the listen fd and lets in-flight
         // detached workers drain on their own (no join over a removed vector).
         if (listen_fd_ >= 0) { ::close(listen_fd_); listen_fd_ = -1; }
+        // M15 Step-1a: flush every resident table to data_dir_ (best-effort, no reload yet).
+        if (!data_dir_.empty()) {
+            std::lock_guard<std::mutex> lk(tables_mu_);
+            for (auto& kv : tables_) {
+                std::lock_guard<std::mutex> tlk(kv.second->mu);
+                persist_table_locked(*kv.second, kv.first);
+            }
+        }
     }
 
     bool running() const { return running_.load(std::memory_order_acquire); }
@@ -805,6 +823,7 @@ private:
                 ++nmeta;
             }
         }
+        persist_table_locked(*table, name);
         status = 200;
         return std::string("{\"ok\":true,\"rows\":") + std::to_string(rows) +
                ",\"vectors\":" + std::to_string(nvec) +
@@ -1182,6 +1201,7 @@ private:
 #if defined(MATRIX_USE_CUDA)
         if (mw.comp) { mw.comp->note(lsn); mw.comp->notify(); }
 #endif
+        persist_table_locked(*table, name);
         status = 200;
         return std::string("{\"ok\":true,\"lsn\":") + std::to_string(lsn) +
                ",\"delta_count\":" + std::to_string(col->delta_count()) + "}";
@@ -1295,9 +1315,294 @@ private:
 #if defined(MATRIX_USE_CUDA)
         for (auto* c : comps) { if (c->comp) c->comp->notify(); }
 #endif
+        persist_table_locked(*table, name);
         status = 200;
         return std::string("{\"ok\":true,\"count\":") + std::to_string(plan.size()) +
                ",\"lsn_max\":" + std::to_string(lsn_max) + "}";
+    }
+
+    // M15 Step-1a: write `n` bytes to `path` atomically (tmp + fsync + rename + dir fsync).
+    static bool write_atomic(const std::string& path, const void* data, size_t n) {
+        std::string tmp = path + ".tmp";
+        int fd = ::open(tmp.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0644);
+        if (fd < 0) return false;
+        const char* p = (const char*)data;
+        size_t off = 0;
+        while (off < n) {
+            ssize_t w = ::write(fd, p + off, n - off);
+            if (w <= 0) { ::close(fd); ::unlink(tmp.c_str()); return false; }
+            off += (size_t)w;
+        }
+        ::fsync(fd);
+        ::close(fd);
+        if (::rename(tmp.c_str(), path.c_str()) != 0) return false;
+        std::string dir = path.substr(0, path.find_last_of('/'));
+        if (!dir.empty()) {
+            int dfd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY);
+            if (dfd >= 0) { ::fsync(dfd); ::close(dfd); }
+        }
+        return true;
+    }
+
+    // M15 Step-2: read an entire file into `out` (best-effort; false on any error).
+    static bool read_all(const std::string& path, std::vector<unsigned char>& out) {
+        int fd = ::open(path.c_str(), O_RDONLY);
+        if (fd < 0) return false;
+        struct stat st{};
+        if (::fstat(fd, &st) != 0 || st.st_size < 0) { ::close(fd); return false; }
+        out.resize((size_t)st.st_size);
+        size_t off = 0;
+        while (off < out.size()) {
+            ssize_t r = ::read(fd, out.data() + off, out.size() - off);
+            if (r <= 0) { ::close(fd); return false; }
+            off += (size_t)r;
+        }
+        ::close(fd);
+        return true;
+    }
+
+    // M15 Step-2: rehydrate every persisted table under data_dir_ at startup, replaying
+    // committed WAL deltas on top of the durable base (mirrors load_raw's construction).
+    void load_all_tables() {
+        if (data_dir_.empty()) return;
+        DIR* d = ::opendir(data_dir_.c_str());
+        if (!d) return;
+        struct dirent* ent;
+        while ((ent = ::readdir(d)) != nullptr) {
+            const std::string name = ent->d_name;
+            if (name == "." || name == "..") continue;
+            if (!valid_table_name(name)) continue;
+            const std::string root = data_dir_ + "/" + name;
+
+            std::vector<unsigned char> metabuf;
+            if (!read_all(root + "/meta.json", metabuf)) continue;
+            JVal root_j;
+            if (!jparse(reinterpret_cast<const char*>(metabuf.data()), metabuf.size(), root_j) ||
+                root_j.t != JVal::OBJ) continue;
+
+            auto t = std::make_shared<M12Table>();
+            t->rows = (uint64_t)jnum(jget(root_j, "rows"));
+            uint32_t colIndex = 0;
+
+            // meta columns: meta_<c>.bin -> TieredColumn on DEVICE (+ MetaWal)
+            if (const JVal* mv = jget(root_j, "meta"); mv && mv->t == JVal::ARR) {
+                for (const JVal& c : mv->a) {
+                    if (c.t != JVal::STR) continue;
+                    const std::string cn = c.s;
+                    std::vector<unsigned char> bytes;
+                    if (!read_all(root + "/meta_" + cn + ".bin", bytes)) continue;
+                    const uint64_t id = (uint64_t)std::hash<std::string>{}(cn);
+                    auto col = std::make_unique<TieredColumn>(id, bytes.data(), bytes.size());
+                    col->migrate_to(MemorySpace::DEVICE);
+                    auto mw = std::make_unique<M12Table::MetaWal>();
+                    mw->col_idx = colIndex++;
+                    if (!wal_dir_.empty()) {
+                        std::string tdir = wal_dir_ + "/" + name;
+                        ::mkdir(wal_dir_.c_str(), 0755); ::mkdir(tdir.c_str(), 0755);
+                        auto w = std::make_unique<WAL>();
+                        if (w->open(tdir + "/" + cn + ".wal", WalSync::GROUP_COMMIT))
+                            mw->wal = std::move(w);
+                    }
+#if defined(MATRIX_USE_CUDA)
+                    mw->comp = std::make_unique<Compactor>(*col, nullptr, 2000, std::chrono::milliseconds(50));
+#endif
+                    t->meta_wal[cn] = std::move(mw);
+                    t->meta[cn] = std::move(col);
+                }
+            }
+
+            // dict columns: dict_<c>.u32 -> codes TieredColumn on DEVICE (+ MetaWal)
+            if (const JVal* dv = jget(root_j, "dicts"); dv && dv->t == JVal::ARR) {
+                for (const JVal& c : dv->a) {
+                    if (c.t != JVal::OBJ) continue;
+                    const std::string cn = jstr(jget(c, "name"));
+                    std::vector<unsigned char> bytes;
+                    if (!read_all(root + "/dict_" + cn + ".u32", bytes)) continue;
+                    auto dc = std::make_unique<DictStringColumn>();
+                    if (const JVal* sv = jget(c, "strings"); sv && sv->t == JVal::ARR) {
+                        uint32_t di = 0;
+                        for (const JVal& s : sv->a) if (s.t == JVal::STR) {
+                            dc->str2id[s.s] = di; dc->id2str.push_back(s.s); ++di;
+                        }
+                    }
+                    dc->codes.append_bytes(bytes.data(), bytes.size());
+                    dc->codes.migrate_to(MemorySpace::DEVICE);
+                    auto mw = std::make_unique<M12Table::MetaWal>();
+                    mw->col_idx = colIndex++;
+                    if (!wal_dir_.empty()) {
+                        std::string tdir = wal_dir_ + "/" + name;
+                        ::mkdir(wal_dir_.c_str(), 0755); ::mkdir(tdir.c_str(), 0755);
+                        auto w = std::make_unique<WAL>();
+                        if (w->open(tdir + "/" + cn + ".wal", WalSync::GROUP_COMMIT))
+                            mw->wal = std::move(w);
+                    }
+#if defined(MATRIX_USE_CUDA)
+                    mw->comp = std::make_unique<Compactor>(dc->codes, nullptr, 2000, std::chrono::milliseconds(50));
+#endif
+                    t->meta_wal[cn] = std::move(mw);
+                    t->dicts[cn] = std::move(dc);
+                }
+            }
+
+            // vector columns: vec_<c>.f32 -> VectorColumn on DEVICE
+            if (const JVal* vv = jget(root_j, "vecs"); vv && vv->t == JVal::ARR) {
+                for (const JVal& c : vv->a) {
+                    if (c.t != JVal::OBJ) continue;
+                    const std::string cn = jstr(jget(c, "name"));
+                    const uint64_t dim = (uint64_t)jnum(jget(c, "dim"));
+                    std::vector<unsigned char> bytes;
+                    if (!read_all(root + "/vec_" + cn + ".f32", bytes)) continue;
+                    const uint64_t id = (uint64_t)std::hash<std::string>{}(cn);
+                    auto vc = std::make_unique<VectorColumn>(
+                        id, reinterpret_cast<const float*>(bytes.data()), (size_t)t->rows, (size_t)dim);
+                    vc->set_dtype((VectorColumn::DType)(int)jnum(jget(c, "dtype")));
+                    vc->migrate_to(MemorySpace::DEVICE);
+                    t->vecs[cn] = std::move(vc);
+                }
+            }
+
+            // Replay committed WAL deltas onto the loaded bases, then fold them in.
+            for (auto& kv : t->meta_wal) {
+                M12Table::MetaWal& mw = *kv.second;
+                if (!mw.wal) continue;
+                TieredColumn* col = nullptr;
+                auto mi = t->meta.find(kv.first);
+                if (mi != t->meta.end()) col = mi->second.get();
+                else {
+                    auto di = t->dicts.find(kv.first);
+                    if (di != t->dicts.end()) col = &di->second->codes;
+                }
+                if (!col) continue;
+                mw.wal->replay([&](const WalRecord& r) {
+                    if (r.row_id < t->rows) col->append_delta(r.row_id, r.value);
+                });
+#if defined(MATRIX_USE_CUDA)
+                if (mw.comp && col->delta_count() > 0)
+                    mw.comp->compact_once((uint32_t*)col->device_ptr(), t->rows);
+#endif
+            }
+
+            std::lock_guard<std::mutex> lk(tables_mu_);
+            tables_[name] = std::move(t);
+        }
+        ::closedir(d);
+    }
+
+    // M15 Step-1a: snapshot one table (caller holds t.mu and tables_mu_ as needed).
+    // Fold dirty deltas first, then write every column + meta.json under data_dir_/<name>/.
+    bool persist_table_locked(M12Table& t, const std::string& name) {
+        if (data_dir_.empty()) return true;
+        const std::string root = data_dir_ + "/" + name;
+        if (::mkdir(root.c_str(), 0755) != 0 && errno != EEXIST) return false;
+
+        // Fold pending deltas into the device base before materialising bytes.
+#if defined(MATRIX_USE_CUDA)
+        for (auto& kv : t.meta) {
+            auto it = t.meta_wal.find(kv.first);
+            if (it != t.meta_wal.end() && it->second->comp && kv.second->delta_count() > 0)
+                it->second->comp->compact_once((uint32_t*)kv.second->device_ptr(), t.rows);
+        }
+        for (auto& kv : t.dicts) {
+            auto it = t.meta_wal.find(kv.first);
+            if (it != t.meta_wal.end() && it->second->comp && kv.second->codes.delta_count() > 0)
+                it->second->comp->compact_once((uint32_t*)kv.second->codes.device_ptr(), t.rows);
+        }
+#endif
+
+        // meta columns: bytes -> meta_<name>.bin
+        for (auto& kv : t.meta) {
+            TieredColumn& c = *kv.second;
+            const MemorySpace orig = c.tier();
+            if (orig != MemorySpace::HOST) c.migrate_to(MemorySpace::HOST);
+            const bool ok = write_atomic(root + "/meta_" + kv.first + ".bin", c.host_ptr(), c.size_bytes());
+            if (orig != MemorySpace::HOST) c.migrate_to(orig);
+            if (!ok) return false;
+        }
+        // dict columns: code bytes -> dict_<name>.u32
+        for (auto& kv : t.dicts) {
+            TieredColumn& c = kv.second->codes;
+            const MemorySpace orig = c.tier();
+            if (orig != MemorySpace::HOST) c.migrate_to(MemorySpace::HOST);
+            const bool ok = write_atomic(root + "/dict_" + kv.first + ".u32", c.host_ptr(), c.size_bytes());
+            if (orig != MemorySpace::HOST) c.migrate_to(orig);
+            if (!ok) return false;
+        }
+        // vector columns: fp32 bytes -> vec_<name>.f32
+        for (auto& kv : t.vecs) {
+            VectorColumn& vc = *kv.second;
+            const MemorySpace orig = vc.tier();
+            if (orig != MemorySpace::HOST) vc.migrate_to(MemorySpace::HOST);
+            const bool ok = write_atomic(root + "/vec_" + kv.first + ".f32",
+                                         vc.host_ptr(), vc.rows() * vc.dim() * sizeof(float));
+            if (orig != MemorySpace::HOST) vc.migrate_to(orig);
+            if (!ok) return false;
+        }
+
+        // meta.json: hand-built descriptor (escape " and \ in every string).
+        auto esc = [](const std::string& in) {
+            std::string o; o.reserve(in.size());
+            for (char c : in) {
+                if (c == '"' || c == '\\') o += '\\';
+                o += c;
+            }
+            return o;
+        };
+        std::string s = "{\"version\":1,\"name\":\"";
+        s += esc(name);
+        s += "\",\"rows\":";
+        s += std::to_string(t.rows);
+        s += ",\"vecs\":[";
+        bool first = true;
+        for (auto& kv : t.vecs) {
+            if (!first) s += ',';
+            first = false;
+            s += "{\"name\":\"" + esc(kv.first) + "\",\"dim\":" + std::to_string(kv.second->dim()) +
+                 ",\"dtype\":" + std::to_string((int)kv.second->dtype()) + "}";
+        }
+        s += "],\"meta\":[";
+        first = true;
+        for (auto& kv : t.meta) {
+            if (!first) s += ',';
+            first = false;
+            s += "\"" + esc(kv.first) + "\"";
+        }
+        s += "],\"dicts\":[";
+        first = true;
+        for (auto& kv : t.dicts) {
+            if (!first) s += ',';
+            first = false;
+            s += "{\"name\":\"" + esc(kv.first) + "\",\"strings\":[";
+            for (size_t i = 0; i < kv.second->id2str.size(); ++i) {
+                if (i) s += ',';
+                s += "\"" + esc(kv.second->id2str[i]) + "\"";
+            }
+            s += "]}";
+        }
+        s += "]}";
+        if (!write_atomic(root + "/meta.json", s.data(), s.size())) return false;
+
+        // WAL checkpoint: durable base now covers every record up to next_lsn()-1.
+        for (auto& kv : t.meta_wal) {
+            if (kv.second->wal) {
+                const uint64_t lsn = kv.second->wal->next_lsn();
+                if (lsn > 1) kv.second->wal->truncate_checkpoint(lsn - 1);
+            }
+        }
+        return true;
+    }
+
+    // M15 Step-1a: snapshot a table by name (locks the registry + the table).
+    void persist_table(const std::string& name) {
+        if (data_dir_.empty()) return;
+        std::shared_ptr<M12Table> table;
+        {
+            std::lock_guard<std::mutex> lk(tables_mu_);
+            auto it = tables_.find(name);
+            if (it == tables_.end()) return;
+            table = it->second;
+        }
+        std::lock_guard<std::mutex> tlk(table->mu);
+        persist_table_locked(*table, name);
     }
 
     CPUMockEngine& eng_;
