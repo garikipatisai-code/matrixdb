@@ -121,9 +121,10 @@ else
   # Stale/broken venv (e.g. missing pip/broken ensurepip) — remove and recreate. Fixed path only.
   rm -rf "${VDIR}"
   echo "Creating venv ${VDIR}"
-  if python3 -m venv "${VDIR}" 2>/dev/null; then
+  if python3 -m venv "${VDIR}" 2>/dev/null && "${VDIR}/bin/python" -m pip --version >/dev/null 2>&1; then
     PYBIN="${VDIR}/bin/python"
   else
+    rm -rf "${VDIR}"
     VENV_OK=0
     PYBIN="python3"
     PIPFLAGS="--break-system-packages -q"
