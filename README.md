@@ -444,3 +444,13 @@ Each step was decided by a benchmark or a cross-check, not a guess. Notable find
   already fixed (separate queues/threads, GPU separate streams).
 - **Page binning on host** — folding it into the dual-trigger batcher is a future step. Hyper-Q multi-stream
   and `cudaHostRegister` pinned-DMA remain open.
+
+## License
+
+MatrixDB is dual-licensed:
+
+- **Core (this repo, except `python/`):** [AGPL-3.0](LICENSE) for open-source use, or a [commercial license](COMMERCIAL_LICENSE.md) for embedding/modifying/hosting without AGPL obligations.
+- **Python SDK (`python/`):** [Apache-2.0](python/LICENSE) — no AGPL copyleft on applications that use the SDK.
+
+For commercial licensing, contact the maintainer via [GitHub](https://github.com/garikipatisai-code/matrixdb) or the LinkedIn profile linked there. See [COMMERCIAL_LICENSE.md](COMMERCIAL_LICENSE.md) for details.
+

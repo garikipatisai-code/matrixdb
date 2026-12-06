@@ -29,3 +29,10 @@ SAN=1 ./run_tests.sh
 
 ## Reporting issues
 - Use GitHub Issues with a minimal repro. Do not post secrets.
+
+## Contributor License Agreement (CLA)
+- By submitting a contribution (code, docs, or other material), you agree to grant the maintainer a perpetual, worldwide, irrevocable license to use, modify, and relicense your contribution.
+- This allows the maintainer to distribute the project under AGPL-3.0 and under separate commercial license terms (dual licensing).
+- You confirm you have the right to grant this license for your contribution (original work, or authorized).
+- If you cannot agree to these terms, do not submit a contribution; open an issue to discuss instead.
+
