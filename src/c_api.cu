@@ -295,7 +295,9 @@ int mdb_vector_search(mdb_db_t db, mdb_table_t t, const float* query, int k, int
         }
         if (!colptr) return fail(db, MDB_ERR_NULL, "filter col not resident");
         hf.push_back(colptr);
-        hm.push_back(M10Filter{(M10Filter::Kind)kind, (uint32_t)f, lo, hi});
+        uint32_t elo = lo, ehi = hi;
+        if (kind == 1 /*LE*/) { ehi = elo > ehi ? elo : ehi; elo = 0; }
+        hm.push_back(M10Filter{(M10Filter::Kind)kind, (uint32_t)f, elo, ehi});
     }
 
     const int M = (int)hf.size();

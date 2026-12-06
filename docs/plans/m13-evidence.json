@@ -13,6 +13,12 @@
       "verify": "BATCH_OK + KA_OK exit 0",
       "exit": 0,
       "at": "2026-12-06T02:02:38Z"
+    },
+    {
+      "task": "T1-verify",
+      "verify": "SMOKE2 + bisect + EMB_OK exit 0",
+      "exit": 0,
+      "at": "2026-12-06T02:48:24Z"
     }
   ]
 }

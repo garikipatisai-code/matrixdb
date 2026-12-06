@@ -6,7 +6,7 @@ extern "C" {
 #endif
 typedef struct mdb_db* mdb_db_t;
 typedef struct mdb_table* mdb_table_t;
-typedef struct { uint32_t col; uint32_t kind; uint32_t lo; uint32_t hi; } mdb_filter_t; /* kind: 0=EQ 1=LE 2=BETWEEN; col=index into filter col ptr array */
+typedef struct { uint32_t col; uint32_t kind; uint32_t lo; uint32_t hi; } mdb_filter_t; /* kind: 0=EQ 1=LE 2=BETWEEN; col=index into filter col ptr array. LE: threshold may be in lo or hi (max taken); EQ uses lo; BETWEEN uses lo..hi. */
 enum { MDB_OK=0, MDB_ERR_NULL=1, MDB_ERR_BOUNDS=2, MDB_ERR_CUDA=3, MDB_ERR_IO=4, MDB_ERR_UNKNOWN=5 };
 int mdb_open(const char* wal_dir, mdb_db_t* out_db);
 int mdb_close(mdb_db_t db);
