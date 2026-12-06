@@ -46,6 +46,8 @@ def _meta_kind(dtype):
 
 
 class MatrixDBClient:
+    """Single-threaded HTTP client (connection reuse is not thread-safe)."""
+
     def __init__(self, base_url="http://127.0.0.1:8080"):
         parsed = urlparse(base_url)
         if parsed.scheme != "http" or parsed.hostname not in _ALLOWED_HOSTS:
@@ -54,19 +56,42 @@ class MatrixDBClient:
             )
         self._host = parsed.hostname
         self._port = parsed.port or 80
+        self._conn = None
+
+    def close(self):
+        if self._conn is not None:
+            try:
+                self._conn.close()
+            except Exception:
+                pass
+            self._conn = None
 
     def _request(self, method, path, body=None, content_type=None):
-        conn = http.client.HTTPConnection(self._host, self._port, timeout=300)
         headers = {}
         if content_type is not None:
             headers["Content-Type"] = content_type
-        try:
-            conn.request(method, path, body=body, headers=headers)
-            resp = conn.getresponse()
-            status = resp.status
-            data = resp.read()
-        finally:
-            conn.close()
+        last_err = None
+        for attempt in range(2):
+            if self._conn is None:
+                self._conn = http.client.HTTPConnection(self._host, self._port, timeout=300)
+            conn = self._conn
+            try:
+                conn.request(method, path, body=body, headers=headers)
+                resp = conn.getresponse()
+                status = resp.status
+                data = resp.read()
+                # Server may signal close; drop conn so next call reconnects cleanly.
+                if resp.will_close:
+                    self.close()
+                last_err = None
+                break
+            except Exception as e:
+                last_err = e
+                self.close()
+                if attempt == 1:
+                    raise
+        if last_err is not None:
+            raise last_err
         if status < 200 or status >= 300:
             raise RuntimeError(
                 f"HTTP {status} for {method} {path}: "
@@ -175,6 +200,23 @@ class MatrixDBClient:
         else:
             payload["value"] = _jsonable(value)
         return self._json(f"/tables/{table}/upsert", payload)
+
+    def upsert_batch(self, table, updates):
+        norm = []
+        for item in updates:
+            if isinstance(item, tuple):
+                col, row, val = item
+                d = {"col": col, "row": row}
+                if isinstance(val, str):
+                    d["value_str"] = val
+                else:
+                    d["value"] = _jsonable(val)
+                norm.append(d)
+            elif isinstance(item, dict):
+                norm.append(item)
+            else:
+                raise TypeError(f"unsupported upsert_batch item type: {type(item)!r}")
+        return self._json(f"/tables/{table}/upsert_batch", {"updates": norm})
 
     def vector_search(
         self,

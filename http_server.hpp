@@ -225,6 +225,8 @@ struct Req {
     std::string method;
     std::string path;
     std::string body;
+    std::string version;   // "HTTP/1.1" or "HTTP/1.0"
+    bool keep_alive = false;
 };
 
 // Safe suffix match: true iff `s` ends with `suffix` (bounds-checked, no off-by-one).
@@ -236,26 +238,28 @@ inline bool ends_with(const std::string& s, const std::string& suffix) {
 // Bounded request reader. Returns 0 on success (req filled), else the HTTP status to answer with.
 // Caps: request line <= 8 KiB, <= 64 headers, header block <= 32 KiB, JSON body <= 1 MiB.
 // Rejects Transfer-Encoding / Content-Encoding (400) and Expect (417); POST/PUT require Content-Length.
-inline int http_read_request(int fd, Req& req) {
+// `buf` is a carry-over buffer across keep-alive iterations: on success any bytes beyond the
+// request body remain in `buf` (pipelined bytes). Caller closes after response when `buf` non-empty
+// to reject pipelining (brief: process at most when buffer exactly consumed).
+inline int http_read_request(int fd, Req& req, std::string& buf) {
     const size_t kHeaderCap = 32u * 1024u;
     const size_t kLineCap   = 8u * 1024u;
     const long long kJsonCap = 1024LL * 1024LL;                 // 1 MiB JSON body cap
     const long long kRawCap  = 1024LL * 1024LL * 1024LL;        // 1 GiB raw cap (M12 T1b load_raw)
 
-    std::string raw;
     char tmp[4096];
     size_t hdr_end = std::string::npos;
     while (true) {
-        if (raw.size() > kHeaderCap) return 431;
-        const int n = (int)::recv(fd, tmp, sizeof(tmp), 0);
-        if (n <= 0) return 400;
-        raw.append(tmp, (size_t)n);
-        hdr_end = raw.find("\r\n\r\n");
+        if (buf.size() > kHeaderCap) return 431;
+        hdr_end = buf.find("\r\n\r\n");
         if (hdr_end != std::string::npos) break;
-        if (raw.size() > kHeaderCap) return 431;
+        const int n = (int)::recv(fd, tmp, sizeof(tmp), 0);
+        if (n <= 0) return buf.empty() ? -1 : 400;   // -1 = idle close/timeout, no bytes read
+        buf.append(tmp, (size_t)n);
+        if (buf.size() > kHeaderCap) return 431;
     }
-    const std::string head = raw.substr(0, hdr_end);
-    std::string rest       = raw.substr(hdr_end + 4);
+    const std::string head = buf.substr(0, hdr_end);
+    std::string rest       = buf.substr(hdr_end + 4);
 
     // split head into CRLF-separated lines
     std::vector<std::string> lines;
@@ -277,13 +281,14 @@ inline int http_read_request(int fd, Req& req) {
     if (sp2 == std::string::npos) return 400;
     req.method = rl.substr(0, sp1);
     req.path   = rl.substr(sp1 + 1, sp2 - sp1 - 1);
-    const std::string ver = rl.substr(sp2 + 1);
-    if (ver != "HTTP/1.1" && ver != "HTTP/1.0") return 400;
+    req.version = rl.substr(sp2 + 1);
+    if (req.version != "HTTP/1.1" && req.version != "HTTP/1.0") return 400;
 
     // headers
     if (lines.size() - 1 > 64) return 400;
     bool te = false, ce = false, expect = false;
     long long content_length = -1;
+    std::string conn_hdr;
     for (size_t i = 1; i < lines.size(); ++i) {
         const std::string& h = lines[i];
         const size_t c = h.find(':');
@@ -292,14 +297,23 @@ inline int http_read_request(int fd, Req& req) {
         std::string val  = h.substr(c + 1);
         const size_t vs = val.find_first_not_of(" \t");
         val = (vs == std::string::npos) ? std::string() : val.substr(vs);
+        // trim trailing OWS
+        while (!val.empty() && (val.back() == ' ' || val.back() == '\t')) val.pop_back();
         for (char& ch : name) ch = (char)std::tolower((unsigned char)ch);
         if      (name == "transfer-encoding") te = true;
         else if (name == "content-encoding")  ce = true;
         else if (name == "expect")            expect = true;
         else if (name == "content-length")    content_length = std::atoll(val.c_str());
+        else if (name == "connection")        conn_hdr = val;
     }
     if (te || ce) return 400;
     if (expect)   return 417;
+
+    // keep-alive: HTTP/1.1 defaults on unless Connection: close; HTTP/1.0 defaults off unless keep-alive.
+    std::string conn_l = conn_hdr;
+    for (char& ch : conn_l) ch = (char)std::tolower((unsigned char)ch);
+    if (req.version == "HTTP/1.1") req.keep_alive = (conn_l != "close");
+    else                           req.keep_alive = (conn_l == "keep-alive");
 
     // body (POST/PUT require Content-Length; capped). The load_raw route carries a
     // 1 GiB raw envelope, so its cap is raw+json; every other route stays at 1 MiB JSON.
@@ -315,6 +329,12 @@ inline int http_read_request(int fd, Req& req) {
             body.append(tmp, (size_t)n);
         }
         req.body = body.substr(0, (size_t)content_length);
+        // leave any pipelined bytes beyond the body in buf for caller to detect/reject
+        buf = body.substr((size_t)content_length);
+    } else {
+        // no body: any bytes after header are pipelined (reject by leaving in buf)
+        req.body.clear();
+        buf = std::move(rest);
     }
     return 0;
 }
@@ -332,11 +352,12 @@ inline std::string http_reason(int code) {
     }
 }
 
-inline std::string http_response(int code, const std::string& body) {
+inline std::string http_response(int code, const std::string& body, bool keep_alive = false) {
     char hdr[256];
     std::snprintf(hdr, sizeof(hdr),
-                  "HTTP/1.1 %d %s\r\nContent-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
-                  code, http_reason(code).c_str(), body.size());
+                  "HTTP/1.1 %d %s\r\nContent-Type: application/json\r\nContent-Length: %zu\r\nConnection: %s\r\n\r\n",
+                  code, http_reason(code).c_str(), body.size(),
+                  keep_alive ? "keep-alive" : "close");
     return std::string(hdr) + body;
 }
 
@@ -419,33 +440,46 @@ private:
     }
 
     void handle_conn(int fd) {
-        timeval tv{ 30, 0 };                                            // 30s recv/send timeouts
+        timeval tv{ 30, 0 };                                            // 30s recv/send timeouts (idle keep-alive too)
         ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
         ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
         int one = 1;
         ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
 
-        Req req;
-        const int rc = http_read_request(fd, req);
-        std::string resp;
-        if (rc != 0) {
-            resp = http_response(rc, http_error_json("bad request"));
-        } else {
-            int status = 200;
-            std::string body;
-            try {
-                body = dispatch(req, status);
-            } catch (...) {                                 // F-worker: never std::terminate
-                status = 500;
-                body = http_error_json("internal error");
+        std::string buf;            // carry-over buffer across keep-alive iterations
+        int served = 0;
+        const int kMaxKeepAlive = 100;
+        while (served < kMaxKeepAlive) {
+            Req req;
+            const int rc = http_read_request(fd, req, buf);
+            if (rc == -1) break;    // idle timeout / clean close, no bytes read
+            std::string resp;
+            bool keep_alive = false;
+            if (rc != 0) {
+                resp = http_response(rc, http_error_json("bad request"), false);
+            } else {
+                int status = 200;
+                std::string body;
+                try {
+                    body = dispatch(req, status);
+                } catch (...) {                             // F-worker: never std::terminate
+                    status = 500;
+                    body = http_error_json("internal error");
+                }
+                // Honor client keep-alive only when buffer exactly consumed (reject pipelining).
+                keep_alive = req.keep_alive && buf.empty();
+                resp = http_response(status, body, keep_alive);
             }
-            resp = http_response(status, body);
-        }
-        size_t off = 0;
-        while (off < resp.size()) {
-            const int n = (int)::send(fd, resp.data() + off, resp.size() - off, MSG_NOSIGNAL);
-            if (n <= 0) break;
-            off += (size_t)n;
+            size_t off = 0;
+            bool send_ok = true;
+            while (off < resp.size()) {
+                const int n = (int)::send(fd, resp.data() + off, resp.size() - off, MSG_NOSIGNAL);
+                if (n <= 0) { send_ok = false; break; }
+                off += (size_t)n;
+            }
+            ++served;
+            if (!send_ok || rc != 0 || !keep_alive) break;
+            // keep-alive: loop to read next request (buf is empty here)
         }
         ::close(fd);
         conn_count_.fetch_sub(1, std::memory_order_acq_rel);
@@ -492,6 +526,11 @@ private:
             if (action == "upsert") {
                 if (req.method != "POST") { status = 405; return http_error_json("method not allowed"); }
                 return upsert(tname, req.body, status);
+            }
+            // M13: POST /tables/{name}/upsert_batch
+            if (action == "upsert_batch") {
+                if (req.method != "POST") { status = 405; return http_error_json("method not allowed"); }
+                return upsert_batch(tname, req.body, status);
             }
             // M12 T1c: POST /tables/{name}/vector_search
             if (action == "vector_search") {
@@ -1116,6 +1155,113 @@ private:
         status = 200;
         return std::string("{\"ok\":true,\"lsn\":") + std::to_string(lsn) +
                ",\"delta_count\":" + std::to_string(col->delta_count()) + "}";
+    }
+
+    // M13: POST /tables/{name}/upsert_batch. Validate all updates before mutating, then apply.
+    // Request: {"updates":[{"col":"c","row":N,"value":V | "value_str":"s"}, ...]}
+    // Cap: <=100k updates and JSON body <=1MiB (server cap) else 413. ACK after commit.
+    std::string upsert_batch(const std::string& name, const std::string& body, int& status) {
+        auto fail = [&](int st, const char* msg) -> std::string { status = st; return http_error_json(msg); };
+        JVal root;
+        if (!jparse(body.data(), body.size(), root) || root.t != JVal::OBJ) return fail(400, "bad json");
+        const JVal* ups = jget(root, "updates");
+        if (!ups || ups->t != JVal::ARR) return fail(400, "missing updates");
+        if (ups->a.size() > 100000) return fail(413, "too many updates");
+
+        std::shared_ptr<M12Table> table;
+        {
+            std::lock_guard<std::mutex> lk(tables_mu_);
+            auto it = tables_.find(name);
+            if (it == tables_.end()) return fail(404, "no such table");
+            table = it->second;
+        }
+        std::lock_guard<std::mutex> tlk(table->mu);
+
+        struct Resolved { M12Table::MetaWal* mw; TieredColumn* col; uint64_t row; uint64_t val; };
+        std::vector<Resolved> plan;
+        plan.reserve(ups->a.size());
+
+        // Validate ALL before mutating (no append/delta/note/commit/notify).
+        for (const auto& u : ups->a) {
+            if (u.t != JVal::OBJ) return fail(400, "bad update");
+            const std::string colname = jstr(jget(u, "col"));
+            auto mwit = table->meta_wal.find(colname);
+            if (mwit == table->meta_wal.end()) return fail(404, "no such column");
+            M12Table::MetaWal& mw = *mwit->second;
+            if (!mw.wal) return fail(500, "no wal");
+            const bool is_dict = table->dicts.count(colname) > 0;
+            uint64_t val = 0;
+            const JVal* vv = jget(u, "value");
+            const JVal* vs = jget(u, "value_str");
+            if (is_dict) {
+                if (!(vs && vs->t == JVal::STR)) return fail(400, "dict column requires value_str");
+                auto dit = table->dicts.find(colname);
+                if (dit == table->dicts.end()) return fail(500, "column missing");
+                auto iit = dit->second->str2id.find(vs->s);
+                if (iit == dit->second->str2id.end()) return fail(404, "unknown dict value");
+                val = iit->second;
+            } else if (vv && vv->t == JVal::NUM) {
+                if (!std::isfinite(vv->num) || vv->num < 0.0 || vv->num > (double)UINT32_MAX)
+                    return fail(400, "value out of range");
+                val = (uint64_t)(uint32_t)vv->num;
+            } else {
+                return fail(400, "missing value");
+            }
+            const JVal* rowv = jget(u, "row");
+            const double rowd = jnum(rowv);
+            if (!rowv || rowv->t != JVal::NUM || !std::isfinite(rowd) || rowd < 0.0 ||
+                rowd != std::floor(rowd) || rowd >= (double)table->rows)
+                return fail(400, "row out of range");
+            TieredColumn* col = nullptr;
+            auto mit = table->meta.find(colname);
+            if (mit != table->meta.end()) col = mit->second.get();
+            else {
+                auto dit = table->dicts.find(colname);
+                if (dit == table->dicts.end()) return fail(500, "column missing");
+                col = &dit->second->codes;
+            }
+            plan.push_back(Resolved{&mw, col, (uint64_t)rowd, val});
+        }
+
+        // Apply: append + delta + note; collect distinct WALs/comps.
+        std::vector<M12Table::MetaWal*> wals;
+        wals.reserve(plan.size());
+#if defined(MATRIX_USE_CUDA)
+        std::vector<M12Table::MetaWal*> comps;
+        comps.reserve(plan.size());
+#endif
+        uint64_t lsn_max = 0;
+        for (auto& r : plan) {
+            uint64_t lsn = r.mw->wal->append(r.mw->col_idx, r.row, r.val);
+            if (!lsn) return fail(500, "wal append failed");
+            if (!r.col->append_delta(r.row, r.val)) {
+#if defined(MATRIX_USE_CUDA)
+                if (r.mw->comp) r.mw->comp->compact_once((uint32_t*)r.col->device_ptr(), table->rows);
+#endif
+                if (!r.col->append_delta(r.row, r.val)) return fail(500, "delta cap full");
+            }
+#if defined(MATRIX_USE_CUDA)
+            if (r.mw->comp) {
+                r.mw->comp->note(lsn);
+                bool seen = false; for (auto* c : comps) if (c == r.mw) { seen = true; break; }
+                if (!seen) comps.push_back(r.mw);
+            }
+#endif
+            bool seenw = false; for (auto* w : wals) if (w == r.mw) { seenw = true; break; }
+            if (!seenw) wals.push_back(r.mw);
+            if (lsn > lsn_max) lsn_max = lsn;
+        }
+
+        // Commit each distinct WAL; then notify each distinct comp. ACK after commit.
+        for (auto* w : wals) {
+            if (!w->wal->commit()) return fail(500, "wal commit failed");
+        }
+#if defined(MATRIX_USE_CUDA)
+        for (auto* c : comps) { if (c->comp) c->comp->notify(); }
+#endif
+        status = 200;
+        return std::string("{\"ok\":true,\"count\":") + std::to_string(plan.size()) +
+               ",\"lsn_max\":" + std::to_string(lsn_max) + "}";
     }
 
     CPUMockEngine& eng_;

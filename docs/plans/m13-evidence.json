@@ -7,6 +7,12 @@
       "verify": "SMOKE2 + EMB_OK exit 0",
       "exit": 0,
       "at": "2026-12-06T01:51:13Z"
+    },
+    {
+      "task": "T2-batch-keepalive",
+      "verify": "BATCH_OK + KA_OK exit 0",
+      "exit": 0,
+      "at": "2026-12-06T02:02:38Z"
     }
   ]
 }
