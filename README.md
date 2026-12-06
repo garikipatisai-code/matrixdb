@@ -62,7 +62,7 @@ Head-to-head on a ThinkStation P330 (12-thread CPU, Quadro P2200 CC6.1, nvcc 12.
 | W2 live HTAP (write+scan) | 95.985 / 103.115 ms | 3.014 / 3.022 ms | **31.85x** |
 | W3 live HTAP GROUP BY (64) | 103.247 / 106.458 ms | 5.338 / 7.219 ms | **19.34x** |
 
-Parity (exact): W1 `sum=103079217135330829 cnt=32000000`; W2 `sum=103080032118792597 cnt=32000253`; W3 `group_total=137440040407833434`. Repro: `python3 -m venv /tmp/opencode/m7venv && /tmp/opencode/m7venv/bin/pip install duckdb && nvcc -O3 -std=c++17 -arch=sm_61 -DMATRIX_USE_CUDA bench_htap_duckdb.cu -o /tmp/opencode/bench_htap_duckdb && python3 bench_vs_duckdb.py` (`--smoke` for 1M quick). Caveats: resident VRAM, U32 scope (I64/F64 scalar done, typed grouped ERR-open), DuckDB in-mem warm fair, P0 clocks, single-card P2200.
+Parity (exact): W1 `sum=103079217135330829 cnt=32000000`; W2 `sum=103080032118792597 cnt=32000253`; W3 `group_total=137440040407833434`. Repro: `python3 -m venv .venv && .venv/bin/pip install duckdb && mkdir -p build && nvcc -O3 -std=c++17 -arch=sm_61 -DMATRIX_USE_CUDA bench_htap_duckdb.cu -o ./build/bench_htap_duckdb && python3 bench_vs_duckdb.py` (`--smoke` for 1M quick). Caveats: resident VRAM, U32 scope (I64/F64 scalar done, typed grouped ERR-open), DuckDB in-mem warm fair, P0 clocks, single-card P2200.
 
 ## Hybrid GPU Vector + Live Metadata
 
@@ -234,7 +234,7 @@ M8 (1M x 128 f32 + 1M U32, 1000 overwrites, K=10) — GPU ms (GB/s) and speedup 
 
 **nproc note:** host nproc differs (P2200 12, T4 2, L4 12) and the T4 harness oversubscribes DuckDB to 12 threads on 2 cores, so DuckDB baselines are not cross-comparable across GPUs. GPU medians (scan ms / effective GB/s) are the portable row; cross-GPU speedup deltas reflect host baseline quality, not device quality.
 
-Repro (Colab): `SM=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader | head -n1 | tr -d '.')`; `git clone https://github.com/garikipatisai-code/matrixdb.git`; `pip install -q duckdb`; `nvcc -O3 -std=c++17 -arch=sm_${SM} -DMATRIX_USE_CUDA bench_htap_duckdb.cu -o /tmp/opencode/bench_htap_duckdb`; `python3 bench_vs_duckdb.py`; `nvcc -O3 -std=c++17 -arch=sm_${SM} -DMATRIX_USE_CUDA bench_vector_htap.cu -o /tmp/bvht`; `/tmp/bvht`.
+Repro (Colab): `SM=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader | head -n1 | tr -d '.')`; `git clone https://github.com/garikipatisai-code/matrixdb.git`; `pip install -q duckdb`; `mkdir -p build && nvcc -O3 -std=c++17 -arch=sm_${SM} -DMATRIX_USE_CUDA bench_htap_duckdb.cu -o ./build/bench_htap_duckdb`; `python3 bench_vs_duckdb.py`; `nvcc -O3 -std=c++17 -arch=sm_${SM} -DMATRIX_USE_CUDA bench_vector_htap.cu -o /tmp/bvht`; `/tmp/bvht`.
 
 ## What it does now
 

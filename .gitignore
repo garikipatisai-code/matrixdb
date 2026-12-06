@@ -13,3 +13,12 @@ examples/tour.db
 # SDK sources (negate directory ignore from `matrixdb` rule)
 !python/matrixdb/
 !python/matrixdb/*.py
+
+# Python / runtime artifacts
+*.so
+*.pyc
+__pycache__/
+*.wal
+*.parquet
+/tmp/
+*.bin

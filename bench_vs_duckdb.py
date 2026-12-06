@@ -1,23 +1,23 @@
 #!/usr/bin/env python3
 """M7 Step1: MatrixDB vs DuckDB HTAP harness.
-DuckDB install (1-line, PEP-668 safe): python3 -m venv /tmp/opencode/m7venv && /tmp/opencode/m7venv/bin/pip install duckdb
+DuckDB install (1-line, PEP-668 safe): python3 -m venv .venv && .venv/bin/pip install duckdb
 Run: python3 bench_vs_duckdb.py --smoke   (1M rows, 1 run, exit 0)
      python3 bench_vs_duckdb.py           (64M rows, 2 warmups, 10 runs)  [Step2]
 """
 import argparse, json, math, os, statistics, subprocess, sys, time, glob
 
 # venv fallback (system python is PEP-668 managed)
-for sp in sorted(glob.glob("/tmp/opencode/m7venv/lib/python*/site-packages")):
+for sp in sorted(glob.glob(".venv/lib/python*/site-packages")):
     if sp not in sys.path: sys.path.insert(0, sp)
 try:
     import duckdb
 except Exception as e:
-    sys.stderr.write(f"duckdb import failed: {e}\ninstall: python3 -m venv /tmp/opencode/m7venv && /tmp/opencode/m7venv/bin/pip install duckdb\n")
+    sys.stderr.write(f"duckdb import failed: {e}\ninstall: python3 -m venv .venv && .venv/bin/pip install duckdb\n")
     sys.exit(2)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 RUNNER_SRC = os.path.join(HERE, "bench_htap_duckdb.cu")
-RUNNER_BIN = "/tmp/opencode/bench_htap_duckdb"
+RUNNER_BIN = os.path.join(HERE, "build", "bench_htap_duckdb")
 
 THRESH = 2147483648  # u32 midpoint, same as runner
 G_DEFAULT = 64
@@ -88,6 +88,7 @@ def detect_sm_arch():
 def ensure_runner():
     if os.path.exists(RUNNER_BIN):
         return
+    os.makedirs(os.path.join(HERE, "build"), exist_ok=True)
     arch = detect_sm_arch()
     cmd = ["nvcc", "-O3", "-std=c++17", "-arch=" + arch, "-DMATRIX_USE_CUDA", RUNNER_SRC, "-o", RUNNER_BIN]
     print("BUILD:", " ".join(cmd))
@@ -222,7 +223,7 @@ def main():
     threads = args.threads
 
     print(f"M7 Step1 harness | duckdb={duckdb.__version__} | threads={threads} | N={N} deltas={deltas} groups={G} runs={runs} warmup={warmup} smoke={args.smoke}")
-    print(f"DuckDB install: python3 -m venv /tmp/opencode/m7venv && /tmp/opencode/m7venv/bin/pip install duckdb")
+    print(f"DuckDB install: python3 -m venv .venv && .venv/bin/pip install duckdb")
 
     # Build delta spec (for DuckDB side)
     excl, delta_list = build_deltas(N, deltas, G)
