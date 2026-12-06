@@ -1112,9 +1112,9 @@ private:
         query.reserve(qv->a.size());
         for (const JVal& e : qv->a) query.push_back((float)jnum(&e));
         if (query.size() != dim) return fail(400, "query dim mismatch");
-        // B7: k in 1..32 (device kernels KMAX=32).
+        // B7/M17: k in 1..128 (server cap raised for recall@100; kernel KMAX is separate).
         const int k = (int)jnum(jget(root, "k"));
-        if (k < 1 || k > 32) return fail(400, "k must be 1..32");
+        if (k < 1 || k > 128) return fail(400, "k must be 1..128");
         // quant: fp16/int8 select the quantized device kernels; fp32 (default) is unchanged.
         // F6: when omitted, derive from the column dtype so quantized columns get a valid device_ptr.
         std::string quant = jstr(jget(root, "quant"));

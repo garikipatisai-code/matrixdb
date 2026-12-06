@@ -1,0 +1,86 @@
+#!/usr/bin/env bash
+# M17 VectorDBBench L4 runner (free-only, no secrets, no sudo).
+set -euo pipefail
+
+usage() {
+  cat <<'USAGE'
+Usage: colab_l4_vdbbench.sh [--case A|B|C|ALL] [--quant fp16|int8|both] [--rev REV] [--help]
+Run M17 VectorDBBench-protocol benchmark on a Colab L4 GPU.
+  --case   A|B|C|ALL   (default: ALL)
+  --quant  fp16|int8|both (default: both)
+  --rev    git rev to checkout (default: origin/main HEAD)
+  --help   show this help and exit 0
+Notes: requires nvidia-smi+nvcc. Clones to /content/matrixdb if missing.
+  Results: /tmp/opencode/m17/results_m17_vdbbench_l4.json
+USAGE
+}
+
+CASE="ALL"
+QUANT="both"
+REV=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --help|-h) usage; exit 0 ;;
+    --case)  CASE="${2:?--case requires a value}"; shift 2 ;;
+    --quant) QUANT="${2:?--quant requires a value}"; shift 2 ;;
+    --rev)   REV="${2:?--rev requires a value}"; shift 2 ;;
+    *) echo "Unknown arg: $1" >&2; usage >&2; exit 2 ;;
+  esac
+done
+
+case "$CASE" in A|B|C|ALL) ;; *) echo "ERROR: --case must be A|B|C|ALL" >&2; exit 2 ;; esac
+case "$QUANT" in fp16|int8|both) ;; *) echo "ERROR: --quant must be fp16|int8|both" >&2; exit 2 ;; esac
+CASE_ARG="$CASE"; [[ "$CASE" == "ALL" ]] && CASE_ARG="A,B,C"
+QUANT_ARG="$QUANT"; [[ "$QUANT" == "both" ]] && QUANT_ARG="fp16,int8"
+
+echo "== M17 VectorDBBench L4 runner =="
+echo "case=${CASE} quant=${QUANT} rev=${REV:-<origin/main HEAD>}"
+
+command -v nvidia-smi >/dev/null 2>&1 || { echo "ERROR: nvidia-smi not found (need NVIDIA GPU)." >&2; exit 1; }
+command -v nvcc >/dev/null 2>&1 || { echo "ERROR: nvcc not found (need CUDA toolkit)." >&2; exit 1; }
+nvidia-smi --query-gpu=name,compute_cap,memory.total --format=csv,noheader | head -n1
+SM=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader | head -n1 | tr -d '.')
+[[ -n "${SM}" ]] || { echo "ERROR: could not detect GPU compute capability." >&2; exit 1; }
+echo "detected sm=${SM}"
+
+REPO_URL="https://github.com/garikipatisai-code/matrixdb.git"
+REPO_DIR="/content/matrixdb"
+if [[ ! -d "${REPO_DIR}/.git" ]]; then
+  echo "Cloning ${REPO_URL} -> ${REPO_DIR}"
+  git clone "${REPO_URL}" "${REPO_DIR}"
+else
+  echo "Repo exists at ${REPO_DIR}; pulling latest"
+  git -C "${REPO_DIR}" pull --ff-only || true
+fi
+cd "${REPO_DIR}"
+git fetch origin
+if [[ -n "${REV}" ]]; then git checkout "${REV}"; else git checkout origin/main; fi
+echo "repo=$(pwd) commit=$(git rev-parse --short HEAD)"
+
+mkdir -p /tmp/opencode/m17
+echo "Building matrixdbd (sm_${SM})..."
+nvcc -std=c++17 -O3 -x cu -arch="sm_${SM}" -DMATRIX_USE_CUDA -Xcompiler -pthread \
+  matrixdbd.cpp -o /tmp/m17_matrixdbd
+echo "built /tmp/m17_matrixdbd"
+
+VDIR="/tmp/opencode/m17/venv"
+if [[ -x "${VDIR}/bin/python" ]] && "${VDIR}/bin/python" -m pip --version >/dev/null 2>&1; then
+  PYBIN="${VDIR}/bin/python"
+  echo "Reusing venv ${VDIR}"
+else
+  echo "Creating venv ${VDIR}"
+  rm -rf "${VDIR}"
+  python3 -m venv "${VDIR}" || { echo "ERROR: venv creation failed" >&2; exit 1; }
+  PYBIN="${VDIR}/bin/python"
+fi
+"${PYBIN}" -m pip install -q --upgrade pip
+"${PYBIN}" -m pip install -q numpy vectordb-bench datasets huggingface_hub
+
+echo "Running M17 VectorDBBench (mode=full case=${CASE_ARG} quant=${QUANT_ARG})..."
+MATRIXDBD_BIN=/tmp/m17_matrixdbd "${PYBIN}" benchmarks/bench_m17_vdbbench_l4.py \
+  --mode full --case "${CASE_ARG}" --quant "${QUANT_ARG}"
+
+cp -f benchmarks/results_m17_vdbbench_l4.json /tmp/opencode/m17/results_m17_vdbbench_l4.json
+echo "== RESULT (tail) =="
+tail -n 40 /tmp/opencode/m17/results_m17_vdbbench_l4.json
+echo "== DONE =="
