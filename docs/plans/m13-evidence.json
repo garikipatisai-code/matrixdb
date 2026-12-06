@@ -1,24 +1,12 @@
 {
-  "plan": "docs/plans/m13-killshot.md",
-  "plan_sha256": "313a6a5a020958be8876b0afbe4c98eeabac8b3ccd6afc81ceff03dbf0f20a70",
+  "plan": "docs/plans/m13-1-embedded.md",
+  "plan_sha256": "6922bbd72711d69119da19173275a6fef4725f418086e0bc134ad3fd129d415e",
   "tasks": [
     {
-      "id": "T1",
-      "name": "smoke",
-      "verify": "smoke exit 0",
-      "status": "pass"
-    },
-    {
-      "id": "T2",
-      "name": "full 1M",
-      "verify": "--rows 1000000 exit 0",
-      "status": "pass"
-    },
-    {
-      "id": "T3",
-      "name": "script syntax+help",
-      "verify": "--help exit 0",
-      "status": "pass"
+      "task": "T1-embedded",
+      "verify": "SMOKE2 + EMB_OK exit 0",
+      "exit": 0,
+      "at": "2026-12-06T01:51:13Z"
     }
   ]
 }
