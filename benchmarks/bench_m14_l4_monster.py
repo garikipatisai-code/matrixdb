@@ -37,10 +37,11 @@ DUCKDB_THREADS = 12
 DUCKDB_TIMEOUT_S = 60
 TENANT_NAMES = ["acme", "globex", "initech", "umbrella"]
 ACL_NAMES = ["public", "private"]
-# Filter: tenant==acme (0) AND acl==public (0) AND price<=800 => ~10%
+# Filter: tenant==acme (0) AND acl==public (0) AND price<=400 => ~10% combined
+# (0.25 tenant * 1.0 acl|tenant=acme * 0.401 price) = ~0.10025
 FILTER_TENANT = "acme"
 FILTER_ACL = "public"
-FILTER_PRICE_LE = 800
+FILTER_PRICE_LE = 400
 SIFT_URLS = [
     "https://huggingface.co/datasets/KShivendu/sift-128-euclidean/resolve/main/sift_base.fvecs?download=true",
     "http://corpus-texmex.irisa.fr/ins_sift/sift_base.fvecs",
@@ -291,6 +292,46 @@ def apply_mutations_numpy(tenant, acl, price, col_ids, row_ids, values):
     return tenant2, acl2, price2
 
 
+def split_mutations_by_col(col_ids, row_ids, values):
+    price_rows, price_vals = [], []
+    tenant_rows, tenant_vals = [], []
+    acl_rows, acl_vals = [], []
+    for c, r, v in zip(col_ids.tolist(), row_ids.tolist(), values.tolist()):
+        c = int(c); r = int(r); v = int(v)
+        if c == 0:
+            price_rows.append(r); price_vals.append(v)
+        elif c == 1:
+            tenant_rows.append(r); tenant_vals.append(v)
+        elif c == 2:
+            acl_rows.append(r); acl_vals.append(v)
+        else:
+            raise ValueError(f"bad col {c}")
+    return (price_rows, price_vals), (tenant_rows, tenant_vals), (acl_rows, acl_vals)
+
+
+def apply_mutations_duckdb(con, table, col_ids, row_ids, values, chunk=1000):
+    (pr, pv), (tr, tv), (ar, av) = split_mutations_by_col(col_ids, row_ids, values)
+
+    def run_updates(colname, rows, vals, is_str, names):
+        for i in range(0, len(rows), chunk):
+            rr = rows[i:i + chunk]
+            vv = vals[i:i + chunk]
+            if is_str:
+                pairs = ",".join(f"({int(r)},'{names[int(v)]}')" for r, v in zip(rr, vv))
+            else:
+                pairs = ",".join(f"({int(r)},{int(v)})" for r, v in zip(rr, vv))
+            con.execute(
+                f"UPDATE {table} SET {colname}=m.v FROM (VALUES {pairs}) AS m(r,v) WHERE {table}.row_id=m.r"
+            )
+
+    if pr:
+        run_updates("price", pr, pv, False, None)
+    if tr:
+        run_updates("tenant", tr, tv, True, TENANT_NAMES)
+    if ar:
+        run_updates("acl", ar, av, True, ACL_NAMES)
+
+
 class MatrixDBEmbedded:
     def __init__(self, lib_path):
         self.lib = ctypes.CDLL(lib_path)
@@ -490,8 +531,15 @@ class MatrixDBEmbedded:
         return {TENANT_NAMES[i] if i < len(TENANT_NAMES) else str(i): int(out_vals[i]) for i in range(ng)}
 
 
-def duckdb_bench(vecs, tenant_codes, acl_codes, price, query, mask_truth_ids, k, rows):
-    """Run DuckDB benchmark (10M only). Returns dict."""
+def duckdb_bench(vecs, tenant_codes, acl_codes, price, query, post_truth_ids, k, rows,
+                  col_ids, row_ids, values):
+    """Run DuckDB benchmark (10M only). Returns dict.
+
+    Fairness: builds table from PRE-mutation arrays, then applies the SAME mutation
+    triple (timed, 3 runs median) before search/groupby. Recall measured vs
+    post-mutation truth. Filtered GROUP BY uses M13 semantics: WHERE acl='public'
+    GROUP BY tenant (no tenant/price filter).
+    """
     try:
         import duckdb as _duckdb
     except Exception as e:
@@ -504,12 +552,10 @@ def duckdb_bench(vecs, tenant_codes, acl_codes, price, query, mask_truth_ids, k,
     try:
         con = _duckdb.connect(database=":memory:")
         con.execute(f"PRAGMA threads={DUCKDB_THREADS}")
-        # Build arrow table
+        # Build arrow table from PRE-mutation arrays
         import pyarrow as pa
         tenant_str = np.array([TENANT_NAMES[i] for i in tenant_codes], dtype=object)
         acl_str = np.array([ACL_NAMES[i] for i in acl_codes], dtype=object)
-        # vec as fixed-size list via list_ then cast? DuckDB likes list<float>
-        # Build list array from numpy 2D
         flat = pa.array(vecs.reshape(-1), type=pa.float32())
         vec_arr = pa.FixedSizeListArray.from_arrays(flat, DIM)
         tbl = pa.table({
@@ -520,13 +566,26 @@ def duckdb_bench(vecs, tenant_codes, acl_codes, price, query, mask_truth_ids, k,
             "vec": vec_arr,
         })
         con.register("t", tbl)
-        # Materialize into duckdb table for fair query timing (no arrow scan overhead ambiguity)
-        con.execute("CREATE TABLE data AS SELECT row_id, tenant, acl, price, vec FROM t")
+        # Materialize pre-mutation baseline (kept as source for timed P1 runs)
+        con.execute("CREATE TABLE data_pre AS SELECT row_id, tenant, acl, price, vec FROM t")
         con.unregister("t")
         del tbl, flat, vec_arr, tenant_str, acl_str
 
+        # P1 write: apply SAME mutation triple. 3 runs median; each run starts from pre.
+        p1_times = []
+        for _ in range(3):
+            con.execute("DROP TABLE IF EXISTS data")
+            con.execute("CREATE TABLE data AS SELECT * FROM data_pre")
+            t0 = time.perf_counter()
+            apply_mutations_duckdb(con, "data", col_ids, row_ids, values)
+            t1 = time.perf_counter()
+            p1_times.append((t1 - t0) * 1000.0)
+        res["p1_write_ms_median"] = median(p1_times)
+        res["p1_write_ms_runs"] = p1_times
+        res["n_mut"] = int(len(col_ids))
+
         qlist = "[" + ",".join(f"{float(x):.8g}" for x in query.reshape(-1)) + "]"
-        # version-tolerant dot product fn name (M13 used array_dot_product; some builds use array_inner_product)
+        # version-tolerant dot product fn name
         dot_fn = None
         for cand in ("array_dot_product", "array_inner_product", "list_inner_product"):
             try:
@@ -538,6 +597,7 @@ def duckdb_bench(vecs, tenant_codes, acl_codes, price, query, mask_truth_ids, k,
         if dot_fn is None:
             return {"engine": "duckdb", "rows": rows, "available": False, "note": "no dot-product fn (tried array_dot_product/array_inner_product/list_inner_product)"}
         res["dot_fn"] = dot_fn
+        # Search uses same filter as MatrixDB; recall measured vs POST-mutation truth.
         sql = (
             "SELECT row_id, {dot}(vec, {ql}::FLOAT[{d}]) AS s "
             "FROM data WHERE tenant='{tenant}' AND acl='{acl}' AND price <= {price} "
@@ -576,7 +636,6 @@ def duckdb_bench(vecs, tenant_codes, acl_codes, price, query, mask_truth_ids, k,
                 res["search_median_ms"] = None
                 res["search_p99_ms"] = None
                 res["recall_at_10"] = None
-                # try to interrupt
                 try:
                     con.interrupt()
                 except Exception:
@@ -589,7 +648,7 @@ def duckdb_bench(vecs, tenant_codes, acl_codes, price, query, mask_truth_ids, k,
             last_rows = box["r"]
 
         ids = [int(r[0]) for r in (last_rows or [])]
-        truth = list(map(int, mask_truth_ids))
+        truth = list(map(int, post_truth_ids))
         recall = len(set(ids) & set(truth)) / float(k) if k > 0 else 0.0
         res["search_median_ms"] = median(times)
         res["search_p99_ms"] = pct(times, 99)
@@ -597,17 +656,19 @@ def duckdb_bench(vecs, tenant_codes, acl_codes, price, query, mask_truth_ids, k,
         res["ids"] = ids
         res["recall_at_10"] = recall
 
-        # GROUP BY (single-shot) same WHERE
+        # GROUP BY filtered = M13 semantics: WHERE acl='public' GROUP BY tenant
+        # (no tenant/price filter). Includes all tenants that have public rows.
         t0 = time.perf_counter()
         gsql = (
             "SELECT tenant, SUM(price) AS s FROM data "
-            "WHERE tenant='{tenant}' AND acl='{acl}' AND price <= {price} "
+            "WHERE acl='{acl}' "
             "GROUP BY tenant ORDER BY tenant"
-        ).format(tenant=FILTER_TENANT, acl=FILTER_ACL, price=FILTER_PRICE_LE)
+        ).format(acl=FILTER_ACL)
         grows = con.execute(gsql).fetchall()
         t1 = time.perf_counter()
-        res["group_by_ms"] = (t1 - t0) * 1000.0
-        res["group_by"] = {str(r[0]): int(r[1]) for r in grows}
+        res["group_by_filtered_ms"] = (t1 - t0) * 1000.0
+        res["group_by_filtered"] = {str(r[0]): int(r[1]) for r in grows}
+        res["group_by_filtered_semantics"] = "WHERE acl='public' GROUP BY tenant (M13)"
 
         # Also unfiltered group by for reference (apples-to-apples parity with MatrixDB)
         t0 = time.perf_counter()
@@ -624,8 +685,13 @@ def duckdb_bench(vecs, tenant_codes, acl_codes, price, query, mask_truth_ids, k,
         return {"engine": "duckdb", "rows": rows, "available": False, "note": f"ERROR: {type(e).__name__}: {e}"}
 
 
-def run_matrixdb(vecs, tenant, acl, price, query, truth_ids, k, quant_name, rows, seed):
-    """Run MatrixDB embedded: load, search, mutate, search+aggregate. Returns dict."""
+def run_matrixdb(vecs, tenant, acl, price, query, pre_truth_ids, post_truth_ids, k, quant_name, rows,
+                 col_ids, row_ids, values, tenant2, acl2, price2):
+    """Run MatrixDB embedded: load PRE, search, timed upsert_batch(same triple), search+aggregate.
+
+    Fairness: loads PRE-mutation arrays, applies SAME mutation triple via timed upsert_batch,
+    then verifies recall vs POST-mutation truth computed by main.
+    """
     lib_path = os.environ.get("MATRIXDB_LIB", "./libmatrixdb_embedded.so")
     dtype = QUANT_MAP[quant_name]
     mdb = MatrixDBEmbedded(lib_path)
@@ -641,7 +707,7 @@ def run_matrixdb(vecs, tenant, acl, price, query, truth_ids, k, quant_name, rows
         filters = [
             (1, KIND_EQ, 0, 0),      # tenant == acme (code 0)
             (2, KIND_EQ, 0, 0),      # acl == public (code 0)
-            (0, KIND_LE, FILTER_PRICE_LE, FILTER_PRICE_LE),  # price <= 800
+            (0, KIND_LE, FILTER_PRICE_LE, FILTER_PRICE_LE),  # price <= FILTER_PRICE_LE
         ]
 
         # warmup
@@ -666,24 +732,18 @@ def run_matrixdb(vecs, tenant, acl, price, query, truth_ids, k, quant_name, rows
         out["pre_scores"] = last["scores"] if last else []
         out["gpu_ms_last"] = last["gpu_ms"] if last else None
         out["cold_borrows"] = last["cold_borrows"] if last else None
-        out["pre_recall_at_10"] = len(set(pre_ids) & set(map(int, truth_ids))) / float(k) if k > 0 else 0.0
+        out["pre_recall_at_10"] = len(set(pre_ids) & set(map(int, pre_truth_ids))) / float(k) if k > 0 else 0.0
 
-        # mutations: revoke top-1 (by truth) so it survives
-        top1 = int(truth_ids[0]) if len(truth_ids) > 0 else 0
-        col_ids, row_ids, values = build_mutations(tenant, acl, price, top1, N_MUT, seed + 999)
+        # mutations: SAME triple as DuckDB (built by main). Timed upsert.
+        top1 = int(pre_truth_ids[0]) if len(pre_truth_ids) > 0 else 0
         t0 = time.perf_counter()
         mdb.upsert_batch(col_ids, row_ids, values)
         t1 = time.perf_counter()
         out["upsert_ms"] = (t1 - t0) * 1000.0
-        out["n_mut"] = int(N_MUT)
+        out["n_mut"] = int(len(col_ids))
         out["top1_pre"] = top1
-
-        # post-mutation truth
-        tenant2, acl2, price2 = apply_mutations_numpy(tenant, acl, price, col_ids, row_ids, values)
-        mask2 = compute_filter_mask(tenant2, acl2, price2)
-        truth2_ids, truth2_scores = topk_filtered(vecs, query, mask2, k)
-        out["post_truth_ids"] = [int(x) for x in truth2_ids]
-        out["top1_revoked_survived"] = bool(int(top1) not in set(int(x) for x in truth2_ids))
+        out["post_truth_ids"] = [int(x) for x in post_truth_ids]
+        out["top1_revoked_survived"] = bool(int(top1) not in set(int(x) for x in post_truth_ids))
 
         # post-mutation search
         times2 = []
@@ -700,7 +760,7 @@ def run_matrixdb(vecs, tenant, acl, price, query, truth_ids, k, quant_name, rows
         out["post_search_p99_ms"] = pct(times2, 99)
         out["post_ids"] = post_ids
         out["post_scores"] = last2["scores"] if last2 else []
-        out["recall_at_10"] = len(set(post_ids) & set(int(x) for x in truth2_ids)) / float(k) if k > 0 else 0.0
+        out["recall_at_10"] = len(set(post_ids) & set(int(x) for x in post_truth_ids)) / float(k) if k > 0 else 0.0
         out["cold_borrows_post"] = last2["cold_borrows"] if last2 else None
 
         # aggregate (group by tenant, SUM(price)) - unfiltered full-table aggregate per C ABI
@@ -753,23 +813,40 @@ def main():
     query = rng_q.standard_normal(DIM).astype(np.float32)
     query = query / (np.linalg.norm(query) or 1.0)
 
-    # ground truth (pre-mutation)
-    mask = compute_filter_mask(tenant, acl, price)
-    truth_ids, truth_scores = topk_filtered(vecs, query, mask, k)
-    truth_ids = [int(x) for x in truth_ids]
-    print(f"truth_pre top{k}={truth_ids[:min(k,10)]} selectivity={float(mask.sum())}/{rows}")
+    # ground truth (pre-mutation) - used for MatrixDB pre-search recall and top1 revoke target
+    mask_pre = compute_filter_mask(tenant, acl, price)
+    pre_truth_ids, _pre_truth_scores = topk_filtered(vecs, query, mask_pre, k)
+    pre_truth_ids = [int(x) for x in pre_truth_ids]
+    selectivity_pre = float(int(mask_pre.sum())) / float(rows)
+    print(f"truth_pre top{k}={pre_truth_ids[:min(k,10)]} selectivity_pre={float(mask_pre.sum())}/{rows} ({selectivity_pre:.6f})")
 
-    mdb_res = run_matrixdb(vecs, tenant, acl, price, query, truth_ids, k, quant, rows, seed)
+    # Hoist ONE mutation set (same triple for both engines) + post-mutation truth ONCE.
+    # Scale mutation count with rows: full N_MUT at 1M+; smaller proportional count at smoke sizes.
+    n_mut = N_MUT if rows >= 1_000_000 else min(N_MUT, max(200, rows // 20))
+    top1 = int(pre_truth_ids[0]) if len(pre_truth_ids) > 0 else 0
+    col_ids, row_ids, values = build_mutations(tenant, acl, price, top1, n_mut, seed + 999)
+    tenant2, acl2, price2 = apply_mutations_numpy(tenant, acl, price, col_ids, row_ids, values)
+    mask_post = compute_filter_mask(tenant2, acl2, price2)
+    post_truth_ids, _post_truth_scores = topk_filtered(vecs, query, mask_post, k)
+    post_truth_ids = [int(x) for x in post_truth_ids]
+    selectivity_post = float(int(mask_post.sum())) / float(rows)
+    print(f"truth_post top{k}={post_truth_ids[:min(k,10)]} selectivity_post={float(mask_post.sum())}/{rows} ({selectivity_post:.6f})")
+    print(f"mutations: n={n_mut} top1_pre={top1} top1_revoked_survived={int(top1) not in set(post_truth_ids)}")
+
+    mdb_res = run_matrixdb(vecs, tenant, acl, price, query, pre_truth_ids, post_truth_ids, k, quant, rows,
+                           col_ids, row_ids, values, tenant2, acl2, price2)
     print(f"matrixdb: load_s={mdb_res.get('load_s'):.3f} pre_recall@10={mdb_res.get('pre_recall_at_10'):.4f} "
           f"post_recall@10={mdb_res.get('recall_at_10'):.4f} cold_borrows={mdb_res.get('cold_borrows')} "
           f"cold_borrows_post={mdb_res.get('cold_borrows_post')} parity={mdb_res.get('aggregate_parity')}")
     print(f"matrixdb: pre_median_ms={mdb_res.get('pre_search_median_ms'):.3f} post_median_ms={mdb_res.get('post_search_median_ms'):.3f} "
           f"upsert_ms={mdb_res.get('upsert_ms'):.3f} top1_revoked_survived={mdb_res.get('top1_revoked_survived')}")
 
-    ddb_res = duckdb_bench(vecs, tenant, acl, price, query, truth_ids, k, rows)
+    ddb_res = duckdb_bench(vecs, tenant, acl, price, query, post_truth_ids, k, rows, col_ids, row_ids, values)
     if ddb_res.get("available"):
         print(f"duckdb: median_ms={ddb_res.get('search_median_ms'):.3f} p99_ms={ddb_res.get('search_p99_ms'):.3f} "
-              f"recall@10={ddb_res.get('recall_at_10'):.4f} dot_fn={ddb_res.get('dot_fn')}")
+              f"recall@10={ddb_res.get('recall_at_10'):.4f} dot_fn={ddb_res.get('dot_fn')} "
+              f"p1_write_ms_median={ddb_res.get('p1_write_ms_median'):.3f}")
+        print(f"duckdb: group_by_filtered={ddb_res.get('group_by_filtered')} (semantics={ddb_res.get('group_by_filtered_semantics')})")
     else:
         print(f"duckdb: SKIPPED/UNAVAILABLE note={ddb_res.get('note')}")
 
@@ -784,9 +861,15 @@ def main():
         "vec_source": source_name,
         "tiling": tiling_desc,
         "seed": seed,
+        "n_mut": int(n_mut),
         "filter": {"tenant": FILTER_TENANT, "acl": FILTER_ACL, "price_le": FILTER_PRICE_LE},
-        "selectivity": float(int(mask.sum())) / float(rows),
-        "truth_pre_ids": truth_ids,
+        "selectivity_pre": selectivity_pre,
+        "selectivity_post": selectivity_post,
+        "selectivity": selectivity_post,
+        "truth_pre_ids": pre_truth_ids,
+        "truth_post_ids": post_truth_ids,
+        "mutations_applied": "pre-arrays+timed-upsert both engines (same triple)",
+        "p1_note": "MatrixDB: timed mdb_upsert_batch on pre-loaded table; DuckDB: timed UPDATE-from-VALUES on pre-built table (3 runs median, same triple).",
         "matrixdb": mdb_res,
         "duckdb": ddb_res,
     }
@@ -795,8 +878,28 @@ def main():
     out_path.write_text(json.dumps(result, indent=2))
     print(f"OUT={out_path}")
     # explicit summary lines for easy grepping
-    print(f"SUMMARY recall@10={mdb_res.get('recall_at_10')} cold_borrows={mdb_res.get('cold_borrows')} "
-          f"parity={mdb_res.get('aggregate_parity')} vec_source={source_name}")
+    print(f"SUMMARY post_recall@10_matrixdb={mdb_res.get('recall_at_10')} post_recall@10_duckdb={ddb_res.get('recall_at_10')} "
+          f"cold_borrows={mdb_res.get('cold_borrows')} parity={mdb_res.get('aggregate_parity')} vec_source={source_name}")
+    print(f"SUMMARY selectivity_pre={selectivity_pre:.6f} selectivity_post={selectivity_post:.6f} "
+          f"p1_matrixdb_upsert_ms={mdb_res.get('upsert_ms')} p1_duckdb_write_ms_median={ddb_res.get('p1_write_ms_median')}")
+
+    # Smoke-friendly assertions (fail loudly)
+    if not (0.08 <= selectivity_pre <= 0.12):
+        raise SystemExit(f"ASSERT selectivity_pre {selectivity_pre:.6f} not in [0.08,0.12]")
+    # post drifts slightly at small N (fewer rows => coarser selectivity); 10M unaffected.
+    if not (0.07 <= selectivity_post <= 0.13):
+        raise SystemExit(f"ASSERT selectivity_post {selectivity_post:.6f} not in [0.07,0.13]")
+    if mdb_res.get("recall_at_10") != 1.0:
+        raise SystemExit(f"ASSERT matrixdb post recall@10 != 1.0: {mdb_res.get('recall_at_10')}")
+    if ddb_res.get("available"):
+        if ddb_res.get("recall_at_10") != 1.0:
+            raise SystemExit(f"ASSERT duckdb post recall@10 != 1.0: {ddb_res.get('recall_at_10')}")
+        if ddb_res.get("p1_write_ms_median") is None:
+            raise SystemExit("ASSERT duckdb p1_write_ms_median missing")
+        gb = ddb_res.get("group_by_filtered") or {}
+        missing = [t for t in TENANT_NAMES if t not in gb]
+        if missing:
+            raise SystemExit(f"ASSERT duckdb filtered GROUP BY missing tenants: {missing} got={gb}")
     return 0
 
 
