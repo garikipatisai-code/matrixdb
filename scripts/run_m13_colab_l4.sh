@@ -98,7 +98,7 @@ echo "repo=$(pwd) rev=${REV:-origin/main} commit=$(git rev-parse HEAD) short=$(g
 # Build matrixdbd_cuda (sm auto-detect, M7-style).
 mkdir -p /tmp/opencode/m12 /tmp/opencode/m13
 echo "Building matrixdbd_cuda (sm_${SM})..."
-nvcc -O3 -std=c++17 -arch="sm_${SM}" -DMATRIX_USE_CUDA -Xcompiler -pthread \
+nvcc -x cu -O3 -std=c++17 -arch="sm_${SM}" -DMATRIX_USE_CUDA -Xcompiler -pthread \
   matrixdbd.cpp -o /tmp/opencode/m12/matrixdbd_cuda
 echo "built /tmp/opencode/m12/matrixdbd_cuda"
 
