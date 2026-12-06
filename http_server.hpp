@@ -540,8 +540,6 @@ private:
         }
         status = 404;
         return http_error_json("not found");
-        status = 404;
-        return http_error_json("not found");
     }
 
     std::string health_json() {
@@ -594,6 +592,13 @@ private:
     }
     static std::string jstr(const JVal* v) { return (v && v->t == JVal::STR) ? v->s : std::string(); }
     static double jnum(const JVal* v)     { return (v && v->t == JVal::NUM) ? v->num : 0.0; }
+    static bool j_u32(const JVal* v, uint32_t& out) {
+        if (!v || v->t != JVal::NUM) return false;
+        const double d = v->num;
+        if (!std::isfinite(d) || d < 0.0 || d > (double)UINT32_MAX || d != std::floor(d)) return false;
+        out = (uint32_t)d;
+        return true;
+    }
 
     std::string load_raw(const std::string& name, const std::string& body, int& status) {
         const long long kJsonCap = 1024LL * 1024LL;
@@ -861,10 +866,18 @@ private:
         if (wv && wv->t == JVal::OBJ) {
             if (jstr(jget(*wv, "col")) != colname) return fail(400, "where column must equal aggregate column");
             const std::string kind = jstr(jget(*wv, "kind"));
-            if      (kind == "eq")      { pred.cmp = MatrixCmp::EQ;      pred.a = (uint32_t)jnum(jget(*wv, "value")); pred.b = pred.a; }
-            else if (kind == "le")      { pred.cmp = MatrixCmp::LE;      pred.a = (uint32_t)jnum(jget(*wv, "value")); pred.b = pred.a; }
-            else if (kind == "between") { pred.cmp = MatrixCmp::BETWEEN; pred.a = (uint32_t)jnum(jget(*wv, "lo")); pred.b = (uint32_t)jnum(jget(*wv, "hi")); }
-            else return fail(400, "bad where kind");
+            if (kind == "eq") {
+                uint32_t v = 0; if (!j_u32(jget(*wv, "value"), v)) return fail(400, "bad where value");
+                pred.cmp = MatrixCmp::EQ; pred.a = v; pred.b = v;
+            } else if (kind == "le") {
+                uint32_t v = 0; if (!j_u32(jget(*wv, "value"), v)) return fail(400, "bad where value");
+                pred.cmp = MatrixCmp::LE; pred.a = v; pred.b = v;
+            } else if (kind == "between") {
+                uint32_t lo = 0, hi = 0;
+                if (!j_u32(jget(*wv, "lo"), lo) || !j_u32(jget(*wv, "hi"), hi)) return fail(400, "bad where range");
+                if (lo > hi) return fail(400, "bad where range");
+                pred.cmp = MatrixCmp::BETWEEN; pred.a = lo; pred.b = hi;
+            } else return fail(400, "bad where kind");
             has_where = true;
         }
         const size_t rows = table->rows;
@@ -893,6 +906,15 @@ private:
                 keys_dev   = dit->second->codes.device_ptr();
                 num_groups = (uint32_t)dit->second->id2str.size();
             } else return fail(400, "group_by requires dict column");
+            // Pre-validate all group keys < num_groups before any GPU group work (defensive).
+            {
+                std::vector<uint32_t> hkeys((size_t)rows);
+                cudaError_t ce = cudaMemcpy(hkeys.data(), keys_dev, (size_t)rows * sizeof(uint32_t), cudaMemcpyDeviceToHost);
+                if (ce != cudaSuccess) return fail(500, "cudaMemcpy keys");
+                for (size_t i = 0; i < (size_t)rows; ++i) {
+                    if (hkeys[i] >= num_groups) return fail(400, "group key out of range");
+                }
+            }
             std::vector<uint64_t> g(num_groups);
             matrix_gpu_group_reduce_dev(keys_dev, col->device_ptr(), rows, num_groups, op, pred, has_where, g.data());
             cudaDeviceSynchronize();
@@ -1004,10 +1026,18 @@ private:
                     colptr = (const uint32_t*)dit->second->codes.device_ptr();
                 } else if (mit != table->meta_wal.end()) {
                     colptr = (const uint32_t*)table->meta[col]->device_ptr();
-                    if      (kind == "eq")      { mf.kind = M10Filter::EQ;      mf.lo = (uint32_t)jnum(jget(f, "value")); mf.hi = mf.lo; }
-                    else if (kind == "le")      { mf.kind = M10Filter::LE;      mf.lo = 0; mf.hi = (uint32_t)jnum(jget(f, "value")); }
-                    else if (kind == "between") { mf.kind = M10Filter::BETWEEN; mf.lo = (uint32_t)jnum(jget(f, "lo")); mf.hi = (uint32_t)jnum(jget(f, "hi")); }
-                    else return fail(400, "bad filter kind");
+                    if (kind == "eq") {
+                        uint32_t v = 0; if (!j_u32(jget(f, "value"), v)) return fail(400, "bad filter value");
+                        mf.kind = M10Filter::EQ; mf.lo = v; mf.hi = v;
+                    } else if (kind == "le") {
+                        uint32_t v = 0; if (!j_u32(jget(f, "value"), v)) return fail(400, "bad filter value");
+                        mf.kind = M10Filter::LE; mf.lo = 0; mf.hi = v;
+                    } else if (kind == "between") {
+                        uint32_t lo = 0, hi = 0;
+                        if (!j_u32(jget(f, "lo"), lo) || !j_u32(jget(f, "hi"), hi)) return fail(400, "bad filter range");
+                        if (lo > hi) return fail(400, "bad filter range");
+                        mf.kind = M10Filter::BETWEEN; mf.lo = lo; mf.hi = hi;
+                    } else return fail(400, "bad filter kind");
                 } else return fail(400, "unknown filter column");
                 fptrs.push_back(colptr);
                 fs.push_back(mf);
@@ -1177,7 +1207,7 @@ private:
         }
         std::lock_guard<std::mutex> tlk(table->mu);
 
-        struct Resolved { M12Table::MetaWal* mw; TieredColumn* col; uint64_t row; uint64_t val; };
+        struct Resolved { M12Table::MetaWal* mw; TieredColumn* col; uint64_t row; uint64_t val; uint64_t lsn; };
         std::vector<Resolved> plan;
         plan.reserve(ups->a.size());
 
@@ -1220,20 +1250,32 @@ private:
                 if (dit == table->dicts.end()) return fail(500, "column missing");
                 col = &dit->second->codes;
             }
-            plan.push_back(Resolved{&mw, col, (uint64_t)rowd, val});
+            plan.push_back(Resolved{&mw, col, (uint64_t)rowd, val, 0});
         }
 
-        // Apply: append + delta + note; collect distinct WALs/comps.
+        // Append all to WALs (durable log) before publishing deltas.
         std::vector<M12Table::MetaWal*> wals;
         wals.reserve(plan.size());
+        uint64_t lsn_max = 0;
+        for (auto& r : plan) {
+            r.lsn = r.mw->wal->append(r.mw->col_idx, r.row, r.val);
+            if (!r.lsn) return fail(500, "wal append failed");
+            bool seenw = false; for (auto* w : wals) if (w == r.mw) { seenw = true; break; }
+            if (!seenw) wals.push_back(r.mw);
+            if (r.lsn > lsn_max) lsn_max = r.lsn;
+        }
+
+        // Commit each distinct WAL before publishing deltas. ACK durability boundary.
+        for (auto* w : wals) {
+            if (!w->wal->commit()) return fail(500, "wal commit failed");
+        }
+
+        // Publish deltas (compact + retry once on cap), then note; collect distinct comps.
 #if defined(MATRIX_USE_CUDA)
         std::vector<M12Table::MetaWal*> comps;
         comps.reserve(plan.size());
 #endif
-        uint64_t lsn_max = 0;
         for (auto& r : plan) {
-            uint64_t lsn = r.mw->wal->append(r.mw->col_idx, r.row, r.val);
-            if (!lsn) return fail(500, "wal append failed");
             if (!r.col->append_delta(r.row, r.val)) {
 #if defined(MATRIX_USE_CUDA)
                 if (r.mw->comp) r.mw->comp->compact_once((uint32_t*)r.col->device_ptr(), table->rows);
@@ -1242,20 +1284,14 @@ private:
             }
 #if defined(MATRIX_USE_CUDA)
             if (r.mw->comp) {
-                r.mw->comp->note(lsn);
+                r.mw->comp->note(r.lsn);
                 bool seen = false; for (auto* c : comps) if (c == r.mw) { seen = true; break; }
                 if (!seen) comps.push_back(r.mw);
             }
 #endif
-            bool seenw = false; for (auto* w : wals) if (w == r.mw) { seenw = true; break; }
-            if (!seenw) wals.push_back(r.mw);
-            if (lsn > lsn_max) lsn_max = lsn;
         }
 
-        // Commit each distinct WAL; then notify each distinct comp. ACK after commit.
-        for (auto* w : wals) {
-            if (!w->wal->commit()) return fail(500, "wal commit failed");
-        }
+        // Notify after publish+note.
 #if defined(MATRIX_USE_CUDA)
         for (auto* c : comps) { if (c->comp) c->comp->notify(); }
 #endif

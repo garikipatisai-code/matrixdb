@@ -65,11 +65,24 @@ def _load_lib(lib_path=None):
     return lib
 
 
+def _validate_table_name(name):
+    if not isinstance(name, str):
+        raise ValueError("table name must be str")
+    if not (1 <= len(name) <= 64):
+        raise ValueError("table name length must be 1..64")
+    import re
+    if not re.match(r'^[A-Za-z0-9_-]+$', name):
+        raise ValueError("table name must match [A-Za-z0-9_-]{1,64}")
+    return name
+
+
 class EmbeddedMatrixDB:
     def __init__(self, lib_path=None):
         self._lib = _load_lib(lib_path)
         self._db = mdb_db_t()
         self._tables = {}
+        self._dims = {}
+        self._handle_dims = {}
 
     def open(self, wal_dir):
         rc = self._lib.mdb_open(
@@ -91,6 +104,7 @@ class EmbeddedMatrixDB:
         raise RuntimeError(f"{where} rc={rc} err={msg}")
 
     def load_table(self, name, vecs_np, dtype="fp32", metas=None, dicts=None):
+        name = _validate_table_name(name)
         metas = metas or {}
         dicts = dicts or {}
         vecs = np.ascontiguousarray(vecs_np, dtype=np.float32)
@@ -151,17 +165,27 @@ class EmbeddedMatrixDB:
         )
         self._err(rc, "mdb_load_table")
         # keep refs alive for safety (vecs/metas/dicts backing memory)
-        self._tables[name if isinstance(name, str) else name.decode()] = {
+        self._tables[name] = {
             "handle": t, "vecs": vecs, "meta_bufs": meta_bufs, "dict_code_bufs": dict_code_bufs,
-            "dict_str_arrays": dict_str_arrays,
+            "dict_str_arrays": dict_str_arrays, "dim": int(dim),
         }
+        self._dims[name] = int(dim)
+        try:
+            self._handle_dims[int(t.value)] = int(dim)
+        except Exception:
+            pass
         return t
 
     def upsert_batch(self, table, col_ids, row_ids, values):
-        col = np.ascontiguousarray(col_ids, dtype=np.uint32)
-        rows = np.ascontiguousarray(row_ids, dtype=np.uint64)
-        vals = np.ascontiguousarray(values, dtype=np.uint64)
-        n = len(col)
+        col_l = list(col_ids); row_l = list(row_ids); val_l = list(values)
+        n = len(col_l)
+        if not (len(row_l) == n and len(val_l) == n):
+            raise ValueError("upsert_batch: col/row/val lengths must match")
+        if not (1 <= n <= 100000):
+            raise ValueError("upsert_batch: n must be in 1..100000")
+        col = np.ascontiguousarray(col_l, dtype=np.uint32)
+        rows = np.ascontiguousarray(row_l, dtype=np.uint64)
+        vals = np.ascontiguousarray(val_l, dtype=np.uint64)
         rc = self._lib.mdb_upsert_batch(
             self._db, table,
             col.ctypes.data_as(ctypes.POINTER(c_u32)),
@@ -174,8 +198,22 @@ class EmbeddedMatrixDB:
 
     def vector_search(self, table, query, k, quant=1, filters=None):
         filters = filters or []
-        q = np.ascontiguousarray(query, dtype=np.float32)
         k = int(k)
+        if not (1 <= k <= 32):
+            raise ValueError("vector_search: k must be in 1..32")
+        q = np.asarray(query, dtype=np.float32).ravel()
+        # resolve expected dim from name or handle
+        dim = None
+        if isinstance(table, str):
+            dim = self._dims.get(table)
+        else:
+            try:
+                dim = self._handle_dims.get(int(table.value))
+            except Exception:
+                dim = None
+        if dim is not None and q.shape[0] != dim:
+            raise ValueError(f"vector_search: query dim {q.shape[0]} != table dim {dim}")
+        q = np.ascontiguousarray(q, dtype=np.float32)
         out_ids = (c_u32 * k)()
         out_scores = (c_f32 * k)()
         out_n = c_int(0)

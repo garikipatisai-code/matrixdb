@@ -101,6 +101,14 @@ print(c.vector_search("docs", q, k=10, quant="fp16", filters=[{"col":"tenant","k
 print(c.aggregate("docs", "price", op="sum", group_by="tenant"))
 ```
 
+Embedded (in-process, no daemon):
+
+```python
+from matrixdb import embedded
+db = embedded.open("docs", dim=128, quant="fp16")
+print(db.search(q, k=10))
+```
+
 Run: `pip install -e ./python` then `matrixdbd 8080 --http --wal ./wal`.
 
 ## M13 final 1M head-to-head (P2200, 2026-12-05)
@@ -115,6 +123,25 @@ Final 1M (N=1,000,000 dim=128 K=10 muts=1000, fp16, threads=12, WAL=True, sel 0.
 
 Repro: `bash scripts/run_m13_colab_l4.sh`
 Caveat: Qdrant in-process `:memory:` (+payload indexes/DOT/default HNSW, 17-21s filtered scan) = honest local-mode cost; P1 is client-API cost (MDB 2xHTTP/row, Qdrant in-process, DuckDB 1 txn) — not an engine win; DuckDB brute-force (no vector index); MDB wall reported (handicaps MDB); P3 MDB unfiltered only (M12 limit) vs DuckDB filt+unfilt, Qdrant N/A; fp16, recall 1.00 exact.
+
+## M13.1 even-ground 1M (P2200, hardened, 2026-12-05)
+
+Even-ground 1M (1M×128, K=10, sel 0.1028, 2 warmups, median/p99 ×10, recall@10 1.00 ×4; P2200 sm_61, git=ba99b06 bin ad9a7060, lib rebuilt from ba99b06+tree hardened, duckdb 2.0.1, qdrant 1.20.0, fp16, threads=12, WAL on, nproc=12). Exit 0, no cherry-pick.
+
+| Workload | MDB-embedded | MDB-http | Qdrant | DuckDB |
+|---|---:|---:|---:|---:|
+| P1 mutations 1k (med/p99 ms) | 18.040 / 18.823 | 6.264 / 6.574 | 9.933 / 10.435 | 544.102 / 550.694 |
+| P2 AND top-K (med/p99 ms) | 5.164 / 6.235 | 5.723 / 7.548 | 17038.456 / 17535.282 | 48.001 / 48.164 |
+| P3 GROUP BY unfilt (med/p99 ms) | 2.191 / 2.586 | 1.281 / 1.293 | N/A | filt 4.499/4.546 · unfilt 4.357/4.449 |
+
+Parity all True (recall@10 1.00 ×4). P1 is client-API cost (transports differ: emb per-mutation loop vs HTTP single GROUP_COMMIT batch vs Qdrant in-process vs DuckDB 1 txn) — not an engine race. HTTP wall includes JSON (handicaps MDB-http). DuckDB brute-force (no index). Qdrant `:memory:` local. P3 MDB unfiltered-only (M12 where==agg-col). fp16 disclosed.
+
+```python
+from matrixdb import embedded
+db = embedded.open("docs", dim=128, quant="fp16")
+print(db.search(q, k=10))
+```
+Keep-alive: HTTP `Connection: keep-alive` (KA_OK). Batch: `upsert_batch` 1000 rows / 3.585ms atomic. Colab note: L4 rerun queued (`scripts/run_m13_colab_l4.sh`; Colab L4, free).
 
 ## 3-GPU scaling (T4 + L4 verified)
 

@@ -9,6 +9,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <cstdint>
 #include <cerrno>
 #include <exception>
 #include <algorithm>
@@ -62,6 +63,18 @@ static int fail(mdb_db_t db, int code, const std::string& msg) {
     return code;
 }
 
+static bool valid_name(const char* s) {
+    if (!s) return false;
+    size_t n = 0;
+    for (const char* p = s; *p; ++p, ++n) {
+        char c = *p;
+        bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-';
+        if (!ok) return false;
+        if (n >= 64) return false;
+    }
+    return n >= 1 && n <= 64;
+}
+
 extern "C" {
 
 int mdb_open(const char* wal_dir, mdb_db_t* out_db) {
@@ -105,6 +118,7 @@ int mdb_load_table(mdb_db_t db, const char* name, const float* vecs_f32, int dty
                    const uint32_t** dict_codes, const char** dict_names, const char*** dict_strings, const size_t* dict_nstr, size_t ndict,
                    mdb_table_t* out_table) {
     if (!db || !name || !vecs_f32 || !out_table) return fail(db, MDB_ERR_NULL, "null arg");
+    if (!valid_name(name)) return fail(db, MDB_ERR_BOUNDS, "bad table name");
     if (nmeta > 0 && (!metas || !meta_names)) return fail(db, MDB_ERR_NULL, "null meta args");
     if (ndict > 0 && (!dict_codes || !dict_names || !dict_strings || !dict_nstr)) return fail(db, MDB_ERR_NULL, "null dict args");
     try {
@@ -211,24 +225,62 @@ int mdb_load_table(mdb_db_t db, const char* name, const float* vecs_f32, int dty
 }
 
 int mdb_upsert_batch(mdb_db_t db, mdb_table_t t, const uint32_t* col_ids, const uint64_t* row_ids, const uint64_t* values, size_t count) {
-    (void)col_ids; (void)row_ids; (void)values; (void)count;
     if (!db || !t) return fail(db, MDB_ERR_NULL, "null arg");
-    if (count < 1 || count > 1000000) return fail(db, MDB_ERR_BOUNDS, "bad count");
+    if (count < 1 || count > 100000) return fail(db, MDB_ERR_BOUNDS, "bad count");
+    if (!col_ids || !row_ids || !values) return fail(db, MDB_ERR_NULL, "null arg");
     std::lock_guard<std::mutex> lk(t->mu);
-    std::vector<WAL*> used_wals; std::vector<Compactor*> used_comps;
-    auto mark = [&](WAL* w, Compactor* c){ for (auto* x : used_wals) if (x==w) goto havew; used_wals.push_back(w); havew:; for (auto* y : used_comps) if (y==c) return; used_comps.push_back(c); };
+
+    struct Item { TieredColumn* col; WAL* wal; Compactor* comp; uint32_t cid; uint64_t row; uint64_t val; uint64_t lsn; };
+    std::vector<Item> plan;
+    plan.reserve(count);
+    // Validate ALL before mutating (no append/delta/note/commit/notify).
     for (size_t i = 0; i < count; ++i) {
         uint32_t cid = col_ids[i]; uint64_t row = row_ids[i]; uint64_t val = values[i];
         if (row >= t->rows) return fail(db, MDB_ERR_BOUNDS, "row OOB");
         TieredColumn* col = nullptr; WAL* wal = nullptr; Compactor* comp = nullptr;
-        if (cid < t->metas.size()) { col = t->metas[cid].get(); wal = t->meta_wals[cid].get(); comp = t->meta_comps[cid].get(); }
-        else { size_t di = cid - t->metas.size(); if (di < t->dicts.size()) { auto& d = t->dicts[di]; col = &d->dict->codes; wal = d->wal.get(); comp = d->comp.get(); } else return fail(db, MDB_ERR_BOUNDS, "col OOB"); }
-        uint64_t lsn = wal->append(cid, row, val);
-        if (lsn == 0 || !wal->ok()) return fail(db, MDB_ERR_IO, "wal append");
-        if (!col->append_delta(row, val)) { auto r = comp->compact_once((uint32_t*)col->device_ptr(), t->rows); if (!r.ok) return fail(db, MDB_ERR_UNKNOWN, r.error.c_str()); if (!col->append_delta(row, val)) return fail(db, MDB_ERR_UNKNOWN, "delta cap"); }
-        comp->note(lsn); mark(wal, comp);
+        if (cid < t->metas.size()) {
+            if (val > (uint64_t)UINT32_MAX) return fail(db, MDB_ERR_BOUNDS, "u32 val OOB");
+            col = t->metas[cid].get(); wal = t->meta_wals[cid].get(); comp = t->meta_comps[cid].get();
+        } else {
+            size_t di = cid - t->metas.size();
+            if (di < t->dicts.size()) {
+                auto& d = t->dicts[di];
+                if (val >= d->dict->id2str.size()) return fail(db, MDB_ERR_BOUNDS, "dict val OOB");
+                col = &d->dict->codes; wal = d->wal.get(); comp = d->comp.get();
+            } else return fail(db, MDB_ERR_BOUNDS, "col OOB");
+        }
+        if (!col || !wal || !comp) return fail(db, MDB_ERR_NULL, "null column state");
+        plan.push_back(Item{col, wal, comp, cid, row, val, 0});
     }
+
+    // Append all to WALs (durable log) before publishing deltas.
+    std::vector<WAL*> used_wals;
+    used_wals.reserve(plan.size());
+    for (auto& it : plan) {
+        it.lsn = it.wal->append(it.cid, it.row, it.val);
+        if (it.lsn == 0 || !it.wal->ok()) return fail(db, MDB_ERR_IO, "wal append");
+        bool seen = false; for (auto* w : used_wals) if (w == it.wal) { seen = true; break; }
+        if (!seen) used_wals.push_back(it.wal);
+    }
+
+    // Commit all WALs before publishing deltas (ACK durability boundary).
     for (auto* w : used_wals) if (!w->commit()) return fail(db, MDB_ERR_IO, "wal commit");
+
+    // Publish deltas (compact + retry once on cap), then note.
+    std::vector<Compactor*> used_comps;
+    used_comps.reserve(plan.size());
+    for (auto& it : plan) {
+        if (!it.col->append_delta(it.row, it.val)) {
+            auto r = it.comp->compact_once((uint32_t*)it.col->device_ptr(), t->rows);
+            if (!r.ok) return fail(db, MDB_ERR_UNKNOWN, r.error.c_str());
+            if (!it.col->append_delta(it.row, it.val)) return fail(db, MDB_ERR_UNKNOWN, "delta cap");
+        }
+        it.comp->note(it.lsn);
+        bool seen = false; for (auto* c : used_comps) if (c == it.comp) { seen = true; break; }
+        if (!seen) used_comps.push_back(it.comp);
+    }
+
+    // Notify after publish+note.
     for (auto* c : used_comps) c->notify();
     return MDB_OK;
 }
@@ -417,7 +469,7 @@ int mdb_aggregate(mdb_db_t db, mdb_table_t t, uint32_t val_col, int op, uint32_t
   };
   TieredColumn *vcol = nullptr, *gcol = nullptr; Compactor *vcomp = nullptr, *gcomp = nullptr;
   if (!col_of(val_col, vcol, vcomp)) return fail(db, MDB_ERR_BOUNDS, "val col OOB");
-  if (has_group) { if (!col_of(grp_col, gcol, gcomp) || grp_col == val_col) { if (grp_col == val_col && false) {} } if (!gcol) return fail(db, MDB_ERR_BOUNDS, "grp col OOB"); }
+  if (has_group) { if (!col_of(grp_col, gcol, gcomp)) return fail(db, MDB_ERR_BOUNDS, "grp col OOB"); if (!gcol) return fail(db, MDB_ERR_BOUNDS, "grp col OOB"); }
   if (vcol->delta_count() > 0) { auto r = vcomp->compact_once((uint32_t*)vcol->device_ptr(), t->rows); if (!r.ok) return fail(db, MDB_ERR_UNKNOWN, r.error.c_str()); }
   if (gcol && gcol->delta_count() > 0) { auto r = gcomp->compact_once((uint32_t*)gcol->device_ptr(), t->rows); if (!r.ok) return fail(db, MDB_ERR_UNKNOWN, r.error.c_str()); }
   MatrixPredicate pred; pred.cmp = MatrixCmp::EQ; pred.a = 0; pred.b = 0;
@@ -430,7 +482,23 @@ int mdb_aggregate(mdb_db_t db, mdb_table_t t, uint32_t val_col, int op, uint32_t
   }
   const void* kdev = gcol->device_ptr();
   uint32_t ngroups = 4096;
-  // dict group: exact size (access id2str exactly as the dict struct in this file does — adapt: t->dicts[di]->dict.id2str OR ->id2str; keep whichever compiles per step-1 grep)
+  if (grp_col >= (uint32_t)nmeta) {
+    uint32_t di = grp_col - (uint32_t)nmeta;
+    if (di < t->dicts.size()) {
+      auto* d = t->dicts[di].get();
+      ngroups = (uint32_t)d->dict->id2str.size();
+      if (ngroups == 0 || ngroups > 4096) return fail(db, MDB_ERR_BOUNDS, "dict ngroups OOB");
+    }
+  }
+  // Pre-validate all group keys < ngroups before any GPU group work (defensive: no silent OOB).
+  {
+    std::vector<uint32_t> hkeys(n);
+    cudaError_t ce = cudaMemcpy(hkeys.data(), kdev, n * sizeof(uint32_t), cudaMemcpyDeviceToHost);
+    if (ce != cudaSuccess) return fail(db, MDB_ERR_UNKNOWN, "cudaMemcpy keys");
+    for (size_t i = 0; i < n; ++i) {
+      if (hkeys[i] >= ngroups) return fail(db, MDB_ERR_BOUNDS, "group key OOB");
+    }
+  }
   *out_ngroups = ngroups;
   std::vector<uint64_t> out(ngroups, 0);
   matrix_gpu_group_reduce_dev(kdev, vdev, n, ngroups, aop, pred, false, out.data(), nullptr, nullptr, 0, nullptr);

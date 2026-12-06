@@ -515,3 +515,14 @@ the durable part.*
 - **P3 GROUP BY:** MatrixDB unfiltered 1.411 / 2.224 ms; Qdrant N/A (not zero); DuckDB filtered 4.861 / 5.829 ms, unfiltered 4.732 / 5.688 ms. Parity all True.
 - **Caveats:** Qdrant in-process `:memory:` (transport favors Qdrant) + payload indexes (KEYWORD/KEYWORD/INTEGER) + DOT + default HNSW + 17-21s filtered scan = honest local-mode cost; DuckDB brute-force scan (no vector index); MatrixDB gpu_ms internal vs HTTP wall — wall reported (handicaps MDB); P3 asymmetry (MDB unfiltered only, M12 where==agg-col limit) vs DuckDB filtered+unfiltered; fp16 quant disclosed, recall 1.00 exact; nproc=12, P2200 CC6.1.
 - **Micro/critics:** S1/S2 micro (M11 rig): WAL GROUP 2.43M / SYNC 1.40M ops/s, replay 22.5ms (tmpfs). SMOKE (100k, exit 0): recall 1.00x3, P3 parity True, SMOKE_OK. Fairness PASS-with-debt (no strawman; disclosures applied); security PASS-with-debt (D1 mkdtemp outdir + sha print; D2 pinned checkout/pins; no traced remote path). Prior b36e52b; this step pending.
+
+## 19. 2026-12-05 M13.1 even-ground 1M head-to-head (GPU-verified, hardened, Quadro P2200 CC6.1)
+
+- **What (FINAL, hardened):** Even-ground 1M (1M×128, K=10, 2 warmups, median/p99 ×10, sel 0.1028, recall@10 1.00 ×4) on P2200 sm_61; git=ba99b06 (bin ad9a7060), lib rebuilt from ba99b06+tree (hardened), duckdb 2.0.1, qdrant 1.20.0, quant fp16, threads=12, WAL=True, nproc=12. Exit 0, no cherry-pick. Extends §18 M13.
+- **P1 mutations (1k, write, client API):** MDB-embedded 18.040/18.823; MDB-http 6.264/6.574; Qdrant 9.933/10.435; DuckDB 544.102/550.694 ms.
+- **P2 AND top-K (sel 0.1028):** MDB-embedded 5.164/6.235; MDB-http 5.723/7.548; Qdrant 17038.456/17535.282; DuckDB 48.001/48.164 ms (recall@10 1.00 ×4).
+- **P3 GROUP BY (unfiltered):** MDB-embedded 2.191/2.586; MDB-http 1.281/1.293; Qdrant N/A; DuckDB filtered 4.499/4.546 + unfiltered 4.357/4.449 ms. Parity all True.
+- **Evidence:** SMOKE2/EMB_OK/bisect verdicts; keep-alive KA_OK; batch 1000/3.585ms atomic; SEC_OK + SEC2_OK. Code CLOSE (fix batch verified). Security PASS-with-debt → CLOSE on H1-H3+L1-L2.
+- **Debt:** resolved H1-H3+L1-L2. Remaining OPEN: F2 engine fallback (needs own spec); F3 dir-fsync best-effort; Colab L4 rerun queued.
+- **Caveats:** P1 transports differ (embedded per-mutation loop vs HTTP single GROUP_COMMIT batch vs Qdrant in-process vs DuckDB 1 txn — client API cost, not engine race); HTTP wall-clock includes JSON (handicaps MDB-http); fp16 disclosed; DuckDB brute-force, no index; Qdrant `:memory:` local; P3 MDB unfiltered-only (M12 where==agg-col); fused-family 10% floor (M10.1, L4 will re-resolve); runs=10, warmup=2, nproc=12; no cherry-pick (full logs).
+- **Status:** M13.1 VERIFIED (hardened). M10-M13 locked; Colab L4 rerun queued. Canonical: docs/METRICS_LEDGER.md §M13.1-EVEN-GROUND-1M.

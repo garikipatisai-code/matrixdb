@@ -230,3 +230,20 @@ b1c7dd7, 387853d, 52cdfd7, 3bcb057, 690da12, 004a18d, f25abde, 0d0ff2a, ed600ae,
 - Critics: fairness PASS-with-debt (no strawman; disclosures applied); security PASS-with-debt (D1 mkdtemp outdir + sha print; D2 pinned checkout/pins; no traced remote path).
 - Commits: prior b36e52b; this step pending.
 - Reproducibility rerun (same binary, seeded): P1 532.4/10.9/538.5 ms; P2 6.20/18448.6/48.37 ms recall 1.00x3; P3 1.68/N/A/4.57/4.35 parity True. Conclusion unchanged; run-to-run noise ~5-20% on shared P2200 host.
+
+## M13.1-EVEN-GROUND-1M — Even-ground 1M head-to-head (GPU-verified, hardened, Quadro P2200 CC6.1)
+
+- **Config (FINAL, hardened tree):** exit 0, N=1M×128, K=10, 2 warmups, median/p99 ×10, selectivity 0.1028, recall@10 1.00 ×4, P2200 sm_61, nproc=12, threads=12, WAL=True, quant=fp16. git=ba99b06 (bin ad9a7060), duckdb 2.0.1, qdrant 1.20.0. Lib rebuilt from ba99b06+tree (hardened). No cherry-pick (full logs).
+
+| Workload | MDB-embedded med/p99 (ms) | MDB-http med/p99 (ms) | Qdrant med/p99 (ms) | DuckDB med/p99 (ms) |
+|---|---:|---:|---:|---:|
+| P1 mutations (1k, write, client API) | 18.040 / 18.823 | 6.264 / 6.574 | 9.933 / 10.435 | 544.102 / 550.694 |
+| P2 AND top-K (sel 0.1028, recall@10 1.00 ×4) | 5.164 / 6.235 | 5.723 / 7.548 | 17038.456 / 17535.282 | 48.001 / 48.164 |
+| P3 GROUP BY (unfiltered) | 2.191 / 2.586 | 1.281 / 1.293 | N/A | filtered 4.499 / 4.546; unfiltered 4.357 / 4.449 |
+
+- **Parity:** all True. Recall@10 1.00 ×4.
+- **Provenance:** git=ba99b06, bin ad9a7060, lib rebuilt from ba99b06+tree (hardened), duckdb 2.0.1, qdrant 1.20.0, quant fp16, threads=12, WAL=True, P2200 CC6.1.
+- **Evidence (this milestone):** SMOKE2/EMB_OK/bisect verdicts recorded; keep-alive KA_OK; batch 1000/3.585ms atomic; SEC_OK + SEC2_OK; code CLOSE (fix batch verified); security PASS-with-debt → CLOSE on H1-H3+L1-L2.
+- **Debt resolved:** H1-H3, L1-L2 closed (security). Code fix batch verified (CLOSE).
+- **Remaining debt (OPEN):** F2 engine fallback recorded OPEN (needs own spec); F3 dir-fsync best-effort; Colab L4 rerun queued.
+- **Caveats:** P1 transports differ (embedded per-mutation loop vs HTTP single GROUP_COMMIT batch vs Qdrant in-process vs DuckDB 1 txn — client API cost, not engine race); HTTP wall-clock includes JSON (handicaps MDB-http); fp16 disclosed; DuckDB brute-force, no index; Qdrant `:memory:` local; P3 MDB unfiltered-only (M12 where==agg-col limit); fused-family 10% floor (M10.1, L4 will re-resolve); runs=10, warmup=2, nproc=12; no cherry-pick (full logs).

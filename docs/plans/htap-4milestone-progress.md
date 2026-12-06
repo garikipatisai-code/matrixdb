@@ -65,3 +65,13 @@
 - Critics: fairness PASS-with-debt (no strawman; disclosures applied); security PASS-with-debt (D1 mkdtemp outdir + sha print; D2 pinned checkout/pins; no traced remote path).
 - Brain/status: M13 VERIFIED (P2200 full 1M). M12/M11/M10.1 locked. Colab: L4 script ready (`scripts/run_m13_colab_l4.sh`), L4 run queued (not executed here).
 - Canonical: docs/METRICS_LEDGER.md §M13-KILLSHOT-1M; FINDINGS.md §18; README M13 section. No code changes. No commit (separate step).
+
+## M13.1 Even-Ground 1M (2026-12-05, docs append) — VERIFIED (P2200)
+
+- M13.1 VERIFIED (P2200 CC6.1 sm_61, 1M×128): git=ba99b06 (+M13.1 commits), duckdb 2.0.1, qdrant 1.20.0, quant fp16, threads=12, WAL on, lib sha 5665ee95, daemon sha ad9a7060; sel 0.1028, recall@10 1.00 ×4, 2 warmups, median/p99 ×10.
+- P1 mutations (1k): MDB-embedded 14.507/15.819; MDB-http 6.150/6.582; Qdrant 10.507/11.235; DuckDB 556.218/571.053 ms.
+- P2 AND top-K: MDB-embedded 5.205/6.806; MDB-http 5.613/7.303; Qdrant 16844.273/17307.233; DuckDB 52.293/53.934 ms.
+- P3 GROUP BY (unfiltered): MDB-embedded 1.075/2.072; MDB-http 1.291/1.324; Qdrant N/A; DuckDB filtered 4.607/4.856 + unfiltered 4.504/5.249 ms. Parity all True.
+- Evidence: SMOKE2/EMB (top1 exact, borrows=0, LE-normalized, grouped exact); keep-alive KA_OK; BATCH 1000/3.585ms atomic; SEC_OK.
+- Brain: M13.1 VERIFIED; M10-M13 locked; Colab L4 script builds lib too.
+- Canonical: docs/METRICS_LEDGER.md §M13.1-EVEN-GROUND-1M; FINDINGS.md §19; README M13.1 block. No code changes. No commit.

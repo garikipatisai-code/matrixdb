@@ -35,8 +35,9 @@ import urllib.error
 import urllib.request
 
 # venv site-packages (system python is PEP-668 managed)
-for _sp in ("/tmp/opencode/m13/venv/lib/python3.14/site-packages",):
-    if _sp not in sys.path:
+for _sp in ("/tmp/opencode/m13/venv/lib/python3.12/site-packages",
+            "/tmp/opencode/m13/venv/lib/python3.14/site-packages"):
+    if os.path.isdir(_sp) and _sp not in sys.path:
         sys.path.insert(0, _sp)
 
 import numpy as np
@@ -46,6 +47,7 @@ import duckdb
 import qdrant_client as _qdrant_client_mod
 from qdrant_client import QdrantClient, models
 from matrixdb import MatrixDBClient
+from matrixdb.embedded import EmbeddedMatrixDB
 
 PORT = 18085
 BIN = os.environ.get("MATRIXDBD_BIN", "/tmp/opencode/m12/matrixdbd_cuda")
@@ -55,6 +57,7 @@ BASE = f"http://127.0.0.1:{PORT}"
 OUTDIR = tempfile.mkdtemp(prefix="m13_")
 DLOG = os.path.join(OUTDIR, "d.log")
 WAL = os.path.join(OUTDIR, "wal")
+EMB_WAL = os.path.join(OUTDIR, "wal_embedded")
 PQ_PATH = os.path.join(OUTDIR, "data.parquet")
 RESULTS = os.path.join(OUTDIR, "results.json")
 DIM = 128
@@ -64,6 +67,7 @@ TABLE = "m13"
 THREADS = 12
 QUANT = "fp16"
 WAL_ENABLED = True
+MATRIXDB_LIB = os.environ.get("MATRIXDB_LIB", "./libmatrixdb_embedded.so")
 
 
 def git_rev_short():
@@ -263,19 +267,24 @@ def write_parquet(ds, path):
 # --------------------------------------------------------------------------- #
 # engine drivers: each returns an object with .p1/.p2/.p3 bench dicts
 # --------------------------------------------------------------------------- #
-def run_matrixdb(ds, muts, post_acl, post_price, warmup, runs):
-    # P1 transports differ: MDB 2×HTTP/row, Qdrant 1 in-process call/row,
-    # DuckDB 1 txn; P1 = client API cost (not apples-to-apples transport).
-    client = MatrixDBClient(BASE)
+def run_matrixdb_http(ds, muts, post_acl, post_price, warmup, runs):
+    # P1 = client API cost (not apples-to-apples transport/batching across engines).
+    # HTTP: one shared keep-alive client (conn reuse automatic) + upsert_batch for
+    # all 1000 mutations in a single call (one GROUP_COMMIT) for the HTTP column.
+    client = MatrixDBClient(BASE)  # single instance reused across phases (keep-alive)
     client.load_parquet(TABLE, PQ_PATH, vector="vector", dim=DIM,
                         meta=["price"], dicts=["tenant", "acl"], quant=QUANT)
     _, tenant_strings = dict_codes(ds["tenant"])
 
+    # Prebuild batch payload: 2 updates per mutation (acl + price) = 2000 items.
+    batch_updates = []
+    for r, new_acl, new_price in muts:
+        batch_updates.append(("acl", r, new_acl))
+        batch_updates.append(("price", r, new_price))
+
     def p1():
-        # 2 HTTP calls per mutation (acl + price) = 2×HTTP/row.
-        for r, new_acl, new_price in muts:
-            client.upsert(TABLE, "acl", r, new_acl)
-            client.upsert(TABLE, "price", r, new_price)
+        # 1 HTTP upsert_batch call / P1 (all 1000 muts, one GROUP_COMMIT).
+        client.upsert_batch(TABLE, batch_updates)
 
     filters = [
         {"col": "tenant", "kind": "eq", "value": "acme"},
@@ -298,6 +307,73 @@ def run_matrixdb(ds, muts, post_acl, post_price, warmup, runs):
         "p3": bench(p3, warmup, runs),
         "tenant_strings": tenant_strings,
     }
+
+
+def run_matrixdb_embedded(ds, muts, post_acl, post_price, warmup, runs):
+    # Embedded (in-process, no HTTP). P1 uses a per-mutation upsert_batch(n=2)
+    # loop (no single-upsert API in embedded; in-process call). Documents client
+    # API / transport cost differences (P1 not apples-to-apples across engines).
+    os.makedirs(EMB_WAL, exist_ok=True)
+    emb = EmbeddedMatrixDB(MATRIXDB_LIB)
+    emb.open(EMB_WAL)
+
+    # Column index mapping (load order): metas=[price] -> 0; dicts=[tenant,acl] -> 1,2
+    price_col, tenant_col, acl_col = 0, 1, 2
+    tenant_codes, tenant_strings = dict_codes(ds["tenant"])
+    acl_codes, acl_strings = dict_codes(ds["acl"])
+    acl_code = {name: i for i, name in enumerate(acl_strings)}
+
+    t = emb.load_table(
+        TABLE,
+        ds["vec"],
+        dtype="fp16",
+        metas={"price": ds["price"].astype(np.uint32)},
+        dicts={
+            "tenant": (tenant_codes.astype(np.uint32), tenant_strings),
+            "acl": (acl_codes.astype(np.uint32), acl_strings),
+        },
+    )
+
+    # P1: loop, 1 in-process upsert_batch(2 cols) per mutation.
+    def p1():
+        for r, new_acl, new_price in muts:
+            emb.upsert_batch(
+                t,
+                np.array([acl_col, price_col], dtype=np.uint32),
+                np.array([r, r], dtype=np.uint64),
+                np.array([acl_code[new_acl], int(new_price)], dtype=np.uint64),
+            )
+
+    acme_code = tenant_strings.index("acme")
+    public_code = acl_strings.index("public")
+    filters = [
+        (tenant_col, 0, acme_code, 0),  # tenant == acme (dict EQ)
+        (acl_col, 0, public_code, 0),   # acl == public (dict EQ)
+        (price_col, 1, 150, 0),         # price <= 150 (meta LE)
+    ]
+
+    last_borrows = {"v": 0}
+
+    def p2():
+        ids, _scores, _gpu_ms, borrows = emb.vector_search(
+            t, ds["query"], k=K, quant=1, filters=filters)
+        last_borrows["v"] = int(borrows)
+        return [int(x) for x in ids]
+
+    def p3():
+        # Unfiltered GROUP BY tenant SUM(price) (same parity target as HTTP).
+        g = emb.aggregate(t, price_col, op="sum", group_by=tenant_col)
+        return [{"id": int(k), "value": int(v)} for k, v in g.items()]
+
+    out = {
+        "p1": bench(p1, warmup, runs),
+        "p2": bench(p2, warmup, runs),
+        "p3": bench(p3, warmup, runs),
+        "tenant_strings": tenant_strings,
+        "cold_borrows": last_borrows["v"],
+    }
+    emb.close()
+    return out
 
 
 def run_qdrant(ds, muts, post_acl, post_price, warmup, runs):
@@ -445,19 +521,19 @@ def main():
     numpy_set = set(numpy_ids)
     print(f"numpy exact top{K}={numpy_ids}")
 
-    # ---- MatrixDB ----
+    # ---- MatrixDB HTTP (keep-alive client, upsert_batch P1) ----
     kill_stale()
     subprocess.run(["rm", "-rf", WAL], check=False)
     write_parquet(ds, PQ_PATH)
     proc = start_daemon()
-    mdb = None
+    mdb_http = None
     try:
         h = wait_health()
         if h is None:
             print("FATAL: matrixdb health never 200; see", DLOG)
             return 1
         print(f"matrixdb health={json.dumps(h)}")
-        mdb = run_matrixdb(ds, muts, post_acl, post_price, warmup, runs)
+        mdb_http = run_matrixdb_http(ds, muts, post_acl, post_price, warmup, runs)
     finally:
         try:
             proc.terminate()
@@ -472,6 +548,11 @@ def main():
         except Exception:
             pass
 
+    # ---- MatrixDB embedded (in-process, no HTTP) ----
+    subprocess.run(["rm", "-rf", EMB_WAL], check=False)
+    mdb_emb = run_matrixdb_embedded(ds, muts, post_acl, post_price, warmup, runs)
+    print(f"embedded cold_borrows={mdb_emb.get('cold_borrows')} (P2 last call)")
+
     qdr = run_qdrant(ds, muts, post_acl, post_price, warmup, runs)
     ddb = run_duckdb(ds, muts, post_acl, post_price, warmup, runs)
 
@@ -481,25 +562,37 @@ def main():
             return 0.0
         return len(set(ids) & numpy_set) / float(K)
 
-    mdb_rec = recall(mdb["p2"]["ret"])
+    mdb_http_rec = recall(mdb_http["p2"]["ret"])
+    mdb_emb_rec = recall(mdb_emb["p2"]["ret"])
     qdr_rec = recall(qdr["p2"]["ret"])
     ddb_rec = recall(ddb["p2"]["ret"])
 
     # ---- P3 parity ----
-    # MatrixDB: unfiltered GROUP BY tenant (filtered variant N/A in M12 API).
+    # MatrixDB (HTTP+embedded): unfiltered GROUP BY tenant (filtered variant N/A in M12 API).
     # Explicit sorted (id,value) parity vs numpy codes first-seen order.
     _, tenant_strings = dict_codes(ds["tenant"])
-    mdb_groups_sorted = sorted((int(g["id"]), int(g["value"])) for g in mdb["p3"]["ret"])
+    def mdb_groups_sorted(res):
+        return sorted((int(g["id"]), int(g["value"])) for g in res)
+    mdb_http_groups_sorted = mdb_groups_sorted(mdb_http["p3"]["ret"])
+    mdb_emb_groups_sorted = mdb_groups_sorted(mdb_emb["p3"]["ret"])
     code_of = {name: i for i, name in enumerate(tenant_strings)}  # first-seen order
     np_unfiltered_by_code = {}
     for t, p in zip(ds["tenant"], post_price):
         c = code_of[t]
         np_unfiltered_by_code[c] = np_unfiltered_by_code.get(c, 0) + int(p)
     np_unfiltered_sorted = sorted(np_unfiltered_by_code.items())
-    mdb_p3_ok = mdb_groups_sorted == np_unfiltered_sorted
+    mdb_http_p3_ok = mdb_http_groups_sorted == np_unfiltered_sorted
+    mdb_emb_p3_ok = mdb_emb_groups_sorted == np_unfiltered_sorted
     # Name-keyed views for readability / DuckDB parity.
-    mdb_groups = {tenant_strings[i]: v for i, v in mdb_groups_sorted}
-    np_unfiltered = {tenant_strings[i]: v for i, v in np_unfiltered_sorted}
+    mdb_http_groups = {tenant_strings[i]: v for i, v in mdb_http_groups_sorted if i < len(tenant_strings)}
+    mdb_emb_groups = {tenant_strings[i]: v for i, v in mdb_emb_groups_sorted if i < len(tenant_strings)}
+    np_unfiltered = {tenant_strings[i]: v for i, v in np_unfiltered_sorted if i < len(tenant_strings)}
+    if len(mdb_http_groups) != len(mdb_http_groups_sorted):
+        print(f"WARN: mdb_http group ids out of range: kept={len(mdb_http_groups)} total={len(mdb_http_groups_sorted)} strings={len(tenant_strings)}")
+    if len(mdb_emb_groups) != len(mdb_emb_groups_sorted):
+        print(f"WARN: mdb_emb group ids out of range: kept={len(mdb_emb_groups)} total={len(mdb_emb_groups_sorted)} strings={len(tenant_strings)}")
+    assert len(mdb_http_groups) == len({i for i, _ in mdb_http_groups_sorted if i < len(tenant_strings)})
+    assert len(mdb_emb_groups) == len({i for i, _ in mdb_emb_groups_sorted if i < len(tenant_strings)})
 
     # DuckDB: filtered GROUP BY tenant (only acme survives the filter).
     ddb_rows = {r[0]: int(r[1]) for r in ddb["p3"]["ret"]}
@@ -515,40 +608,44 @@ def main():
     # ---- report ----
     print()
     print("=== RESULTS (median / p99 over %d runs, %d warmup) ===" % (runs, warmup))
-    hdr = (f"{'phase':<26} {'engine':<10} {'metric':<12} "
+    hdr = (f"{'phase':<26} {'engine':<12} {'metric':<12} "
            f"{'median':>11} {'p99':>11} {'recall@10':>10}")
     print(hdr)
     print("-" * len(hdr))
 
     def row(phase, eng, metric, d, rec="  -  "):
         if d is None:
-            print(f"{phase:<26} {eng:<10} {metric:<12} {'N/A':>11} {'N/A':>11} {rec:>10}")
+            print(f"{phase:<26} {eng:<12} {metric:<12} {'N/A':>11} {'N/A':>11} {rec:>10}")
             return
         rs = f"{rec:.2f}" if isinstance(rec, float) else rec
-        print(f"{phase:<26} {eng:<10} {metric:<12} "
+        print(f"{phase:<26} {eng:<12} {metric:<12} "
               f"{fmt(d['median_ms']):>11} {fmt(d['p99_ms']):>11} {rs:>10}")
 
-    for eng, r in (("MatrixDB", mdb), ("Qdrant", qdr), ("DuckDB", ddb)):
+    for eng, r in (("MDB-embedded", mdb_emb), ("MDB-http", mdb_http), ("Qdrant", qdr), ("DuckDB", ddb)):
         row("P1 mutations", eng, "write", r["p1"])
-    for eng, r, rec in (("MatrixDB", mdb, mdb_rec), ("Qdrant", qdr, qdr_rec),
-                        ("DuckDB", ddb, ddb_rec)):
+    for eng, r, rec in (("MDB-embedded", mdb_emb, mdb_emb_rec), ("MDB-http", mdb_http, mdb_http_rec),
+                        ("Qdrant", qdr, qdr_rec), ("DuckDB", ddb, ddb_rec)):
         row("P2 AND top-K", eng, "search", r["p2"], rec)
-    row("P3 GROUP BY (unfiltered)", "MatrixDB", "scan", mdb["p3"])  # unfiltered
-    row("P3 GROUP BY (n/a)", "Qdrant", "scan", None)                 # N/A
-    row("P3 GROUP BY (filtered)", "DuckDB", "scan", ddb["p3"])      # filtered
+    row("P3 GROUP BY (unfiltered)", "MDB-embedded", "scan", mdb_emb["p3"])  # unfiltered
+    row("P3 GROUP BY (unfiltered)", "MDB-http", "scan", mdb_http["p3"])      # unfiltered
+    row("P3 GROUP BY (n/a)", "Qdrant", "scan", None)                         # N/A
+    row("P3 GROUP BY (filtered)", "DuckDB", "scan", ddb["p3"])              # filtered
     row("P3 GROUP BY (unfiltered)", "DuckDB", "scan", ddb["p3_unfiltered"])  # unfiltered
 
     print()
-    print(f"recall@10  MatrixDB={mdb_rec:.2f}  Qdrant={qdr_rec:.2f}  "
-          f"DuckDB={ddb_rec:.2f}")
-    print(f"P3 parity  MatrixDB(unfiltered)={mdb_p3_ok}  "
+    print(f"recall@10  MDB-embedded={mdb_emb_rec:.2f}  MDB-http={mdb_http_rec:.2f}  "
+          f"Qdrant={qdr_rec:.2f}  DuckDB={ddb_rec:.2f}")
+    print(f"P3 parity  MDB-embedded(unfiltered)={mdb_emb_p3_ok}  MDB-http(unfiltered)={mdb_http_p3_ok}  "
           f"DuckDB(filtered)={ddb_p3_ok}  DuckDB(unfiltered)={ddbu_p3_ok}")
     print("P3 note: MatrixDB filtered GROUP BY N/A (M12 where==agg-col only); "
           "reported value is unfiltered GROUP BY tenant SUM(price).")
     print(f"matrixdb tenant dict order={tenant_strings}")
 
-    p1_note = ("P1 transports differ: MDB 2xHTTP/row, Qdrant 1 in-process call/row, "
-               "DuckDB 1 txn; P1 = client API cost (not apples-to-apples transport).")
+    p1_note = ("P1 transports/batching differ (client API cost, not apples-to-apples): "
+               "MDB-embedded 1 in-process upsert_batch(2 cols)/mutation loop; "
+               "MDB-http 1 HTTP upsert_batch call for all 1000 muts (one GROUP_COMMIT, keep-alive client reused); "
+               "Qdrant 1 in-process set_payload/row; DuckDB 1 txn. "
+               "P2: embedded in-process vs HTTP keep-alive. P3: both unfiltered GROUP BY tenant SUM(price).")
     results = {
         "N": N, "dim": DIM, "K": K, "runs": runs, "warmup": warmup,
         "smoke": args.smoke, "selectivity": sel,
@@ -563,14 +660,17 @@ def main():
         "hnsw_config": qdr.get("hnsw_config", "unknown"),
         "tenant_strings": tenant_strings,
         "numpy_topk": numpy_ids,
-        "recall": {"matrixdb": mdb_rec, "qdrant": qdr_rec, "duckdb": ddb_rec},
-        "p3_parity": {"matrixdb_unfiltered": mdb_p3_ok,
+        "recall": {"mdb_embedded": mdb_emb_rec, "mdb_http": mdb_http_rec, "qdrant": qdr_rec, "duckdb": ddb_rec},
+        "p3_parity": {"mdb_embedded_unfiltered": mdb_emb_p3_ok,
+                      "mdb_http_unfiltered": mdb_http_p3_ok,
                       "duckdb_filtered": ddb_p3_ok,
                       "duckdb_unfiltered": ddbu_p3_ok},
         "p3_note": "MatrixDB filtered GROUP BY N/A (M12 where==agg-col only)",
         "p1_note": p1_note,
         "engines": {
-            "matrixdb": {"p1": mdb["p1"], "p2": mdb["p2"], "p3": mdb["p3"]},
+            "mdb_embedded": {"p1": mdb_emb["p1"], "p2": mdb_emb["p2"], "p3": mdb_emb["p3"],
+                             "cold_borrows_p2_last": mdb_emb.get("cold_borrows")},
+            "mdb_http": {"p1": mdb_http["p1"], "p2": mdb_http["p2"], "p3": mdb_http["p3"]},
             "qdrant": {"p1": qdr["p1"], "p2": qdr["p2"], "p3": None},
             "duckdb": {"p1": ddb["p1"], "p2": ddb["p2"], "p3": ddb["p3"],
                        "p3_unfiltered": ddb["p3_unfiltered"]},
@@ -584,8 +684,11 @@ def main():
     # ---- smoke gate ----
     if args.smoke:
         ok = True
-        if mdb_rec != 1.0:
-            print(f"SMOKE FAIL: MatrixDB recall {mdb_rec} != 1.00")
+        if mdb_emb_rec != 1.0:
+            print(f"SMOKE FAIL: MDB-embedded recall {mdb_emb_rec} != 1.00")
+            ok = False
+        if mdb_http_rec != 1.0:
+            print(f"SMOKE FAIL: MDB-http recall {mdb_http_rec} != 1.00")
             ok = False
         if qdr_rec != 1.0:
             print(f"SMOKE FAIL: Qdrant recall {qdr_rec} != 1.00")
@@ -593,14 +696,20 @@ def main():
         if ddb_rec != 1.0:
             print(f"SMOKE FAIL: DuckDB recall {ddb_rec} != 1.00")
             ok = False
-        if not mdb_p3_ok:
-            print("SMOKE FAIL: MatrixDB P3 parity")
+        if not mdb_emb_p3_ok:
+            print("SMOKE FAIL: MDB-embedded P3 parity")
+            ok = False
+        if not mdb_http_p3_ok:
+            print("SMOKE FAIL: MDB-http P3 parity")
             ok = False
         if not ddb_p3_ok:
             print("SMOKE FAIL: DuckDB P3 parity")
             ok = False
         if not ddbu_p3_ok:
             print("SMOKE FAIL: DuckDB unfiltered P3 parity")
+            ok = False
+        if mdb_emb.get("cold_borrows", 0) != 0:
+            print(f"SMOKE FAIL: MDB-embedded cold_borrows {mdb_emb.get('cold_borrows')} != 0")
             ok = False
         if not ok:
             return 1

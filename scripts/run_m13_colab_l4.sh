@@ -5,13 +5,14 @@ set -euo pipefail
 
 usage() {
   cat <<'USAGE'
-Usage: run_m13_colab_l4.sh [--rows N] [--skip-10m] [--help]
+Usage: run_m13_colab_l4.sh [--rows N] [--skip-10m] [--rev REV] [--help]
 
 Run the M13 killshot benchmark (MatrixDB + Qdrant + DuckDB) on a Colab L4 GPU.
 
 Options:
   --rows N      Row count for the primary run (default: 1000000).
   --skip-10m    Skip the optional 10M-row MatrixDB-only pass.
+  --rev REV     Git rev to checkout (default: origin/main HEAD). Docs pin exact verified commit.
   --help        Show this help and exit 0.
 
 Notes:
@@ -25,6 +26,7 @@ USAGE
 
 ROWS=1000000
 SKIP_10M=0
+REV=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -40,6 +42,10 @@ while [[ $# -gt 0 ]]; do
       SKIP_10M=1
       shift
       ;;
+    --rev)
+      REV="${2:?--rev requires a value}"
+      shift 2
+      ;;
     *)
       echo "Unknown arg: $1" >&2
       usage >&2
@@ -49,7 +55,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 echo "== M13 killshot Colab L4 runner =="
-echo "rows=${ROWS} skip_10m=${SKIP_10M}"
+echo "rows=${ROWS} skip_10m=${SKIP_10M} rev=${REV:-<origin/main HEAD>}"
 
 # Detect GPU + CUDA toolchain (fail fast).
 if ! command -v nvidia-smi >/dev/null 2>&1; then
@@ -80,9 +86,14 @@ else
   git -C "${REPO_DIR}" pull --ff-only || true
 fi
 cd "${REPO_DIR}"
-# Pin: reproduce published numbers; remove to test newer.
-git fetch origin && git checkout b36e52b
-echo "repo=$(pwd) commit=$(git rev-parse --short HEAD)"
+git fetch origin
+# Default: origin/main HEAD (auditable). Pass --rev to pin an exact verified commit (docs pin).
+if [[ -n "${REV}" ]]; then
+  git checkout "${REV}"
+else
+  git checkout origin/main
+fi
+echo "repo=$(pwd) rev=${REV:-origin/main} commit=$(git rev-parse HEAD) short=$(git rev-parse --short HEAD)"
 
 # Build matrixdbd_cuda (sm auto-detect, M7-style).
 mkdir -p /tmp/opencode/m12 /tmp/opencode/m13
@@ -90,6 +101,13 @@ echo "Building matrixdbd_cuda (sm_${SM})..."
 nvcc -O3 -std=c++17 -arch="sm_${SM}" -DMATRIX_USE_CUDA -Xcompiler -pthread \
   matrixdbd.cpp -o /tmp/opencode/m12/matrixdbd_cuda
 echo "built /tmp/opencode/m12/matrixdbd_cuda"
+
+# Build embedded lib (in-process, used by bench when MATRIXDB_LIB is set).
+echo "Building libmatrixdb_embedded.so (sm_${SM})..."
+nvcc -O3 -std=c++17 -arch="sm_${SM}" -DMATRIX_USE_CUDA -Xcompiler -fPIC,-pthread --shared \
+  src/c_api.cu -o libmatrixdb_embedded.so
+export MATRIXDB_LIB="$PWD/libmatrixdb_embedded.so"
+echo "built ${MATRIXDB_LIB}"
 
 # Python venv (reuse if present).
 if [[ ! -x /tmp/opencode/m13/venv/bin/python ]]; then
