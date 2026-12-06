@@ -229,3 +229,4 @@ b1c7dd7, 387853d, 52cdfd7, 3bcb057, 690da12, 004a18d, f25abde, 0d0ff2a, ed600ae,
 - SMOKE (100k, exit 0): recall 1.00x3, P3 parity True, SMOKE_OK.
 - Critics: fairness PASS-with-debt (no strawman; disclosures applied); security PASS-with-debt (D1 mkdtemp outdir + sha print; D2 pinned checkout/pins; no traced remote path).
 - Commits: prior b36e52b; this step pending.
+- Reproducibility rerun (same binary, seeded): P1 532.4/10.9/538.5 ms; P2 6.20/18448.6/48.37 ms recall 1.00x3; P3 1.68/N/A/4.57/4.35 parity True. Conclusion unchanged; run-to-run noise ~5-20% on shared P2200 host.
