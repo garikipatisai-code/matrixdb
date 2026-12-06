@@ -46,6 +46,7 @@ SIFT_URLS = [
     "https://huggingface.co/datasets/KShivendu/sift-128-euclidean/resolve/main/sift_base.fvecs?download=true",
     "http://corpus-texmex.irisa.fr/ins_sift/sift_base.fvecs",
 ]
+SIFT_HDF5_DEFAULT = "/tmp/sift-128-euclidean.hdf5"
 
 # --- C ABI (include/matrixdb_c.h) ---
 # dtype: 0=FP32 1=FP16 2=INT8
@@ -149,6 +150,31 @@ def try_load_sift(max_rows=1_000_000):
     return None, None
 
 
+def try_load_sift_hdf5(path, max_rows=1_000_000):
+    """Load ANN-Benchmarks SIFT HDF5 (train/test). Returns (vecs, path) or (None, None)."""
+    p = Path(path)
+    if not p.exists():
+        return None, None
+    try:
+        import h5py  # optional; only needed for --vec-source sift-hdf5 / auto+file
+    except ImportError as e:
+        print(f"[sift-hdf5] h5py not available: {e}", file=sys.stderr)
+        return None, None
+    try:
+        with h5py.File(str(p), "r") as f:
+            if "train" not in f:
+                raise ValueError("HDF5 missing 'train' dataset")
+            ds = f["train"]
+            n = min(int(ds.shape[0]), max_rows)
+            vecs = np.array(ds[:n], dtype=np.float32)
+        if vecs.ndim != 2 or vecs.shape[1] != DIM:
+            raise ValueError(f"expected (*,{DIM}), got {vecs.shape}")
+        return vecs, str(p)
+    except Exception as e:
+        print(f"[sift-hdf5] failed {p}: {e}", file=sys.stderr)
+        return None, None
+
+
 def normalize_rows(x):
     norms = np.linalg.norm(x, axis=1, keepdims=True)
     norms = np.where(norms == 0, 1.0, norms)
@@ -161,7 +187,7 @@ def make_synthetic_base(n, seed):
     return normalize_rows(x.astype(np.float32))
 
 
-def build_dataset(rows, seed, vec_source):
+def build_dataset(rows, seed, vec_source, sift_hdf5_path=SIFT_HDF5_DEFAULT):
     """Return (vecs_f32, tenant_codes, acl_codes, price_u32, source_name, tiling_desc).
 
     Meta: tenant=(i+tile)%4 (rotation per tile), acl=rng(seed+777).integers(0,2) 50/50
@@ -171,13 +197,20 @@ def build_dataset(rows, seed, vec_source):
     source_name = None
     base = None
     sift_url = None
-    if vec_source in ("auto", "sift"):
+    # Priority: sift-hdf5 (explicit or auto+file exists) -> sift fvecs (HF/texmex) -> synthetic.
+    if vec_source == "sift-hdf5" or (vec_source == "auto" and Path(sift_hdf5_path).exists()):
+        base, sift_url = try_load_sift_hdf5(sift_hdf5_path, max_rows=1_000_000)
+        if base is not None:
+            source_name = "sift-hdf5-annbenchmarks"
+        elif vec_source == "sift-hdf5":
+            print(f"[vec] sift-hdf5 requested but unavailable ({sift_hdf5_path}); falling through to fvecs/synthetic", file=sys.stderr)
+    if base is None and vec_source in ("auto", "sift", "sift-hdf5"):
         base, sift_url = try_load_sift(max_rows=1_000_000)
         if base is not None:
             source_name = "sift-tiled"
     if base is None:
-        if vec_source == "sift":
-            print("[vec] SIFT requested but unavailable; falling back to synthetic", file=sys.stderr)
+        if vec_source in ("sift", "sift-hdf5"):
+            print(f"[vec] {vec_source} requested but unavailable; falling back to synthetic", file=sys.stderr)
         base = make_synthetic_base(min(rows, 1_000_000), seed)
         source_name = "synthetic-unit-norm"
 
@@ -797,7 +830,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--rows", type=int, default=10_000_000)
     ap.add_argument("--quant", choices=["fp16", "int8"], default="fp16")
-    ap.add_argument("--vec-source", choices=["auto", "sift", "synth"], default="auto")
+    ap.add_argument("--vec-source", choices=["auto", "sift", "sift-hdf5", "synth"], default="auto")
+    ap.add_argument("--sift-path", default=SIFT_HDF5_DEFAULT, help="Path to ANN-Benchmarks sift-128-euclidean.hdf5 (train/test datasets)")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--out", default="/tmp/m14_monster.json")
     ap.add_argument("--k", type=int, default=K)
@@ -805,7 +839,7 @@ def main():
 
     rows = args.rows
     quant = args.quant
-    vec_source = "synth" if args.vec_source == "synth" else args.vec_source
+    vec_source = args.vec_source  # auto|sift|sift-hdf5|synth
     seed = args.seed
     k = args.k
 
@@ -813,7 +847,7 @@ def main():
     print(f"git={git_rev_short()} gpu={nvidia_smi_name()} duckdb_threads={DUCKDB_THREADS}")
 
     t0 = time.perf_counter()
-    vecs, tenant, acl, price, source_name, tiling_desc = build_dataset(rows, seed, vec_source)
+    vecs, tenant, acl, price, source_name, tiling_desc = build_dataset(rows, seed, vec_source, sift_hdf5_path=args.sift_path)
     t1 = time.perf_counter()
     print(f"dataset: source={source_name} build_s={t1-t0:.2f} tiling={tiling_desc}")
 
