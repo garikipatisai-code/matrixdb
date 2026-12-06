@@ -20,6 +20,7 @@ Notes:
   - Requires: nvidia-smi, nvcc (CUDA toolkit).
   - Clones https://github.com/garikipatisai-code/matrixdb.git to /content/matrixdb if missing.
   - Builds matrixdbd_cuda (sm auto-detect) and runs benchmarks/bench_m13_killshot.py.
+  - Python: tries /tmp/opencode/m13/venv; falls back to system python3 with --break-system-packages if venv creation fails (e.g. broken ensurepip).
   - Results: /tmp/opencode/m13/results.json
 USAGE
 }
@@ -109,24 +110,37 @@ nvcc -O3 -std=c++17 -arch="sm_${SM}" -DMATRIX_USE_CUDA -Xcompiler -fPIC,-pthread
 export MATRIXDB_LIB="$PWD/libmatrixdb_embedded.so"
 echo "built ${MATRIXDB_LIB}"
 
-# Python venv (reuse if present).
-if [[ ! -x /tmp/opencode/m13/venv/bin/python ]]; then
-  echo "Creating venv /tmp/opencode/m13/venv"
-  python3 -m venv /tmp/opencode/m13/venv
+# Python venv (reuse if present); fallback to system python3 if ensurepip is broken.
+VDIR="/tmp/opencode/m13/venv"
+VENV_OK=1
+PIPFLAGS=""
+if [[ -x "${VDIR}/bin/python" ]]; then
+  echo "Reusing venv ${VDIR}"
+  PYBIN="${VDIR}/bin/python"
 else
-  echo "Reusing venv /tmp/opencode/m13/venv"
+  echo "Creating venv ${VDIR}"
+  if python3 -m venv "${VDIR}" 2>/dev/null; then
+    PYBIN="${VDIR}/bin/python"
+  else
+    VENV_OK=0
+    PYBIN="python3"
+    PIPFLAGS="--break-system-packages -q"
+    echo "WARN: python3 -m venv failed (ensurepip broken?). Falling back to system python3 with --break-system-packages." >&2
+  fi
 fi
 
-/tmp/opencode/m13/venv/bin/python -m pip install --upgrade pip >/dev/null
+if [[ "${VENV_OK}" -eq 1 ]]; then
+  "${PYBIN}" -m pip install --upgrade pip >/dev/null
+fi
 # Pinned deps (venv-verified versions) for reproducible Colab runs.
 # Pin: reproduce published numbers; remove/bump to test newer.
-/tmp/opencode/m13/venv/bin/python -m pip install duckdb==2.0.1 qdrant-client==1.20.0 pyarrow==26.0.1 numpy==2.5.5
-/tmp/opencode/m13/venv/bin/python -m pip install ./python
+"${PYBIN}" -m pip install ${PIPFLAGS} duckdb==2.0.1 qdrant-client==1.20.0 pyarrow==26.0.1 numpy==2.5.5
+"${PYBIN}" -m pip install ${PIPFLAGS} ./python
 
 # Primary run.
 echo "== Running M13 killshot: rows=${ROWS} =="
 MATRIXDBD_BIN=/tmp/opencode/m12/matrixdbd_cuda \
-  /tmp/opencode/m13/venv/bin/python benchmarks/bench_m13_killshot.py --rows "${ROWS}"
+  "${PYBIN}" benchmarks/bench_m13_killshot.py --rows "${ROWS}"
 
 echo "results: see OUTDIR printed by bench (results.json)"
 
@@ -135,7 +149,7 @@ if [[ "${SKIP_10M}" -eq 0 ]]; then
   echo "== Optional 10M pass (MatrixDB-only optional; running full harness at 10M rows) =="
   echo "NOTE: bench_m13_killshot.py runs MatrixDB+Qdrant+DuckDB; 10M is heavy. Use --skip-10m to skip."
   MATRIXDBD_BIN=/tmp/opencode/m12/matrixdbd_cuda \
-    /tmp/opencode/m13/venv/bin/python benchmarks/bench_m13_killshot.py --rows 10000000
+    "${PYBIN}" benchmarks/bench_m13_killshot.py --rows 10000000
   echo "results (10M): see OUTDIR printed by bench (results.json)"
 else
   echo "Skipping optional 10M pass (--skip-10m)."
