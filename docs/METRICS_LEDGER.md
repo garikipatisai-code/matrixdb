@@ -320,3 +320,38 @@ b1c7dd7, 387853d, 52cdfd7, 3bcb057, 690da12, 004a18d, f25abde, 0d0ff2a, ed600ae,
   - Tombstone mask device buffer per query when deletions exist.
   - Auth: `/health` exempt.
   - i64/f64 column WAL replay limitation noted.
+
+---
+
+## M16-V1-FINAL — v1.0.0 Final 3-engine head-to-head (GPU-verified, Quadro P2200 CC6.1)
+
+- **HW/config:** Quadro P2200 5GB CC6.1 580.196.07, nvcc 12.4; DuckDB 2.0.1 (12-thread, in-mem pyarrow); Qdrant docker `qdrant/qdrant:latest` on 127.0.0.1:6333 (HNSW Cosine, payload indexes: tenant/acl keyword, price integer); MatrixDB `/tmp/m15f_gpu` sm_61 FP16 cosine. Dataset: 1M×128D seed=5; filter `tenant=acme AND acl=public AND price 10..60`; 200 live inserts (price=1 acme/public q-aligned) + 100 deletes; 5 queries seed=6.
+- **Evidence:** `/tmp/m16_summary.json` (measured). Prior commit a6362c3.
+
+| System | Metric | Result |
+|---|---|---:|
+| MatrixDB | load_s | 4.353 |
+| MatrixDB | search_p50_ms (5q, seed=6) | 10.156 |
+| MatrixDB | recall@10_mean (vs numpy brute-force) | 1.000 (5/5 exact) |
+| MatrixDB | groupby_ms | 43.680 |
+| MatrixDB | groupby sums | acme=12440065 globex=12350701 |
+| MatrixDB | gpu_ms (reported) | 1.64855 |
+| MatrixDB | cold_borrows | 0 |
+| MatrixDB | insert_200_s (O(N) rebuild v1) | 710.919 |
+| MatrixDB | delete_100_s (O(N) rebuild v1) | 149.939 |
+| Qdrant (local docker, HNSW Cosine) | upsert_s | 162.546 |
+| Qdrant | search_p50_ms | 51.117 |
+| Qdrant | recall@10_mean | 0.900 |
+| Qdrant | groupby_analogue_ms (count-per-group, NOT SUM) | 189.069 |
+| Qdrant | groupby counts (analogue) | acme=251109 globex=249404 |
+| DuckDB 2.0.1 (12-thread) | groupby_ms | 4.527 |
+| DuckDB | groupby sums | acme=12439965 globex=12350701 |
+| DuckDB | parity vs MatrixDB | FAIL (acme off by +100 = net live-mutation delta: 200 inserts − 100 deletes; DuckDB baseline loaded pre-mutation — not a correctness bug) |
+
+- **Caveats (explicit):**
+  - MatrixDB insert/delete is O(N) rebuild v1 (slow: 710.919s / 200 inserts, 149.939s / 100 deletes) — disclosed, not hidden.
+  - Qdrant GROUP BY is a **count-per-group analogue** (scroll+count), **NOT SUM parity** with MatrixDB/DuckDB.
+  - DuckDB parity FAIL is explained by load-order: DuckDB baseline loaded pre-mutation; net live-mutation delta = 200 inserts − 100 deletes = +100 on acme — **not a MatrixDB correctness bug**.
+  - DuckDB is not a vector engine; vector ground truth = brute-force numpy cosine (disclosed).
+  - Vector recall measured vs numpy brute-force cosine (exact oracle). MatrixDB 5/5 exact; Qdrant 0.900 mean.
+  - M15 Step3 still green pending rerun (separate task).

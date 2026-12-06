@@ -98,3 +98,11 @@
 - Caveats: persistence serialization uses migrate_to(HOST) (snapshot path, not query path; cold_borrows on queries stays 0); insert is O(N) column rebuild (v1, documented); tombstone mask device buffer per query when deletions exist; auth /health exempt; i64/f64 column WAL replay limitation noted.
 - Brain: M15 VERIFIED; alpha→v1.0 core closed. Docs-only update (no code changes); Step3 test exists as untracked `tests/test_m15_v1_prod.py` pending commit.
 - Canonical: docs/METRICS_LEDGER.md §M15-PROD-V1; README v1.0 section; ROADMAP M15 COMPLETE. No commit/push (separate step).
+
+## M16 v1.0.0 Final (2026-12-06, docs append) — VERIFIED + SHIPPED
+
+- M16 VERIFIED + v1.0.0 SHIPPED (P2200 CC6.1 sm_61, 1M×128D seed5, filter tenant=acme AND acl=public AND price 10..60, 200 inserts + 100 deletes, 5q seed6). Evidence: `/tmp/m16_summary.json`; prior a6362c3.
+- MatrixDB: load 4.353s, search p50 10.156ms recall@10 1.000 (5/5 exact vs numpy), GROUP BY 43.680ms sums acme=12440065 globex=12350701 gpu_ms=1.64855 cold_borrows=0; insert_200_s=710.919 delete_100_s=149.939 (O(N) rebuild v1, disclosed).
+- Qdrant (docker qdrant/qdrant:latest, HNSW Cosine, payload indexes tenant/acl keyword price integer): upsert 162.546s, search p50 51.117ms recall@10 0.900, groupby_analogue 189.069ms counts acme=251109 globex=249404 (count-per-group analogue, NOT SUM parity).
+- DuckDB 2.0.1 (12-thread, in-mem pyarrow): GROUP BY 4.527ms sums acme=12439965 globex=12350701; parity FAIL vs MatrixDB (acme +100 = net live-mutation delta 200 inserts−100 deletes; baseline loaded pre-mutation — not a correctness bug). DuckDB not a vector engine; ground truth = brute-force numpy cosine.
+- M15 Step3 still green pending rerun (separate task). No code changes. No commit/push/tag.

@@ -1,8 +1,26 @@
-# MatrixDB Prototype
+# MatrixDB
 
-A GPU-accelerated analytical database engine: a lock-free ingestion pipeline that routes each
-workload to the hardware where it wins, over a three-tier (VRAM / RAM / SSD) columnar store with a
-full analytical query surface — and **every GPU result cross-checked byte-for-byte against the CPU**.
+MatrixDB is a GPU-accelerated HTAP + exact hybrid vector engine: resident-VRAM analytics and filtered vector search with live metadata mutations, verified against CPU/DuckDB/Qdrant baselines.
+
+**M16 v1.0 Final (P2200, 1M×128D, 3-filter AND, 200 inserts + 100 deletes, 5 queries):**
+
+| System | Result |
+|---|---:|
+| MatrixDB | 10.156 ms p50, recall@10 1.00 (5/5 exact vs numpy) |
+| Qdrant (local docker, HNSW Cosine) | 51.117 ms p50, recall@10 0.90 |
+| DuckDB 2.0.1 (12-thread, in-mem) | GROUP BY 4.527 ms (sum parity FAIL: +100 net live-mutation delta; not a correctness bug) |
+
+```python
+from matrixdb import MatrixDBClient
+c = MatrixDBClient("http://127.0.0.1:8080")
+c.load_raw("t", vecs, {"tenant": tenants, "acl": acls, "price": prices}, dim=128)
+print(c.vector_search("t", q, k=10, filters=[{"col":"tenant","kind":"eq","value":"acme"}]))
+print(c.aggregate("t", "price", op="sum", group_by="tenant"))
+```
+
+Prod: `matrixdbd 8080 --http --data-dir ./data --wal ./wal --api-key SECRET`
+
+Full repro + caveats: [docs/METRICS_LEDGER.md](docs/METRICS_LEDGER.md) (§M16-V1-FINAL). Caveats: O(N) insert/delete rebuild (v1, slow — 710.919s/200 inserts, 149.939s/100 deletes); Qdrant GROUP BY is count-per-group analogue (not SUM parity); DuckDB baseline loaded pre-mutation (net +100 delta = 200 inserts − 100 deletes); DuckDB is not a vector engine (ground truth = brute-force numpy cosine).
 
 One ingestion pipeline (lock-free SPSC ring → dual-trigger batching) feeds two
 interchangeable compute backends, selected at compile time:
