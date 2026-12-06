@@ -143,6 +143,31 @@ print(db.search(q, k=10))
 ```
 Keep-alive: HTTP `Connection: keep-alive` (KA_OK). Batch: `upsert_batch` 1000 rows / 3.585ms atomic. Colab note: L4 rerun queued (`scripts/run_m13_colab_l4.sh`; Colab L4, free).
 
+## M14 L4 kill-shot + SIFT monster (NVIDIA L4, 2026-12-06)
+
+NVIDIA L4, 23034 MiB, compute 8.9; nvcc 13.0 (V13.0.88); nproc 12; 52 GiB RAM. Real SIFT1M from ann-benchmarks (525 MB), tiled to N with per-tile jitter; 3-column filter `tenant='acme' AND acl='public' AND price<=800` (sel 0.1005 at 10M/20M); 10k live mutations; monster at git 793c010, 1M kill-shot at git aaf1af5 (bin sha 26c5a4dd); all exit 0.
+
+**Kill-shot 1M (fp16, sel 0.1028, med/p99 ×10 ms):**
+
+| Workload | MDB-embedded | MDB-http | Qdrant | DuckDB |
+|---|---:|---:|---:|---:|
+| P1 mutations 1k | 4965.944 / 5080.620 | 15.281 / 16.080 | 14.706 / 14.776 | 845.057 / 866.402 |
+| P2 AND top-K r1.00 ×4 | 1.447 / 1.462 | 1.894 / 1.929 | 19380.670 / 19568.023 | 54.685 / 58.579 |
+| P3 GROUP BY | 2.177 / 2.211 (unfilt exact) | 2.617 / 2.656 (unfilt exact) | N/A | filt 7.030/7.643 · unfilt 6.500/6.674 |
+
+**Monster (MatrixDB embedded, med/p99 wall ms, gpu_ms; GB/s resident-equivalent / read-effective):**
+
+| N | quant | search wall | gpu_ms | post-live | upsert 10k | GB/s res / read | GROUP BY | recall |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| 10M | fp16 | 6.197 / 6.229 | 5.196 | 5.910 / 21.095 | 16.566 ms | 413 / 41.5 | 37.352 / 37.587 | 1.00 |
+| 10M | int8 | 4.791 / 4.820 | 3.842 | 4.61 / 18.64 | 15.7 ms | 267 / 26.9 | 37.820 / 38.073 | 1.00 |
+| 20M | fp16 | 10.525 / 10.610 | 9.603 | 10.48 / 24.93 | 15.3 ms | 486 / 48.9 | 75.960 / 76.504 | 1.00 |
+| 20M | int8 | 7.934 / 8.400 | 7.285 | 7.74 / 22.68 | 15.9 ms | 323 / 32.5 | 77.070 / 77.972 | 1.00 |
+
+**Headline:** 20M int8 filtered top-10 = **7.9 ms**, 20M fp16 = **10.5 ms**, GROUP BY **76–77 ms**, all recall@10 **1.00**, cold_borrows 0. DuckDB same L4 at 10M: search **207 ms** vs MatrixDB **6.2 ms**; 10k UPDATE batch 338 ms; GROUP BY ~48–52 ms. DuckDB 20M skipped by rows>10M guard (no OOM/timeout).
+
+Caveats: L4 HBM peak ≈300 GB/s — resident-equivalent >peak comes from ~90% predicate rejection before vector load (both numbers shown). P1 is client-API cost (embedded per-mutation loop vs HTTP single GROUP_COMMIT batch vs Qdrant in-process vs DuckDB 1 txn) — not an engine race. Qdrant local `:memory:` (+payload-index no-op and >20k-point warnings; 19.4 s scan = honest local cost). DuckDB brute-force `array_dot_product`, no index. P3 MDB unfiltered-only (M12 where==agg-col). Jittered tiles are distribution-faithful, not identical. No L4 10M Qdrant (out of scope).
+
 ## 3-GPU scaling (T4 + L4 verified)
 
 Cross-GPU reproduction of the M7 DuckDB head-to-head and the M8 hybrid vector top-K, via the

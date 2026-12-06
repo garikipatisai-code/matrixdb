@@ -75,3 +75,15 @@
 - Evidence: SMOKE2/EMB (top1 exact, borrows=0, LE-normalized, grouped exact); keep-alive KA_OK; BATCH 1000/3.585ms atomic; SEC_OK.
 - Brain: M13.1 VERIFIED; M10-M13 locked; Colab L4 script builds lib too.
 - Canonical: docs/METRICS_LEDGER.md §M13.1-EVEN-GROUND-1M; FINDINGS.md §19; README M13.1 block. No code changes. No commit.
+
+## M14 L4 Kill-Shot + Monster (2026-12-06, docs append) — VERIFIED (NVIDIA L4)
+
+- M14 VERIFIED on L4 (free Colab tier). Hardware (verbatim): NVIDIA L4, 23034 MiB, compute 8.9; nvcc 13.0 (V13.0.88); nproc 12; 52 GiB RAM.
+- Data: real SIFT1M (ann-benchmarks hdf5, 525 MB), tiled to N with per-tile 0.01*tile*randn jitter + renorm; tenant=(i+tile)%4; acl independent rng(seed+777) 50/50; price=(i*7919+tile*131)%1000. Filter tenant='acme' AND acl='public' AND price<=800; sel 0.1005 (10M/20M). 10k live mutations incl top-1 revoke.
+- Provenance: monster git 793c010; 1M kill-shot git aaf1af5 (bin sha 26c5a4dd). All exit 0; SPEC tables verified (GB_ALL_OK, match=True ×4).
+- 1M kill-shot (fp16, sel 0.1028, med/p99 ms): P1 MDB-embedded 4965.944/5080.620, MDB-http 15.281/16.080, Qdrant 14.706/14.776, DuckDB 845.057/866.402; P2 MDB-embedded 1.447/1.462, MDB-http 1.894/1.929, Qdrant 19380.670/19568.023, DuckDB 54.685/58.579 (recall 1.00 ×4); P3 MDB-embedded 2.177/2.211, MDB-http 2.617/2.656, Qdrant N/A, DuckDB filt 7.030/7.643 + unfilt 6.500/6.674. Parity all True, cold_borrows=0.
+- Monster (wall med/p99 ms, gpu_ms): 10M fp16 6.197/6.229 gpu 5.196, post 5.910/21.095, upsert 16.566 ms, GB 37.352/37.587, 2.56 GB ⇒ 413/41.5 GB/s; 10M int8 4.791/4.820 gpu 3.842, post 4.61/18.64, upsert 15.7 ms, GB 37.820/38.073, 1.28 GB ⇒ 267/26.9; 20M fp16 10.525/10.610 gpu 9.603, post 10.48/24.93, upsert 15.3 ms, GB 75.960/76.504, 5.12 GB ⇒ 486/48.9; 20M int8 7.934/8.400 gpu 7.285, post 7.74/22.68, upsert 15.9 ms, GB 77.070/77.972, 2.56 GB ⇒ 323/32.5. Load 19.9/20.0/39.2/39.8 s; recall@10 1.00 all; borrows 0; GB exact.
+- DuckDB same L4 (10M only, threads=12, guard rows>10M, 60 s timeout): fp16 UPDATE 338.130 ms, search 207.208/213.871 r1.00, GB 51.760/47.876; int8 364.124 ms, search 204.945/213.989 r1.00, GB 51.351/47.948; 20M skipped by guard, recorded "skipped" (no OOM/timeout).
+- Caveats: L4 HBM peak ≈300 GB/s ⇒ resident-equiv >peak explained by ~90% predicate rejection before vector load (both numbers reported); P1 transports differ (client-API cost, not engine race); Qdrant local :memory: (payload-index no-op, >20k warning; 19.4 s scan honest); DuckDB brute-force no index; MDB filtered GROUP BY N/A (M12 where==agg-col), unfiltered exact; jitter tiles distribution-faithful not identical; no L4 10M Qdrant (out of scope); SIFT 525 MB.
+- Brain: M14 VERIFIED on L4; Colab L4 run done; M14 docs locked.
+- Canonical: docs/METRICS_LEDGER.md §M14-L4-MONSTER; FINDINGS.md §20; README M14 block. No code changes. No commit (separate step).

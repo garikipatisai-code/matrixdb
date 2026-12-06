@@ -247,3 +247,48 @@ b1c7dd7, 387853d, 52cdfd7, 3bcb057, 690da12, 004a18d, f25abde, 0d0ff2a, ed600ae,
 - **Debt resolved:** H1-H3, L1-L2 closed (security). Code fix batch verified (CLOSE).
 - **Remaining debt (OPEN):** F2 engine fallback recorded OPEN (needs own spec); F3 dir-fsync best-effort; Colab L4 rerun queued.
 - **Caveats:** P1 transports differ (embedded per-mutation loop vs HTTP single GROUP_COMMIT batch vs Qdrant in-process vs DuckDB 1 txn — client API cost, not engine race); HTTP wall-clock includes JSON (handicaps MDB-http); fp16 disclosed; DuckDB brute-force, no index; Qdrant `:memory:` local; P3 MDB unfiltered-only (M12 where==agg-col limit); fused-family 10% floor (M10.1, L4 will re-resolve); runs=10, warmup=2, nproc=12; no cherry-pick (full logs).
+## M14-L4-MONSTER — L4 4-column kill-shot + SIFT-tiled monster (GPU-verified, NVIDIA L4 CC8.9)
+
+- **Hardware (verbatim):** NVIDIA L4, 23034 MiB, compute 8.9; nvcc 13.0 (V13.0.88); nproc 12; 52 GiB RAM.
+- **Dataset:** real SIFT1M via `http://ann-benchmarks.com/sift-128-euclidean.hdf5` (train 1,000,000×128 float32; HF mirror 401, texmex 404 → ann-benchmarks used). Download 525 MB. Tiling: base tiled to N with per-tile `0.01*tile*randn` jitter, renormed; `tenant=(i+tile)%4` [acme,globex,initech,umbrella]; `acl` independent `rng(seed+777)` 50/50 [public,private]; `price=(i*7919+tile*131)%1000`.
+- **Filter:** `tenant='acme' AND acl='public' AND price<=800`; measured selectivity 0.1005 (10M), 0.1005 (20M). 10,000 live mutations (incl top-1 revoke). Ground truth: chunked numpy matvec, post-mutation.
+- **Provenance:** monster runs at git 793c010; 1M kill-shot at git aaf1af5 (bin sha 26c5a4dd). All runs exit 0; SPEC tables verified (GB_ALL_OK, match=True ×4).
+
+### L4 1M 4-column kill-shot (fp16, sel 0.1028, 2 warmup, median/p99 ×10, wall ms)
+
+| Workload | MDB-embedded | MDB-http | Qdrant | DuckDB |
+|---|---:|---:|---:|---:|
+| P1 mutations (1k, client API) | 4965.944 / 5080.620 | 15.281 / 16.080 | 14.706 / 14.776 | 845.057 / 866.402 |
+| P2 AND top-K (sel 0.1028, recall@10 1.00 ×4) | 1.447 / 1.462 | 1.894 / 1.929 | 19380.670 / 19568.023 | 54.685 / 58.579 |
+| P3 GROUP BY | 2.177 / 2.211 (unfilt, exact) | 2.617 / 2.656 (unfilt, exact) | N/A | filtered 7.030 / 7.643; unfiltered 6.500 / 6.674 |
+
+- P2 recall@10 1.00 all four. P3 parity all True; cold_borrows=0.
+
+### L4 SIFT-tiled monster (MatrixDB embedded, wall median/p99 ms; gpu_ms internal)
+
+| N | quant | load | search wall med/p99 | gpu_ms | post-live med/p99 | upsert 10k | recall@10 | GROUP BY med/p99 (exact) | resident GB | GB/s resident-equiv | GB/s read-eff |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 10M | fp16 | 19.9 s | 6.197 / 6.229 | 5.196 | 5.910 / 21.095 | 16.566 ms | 1.00 | 37.352 / 37.587 | 2.56 | 413 | ≈41.5 |
+| 10M | int8 | 20.0 s | 4.791 / 4.820 | 3.842 | 4.61 / 18.64 | 15.7 ms | 1.00 | 37.820 / 38.073 | 1.28 | 267 | ≈26.9 |
+| 20M | fp16 | 39.2 s | 10.525 / 10.610 | 9.603 | 10.48 / 24.93 | 15.3 ms | 1.00 | 75.960 / 76.504 | 5.12 | 486 | ≈48.9 |
+| 20M | int8 | 39.8 s | 7.934 / 8.400 | 7.285 | 7.74 / 22.68 | 15.9 ms | 1.00 | 77.070 / 77.972 | 2.56 | 323 | ≈32.5 |
+
+- All rows: recall@10 1.00; cold_borrows 0; GROUP BY exact.
+
+### DuckDB on same L4 (10M only, threads=12, guard rows>10M skips, 60 s timeout guard)
+
+| N | quant | 10k UPDATE batch (3-run median) | filtered search med/p99 (recall) | GROUP BY filtered / unfiltered |
+|---|---|---:|---:|---:|
+| 10M | fp16 | 338.130 ms | 207.208 / 213.871 (1.00) | 51.760 / 47.876 ms |
+| 10M | int8 | 364.124 ms | 204.945 / 213.989 (1.00) | 51.351 / 47.948 ms |
+| 20M | — | skipped by guard (rows>10M) | skipped | skipped (no OOM/timeout) |
+
+**Caveats (required):**
+- L4 HBM peak ≈300 GB/s, so resident-equivalent >peak is explained by ~90% predicate rejection before vector load; both numbers reported.
+- P1 transports differ (embedded per-mutation loop vs HTTP single GROUP_COMMIT batch vs Qdrant in-process vs DuckDB 1 txn) — client-API cost, not engine race.
+- Qdrant local `:memory:` (payload-index no-op warning, >20k-point warning; 19.4 s filtered scan is honest local-mode cost).
+- DuckDB brute-force `array_dot_product` (no index).
+- MatrixDB filtered GROUP BY N/A (M12 where==agg-col) — unfiltered exact reported.
+- Real SIFT provenance + tiling documented; jitter makes tiles non-identical but distribution-faithful.
+- No L4 10M Qdrant (out of scope).
+- fp16/int8 quant disclosed; nproc=12.
