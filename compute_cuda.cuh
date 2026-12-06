@@ -1502,7 +1502,8 @@ inline void matrix_gpu_vector_topk_dev_mand_devfilt(const float* d_vec, size_t n
                                        const M10Filter* d_fs, int fM,
                                        const float* d_query,
                                        int k, bool cosine,
-                                       uint32_t* d_out_ids, float* d_out_scores, unsigned* d_out_n) {
+                                       uint32_t* d_out_ids, float* d_out_scores, unsigned* d_out_n,
+                                       const int* d_mask_or_null = nullptr) {
     assert(fM <= 4);
     if (k <= 0 || nrows == 0 || dim == 0) {
         if (d_out_n) { unsigned z = 0; CUDA_CHECK(cudaMemcpy(d_out_n, &z, sizeof(z), cudaMemcpyHostToDevice)); }
@@ -1517,7 +1518,7 @@ inline void matrix_gpu_vector_topk_dev_mand_devfilt(const float* d_vec, size_t n
     const int blocks = (int)((nrows + TPB - 1) / TPB);
     const int grid = blocks < 1024 ? blocks : 1024;
     const unsigned int cand_cap = (unsigned int)((size_t)grid * (size_t)k);
-    matrix_vector_topk_kernel_mand<<<grid, TPB>>>(d_vec, d_query, nullptr,
+    matrix_vector_topk_kernel_mand<<<grid, TPB>>>(d_vec, d_query, d_mask_or_null,
                                              d_fcols, d_fs, fM,
                                              nrows, dim, k, cosine,
                                              d_out_ids, d_out_scores, d_out_n, cand_cap);

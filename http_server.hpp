@@ -230,6 +230,7 @@ struct Req {
     std::string path;
     std::string body;
     std::string version;   // "HTTP/1.1" or "HTTP/1.0"
+    std::string authorization;   // raw Authorization header value (e.g. "Bearer <key>")
     bool keep_alive = false;
 };
 
@@ -309,6 +310,7 @@ inline int http_read_request(int fd, Req& req, std::string& buf) {
         else if (name == "expect")            expect = true;
         else if (name == "content-length")    content_length = std::atoll(val.c_str());
         else if (name == "connection")        conn_hdr = val;
+        else if (name == "authorization")     req.authorization = val;
     }
     if (te || ce) return 400;
     if (expect)   return 417;
@@ -347,6 +349,7 @@ inline std::string http_reason(int code) {
     switch (code) {
         case 200: return "OK";
         case 400: return "Bad Request";
+        case 401: return "Unauthorized";
         case 404: return "Not Found";
         case 405: return "Method Not Allowed";
         case 413: return "Payload Too Large";
@@ -382,7 +385,9 @@ struct M12Table {
     std::unordered_map<std::string, std::unique_ptr<TieredColumn>> meta;
     std::unordered_map<std::string, std::unique_ptr<DictStringColumn>> dicts;
     std::unordered_map<std::string, std::unique_ptr<VectorColumn>> vecs;
+    std::unordered_map<std::string, std::string> vec_metric;   // M15E: per-vec "dot"|"cosine"
     std::unordered_map<std::string, std::unique_ptr<MetaWal>> meta_wal;
+    std::vector<uint8_t> tombstones;   // M15B: 1=deleted row (live delete bitmap)
 };
 
 class HttpServer {
@@ -395,6 +400,10 @@ public:
     // M15 Step-1a: root directory for per-table column snapshots (empty -> no persistence).
     std::string data_dir_;
     void set_data_dir(std::string d) { data_dir_ = std::move(d); }
+
+    // M15F: optional "--api-key Bearer" auth. Empty -> loopback-open (no auth).
+    std::string api_key_;
+    void set_api_key(std::string k) { api_key_ = std::move(k); }
 
     bool start(uint16_t port) {
         // M15 Step-2: rehydrate persisted tables from --data-dir before serving.
@@ -478,14 +487,34 @@ private:
             } else {
                 int status = 200;
                 std::string body;
-                try {
-                    body = dispatch(req, status);
-                } catch (...) {                             // F-worker: never std::terminate
-                    status = 500;
-                    body = http_error_json("internal error");
+                // M15F: Bearer auth gate (constant-time). /health is exempt (unauthenticated probes).
+                bool authorized = true;
+                if (!api_key_.empty() && req.path != "/health") {
+                    const std::string expected = "Bearer " + api_key_;
+                    const std::string& provided = req.authorization;
+                    const size_t n = std::max(expected.size(), provided.size());
+                    unsigned char d = (expected.size() != provided.size()) ? 1u : 0u;
+                    for (size_t i = 0; i < n; ++i) {
+                        const unsigned char a = (i < expected.size()) ? (unsigned char)expected[i] : 0u;
+                        const unsigned char b = (i < provided.size()) ? (unsigned char)provided[i] : 0u;
+                        d |= (unsigned char)(a ^ b);
+                    }
+                    if (d != 0) authorized = false;
                 }
-                // Honor client keep-alive only when buffer exactly consumed (reject pipelining).
-                keep_alive = req.keep_alive && buf.empty();
+                if (!authorized) {
+                    status = 401;
+                    body = http_error_json("unauthorized");
+                    keep_alive = false;
+                } else {
+                    try {
+                        body = dispatch(req, status);
+                    } catch (...) {                             // F-worker: never std::terminate
+                        status = 500;
+                        body = http_error_json("internal error");
+                    }
+                    // Honor client keep-alive only when buffer exactly consumed (reject pipelining).
+                    keep_alive = req.keep_alive && buf.empty();
+                }
                 resp = http_response(status, body, keep_alive);
             }
             size_t off = 0;
@@ -554,6 +583,16 @@ private:
             if (action == "vector_search") {
                 if (req.method != "POST") { status = 405; return http_error_json("method not allowed"); }
                 return vector_search(tname, req.body, status);
+            }
+            // M15B: POST /tables/{name}/delete  {"row":N}
+            if (action == "delete") {
+                if (req.method != "POST") { status = 405; return http_error_json("method not allowed"); }
+                return delete_rows(tname, req.body, status);
+            }
+            // M15C: POST /tables/{name}/insert  {"vec":[dim floats],"price":N,"tenant":"acme","acl":"public"}
+            if (action == "insert") {
+                if (req.method != "POST") { status = 405; return http_error_json("method not allowed"); }
+                return insert_row(tname, req.body, status);
             }
         }
         status = 404;
@@ -706,6 +745,7 @@ private:
         table->dicts.clear();
         table->meta.clear();
         table->vecs.clear();
+        table->vec_metric.clear();
         table->rows = rows;
         const unsigned char* raw = reinterpret_cast<const unsigned char*>(body.data()) + raw_off;
         size_t nvec = 0, nmeta = 0, ndict = 0;
@@ -720,7 +760,26 @@ private:
             if (ck == "vec") {
                 const size_t dim = (size_t)jnum(jget(c, "dim"));
                 const float* data = reinterpret_cast<const float*>(p);
-                auto vc = std::make_unique<VectorColumn>(id, data, (size_t)rows, dim);
+                // M15E: per-vec metric (default "dot"). For "cosine", L2-normalize each
+                // row here so the resident column (and its snapshot) is unit-length.
+                std::string metric = jstr(jget(c, "metric"));
+                if (metric.empty()) metric = "dot";
+                std::vector<float> normbuf;
+                const float* vdata = data;
+                if (metric == "cosine") {
+                    const size_t total = (size_t)rows * dim;
+                    normbuf.assign(data, data + total);
+                    for (size_t r = 0; r < (size_t)rows; ++r) {
+                        float* row = normbuf.data() + r * dim;
+                        double nrm = 0.0;
+                        for (size_t d = 0; d < dim; ++d) nrm += (double)row[d] * row[d];
+                        nrm = std::sqrt(nrm);
+                        if (nrm > 0.0)
+                            for (size_t d = 0; d < dim; ++d) row[d] = (float)(row[d] / nrm);
+                    }
+                    vdata = normbuf.data();
+                }
+                auto vc = std::make_unique<VectorColumn>(id, vdata, (size_t)rows, dim);
                 std::string dt = jstr(jget(c, "dtype"));
                 for (char& ch : dt) ch = (char)std::toupper((unsigned char)ch);
                 if      (dt == "FP16" || dt == "FLOAT16") vc->set_dtype(VectorColumn::DType::FP16);
@@ -729,6 +788,7 @@ private:
                 else return fail(400, "unknown dtype");
                 vc->migrate_to(MemorySpace::DEVICE);
                 table->vecs[cn] = std::move(vc);
+                table->vec_metric[cn] = metric;
                 ++nvec;
             } else if (ck == "dict") {
                 auto d = std::make_unique<DictStringColumn>();
@@ -877,29 +937,77 @@ private:
         if      (opname == "sum")   op = AGG_SUM;
         else if (opname == "count") op = AGG_COUNT;
         else return fail(400, "bad op");
-        // where: same aggregate column only (scope note) -> MatrixPredicate
+        // where: {col,kind,value|lo,hi}. col may differ from the aggregate column; it is a
+        // dict column (string value -> code) or a u32 meta column (raw value). Rows failing
+        // the predicate are merged into the reduce exclusion list (predicate stays unset).
         MatrixPredicate pred{};
-        bool has_where = false;
         const JVal* wv = jget(root, "where");
         if (wv && wv->t != JVal::NUL && wv->t != JVal::OBJ) return fail(400, "bad where");
+        bool has_where = false;
+        std::string wkind;
+        uint32_t wa = 0, wb = 0;
+        TieredColumn* wcol = nullptr;
+        DictStringColumn* wdict = nullptr;
         if (wv && wv->t == JVal::OBJ) {
-            if (jstr(jget(*wv, "col")) != colname) return fail(400, "where column must equal aggregate column");
-            const std::string kind = jstr(jget(*wv, "kind"));
-            if (kind == "eq") {
-                uint32_t v = 0; if (!j_u32(jget(*wv, "value"), v)) return fail(400, "bad where value");
-                pred.cmp = MatrixCmp::EQ; pred.a = v; pred.b = v;
-            } else if (kind == "le") {
-                uint32_t v = 0; if (!j_u32(jget(*wv, "value"), v)) return fail(400, "bad where value");
-                pred.cmp = MatrixCmp::LE; pred.a = v; pred.b = v;
-            } else if (kind == "between") {
-                uint32_t lo = 0, hi = 0;
-                if (!j_u32(jget(*wv, "lo"), lo) || !j_u32(jget(*wv, "hi"), hi)) return fail(400, "bad where range");
-                if (lo > hi) return fail(400, "bad where range");
-                pred.cmp = MatrixCmp::BETWEEN; pred.a = lo; pred.b = hi;
-            } else return fail(400, "bad where kind");
             has_where = true;
+            const std::string wcolname = jstr(jget(*wv, "col"));
+            wkind = jstr(jget(*wv, "kind"));
+            if (wkind != "eq" && wkind != "le" && wkind != "between") return fail(400, "bad where kind");
+            auto wdit = table->dicts.find(wcolname);
+            auto wmit = table->meta.find(wcolname);
+            if (wdit != table->dicts.end() && table->meta_wal.count(wcolname)) {
+                wdict = wdit->second.get();
+                wcol  = &wdit->second->codes;
+            } else if (wmit != table->meta.end() && table->meta_wal.count(wcolname)) {
+                wcol = wmit->second.get();
+            } else return fail(400, "bad where column");
+            auto resolve = [&](const char* key, uint32_t& out) -> bool {
+                const JVal* jv = jget(*wv, key);
+                if (wdict) {
+                    if (!jv || jv->t != JVal::STR) return false;
+                    const uint32_t code = wdict->id_of(jv->s);
+                    if (code == UINT32_MAX) return false;
+                    out = code; return true;
+                }
+                return j_u32(jv, out);
+            };
+            if (wkind == "eq" || wkind == "le") {
+                uint32_t v = 0; if (!resolve("value", v)) return fail(400, "bad where value");
+                wa = wb = v;
+            } else {
+                uint32_t lo = 0, hi = 0;
+                if (!resolve("lo", lo) || !resolve("hi", hi)) return fail(400, "bad where range");
+                if (lo > hi) return fail(400, "bad where range");
+                wa = lo; wb = hi;
+            }
         }
         const size_t rows = table->rows;
+        // M15B/M15D: exclude tombstoned rows plus rows failing the optional where predicate
+        // (sorted ascending, deduped) from both reduce paths.
+        std::vector<uint32_t> excl_h = dead_rows_locked(*table);
+        if (has_where) {
+            wcol->migrate_to(MemorySpace::HOST);
+            const unsigned char* wp = wcol->host_ptr();
+            std::vector<uint32_t> vals((size_t)rows);
+            if (rows && wp) std::memcpy(vals.data(), wp, (size_t)rows * sizeof(uint32_t));
+            wcol->migrate_to(MemorySpace::DEVICE);
+            for (size_t i = 0; i < (size_t)rows; ++i) {
+                const uint32_t v = vals[i];
+                bool ok;
+                if (wkind == "eq")            ok = (v == wa);
+                else if (wkind == "le")       ok = (v <= wa);
+                else                          ok = (v >= wa && v <= wb);
+                if (!ok) excl_h.push_back((uint32_t)i);
+            }
+            std::sort(excl_h.begin(), excl_h.end());
+            excl_h.erase(std::unique(excl_h.begin(), excl_h.end()), excl_h.end());
+        }
+        uint32_t* d_excl = nullptr;
+        if (!excl_h.empty()) {
+            cudaMalloc((void**)&d_excl, excl_h.size() * sizeof(uint32_t));
+            cudaMemcpy(d_excl, excl_h.data(), excl_h.size() * sizeof(uint32_t), cudaMemcpyHostToDevice);
+        }
+        const size_t excl_n = excl_h.size();
         uint64_t deltas = 0;
         for (auto& kv : table->meta) deltas += kv.second->delta_count();
         const auto t0 = std::chrono::high_resolution_clock::now();
@@ -907,7 +1015,7 @@ private:
         std::string out;
         if (!gbv || gbv->t == JVal::NUL) {
             // scalar reduce
-            const uint64_t value = matrix_gpu_reduce_dev_u32(col->device_ptr(), rows, pred, op, has_where, nullptr, nullptr, 0, nullptr);
+            const uint64_t value = matrix_gpu_reduce_dev_u32(col->device_ptr(), rows, pred, op, false, nullptr, d_excl, excl_n, nullptr);
             cudaDeviceSynchronize();
             const auto t1 = std::chrono::high_resolution_clock::now();
             const double gpu_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -935,7 +1043,7 @@ private:
                 }
             }
             std::vector<uint64_t> g(num_groups);
-            matrix_gpu_group_reduce_dev(keys_dev, col->device_ptr(), rows, num_groups, op, pred, has_where, g.data());
+            matrix_gpu_group_reduce_dev(keys_dev, col->device_ptr(), rows, num_groups, op, pred, false, g.data(), nullptr, d_excl, excl_n, nullptr);
             cudaDeviceSynchronize();
             const auto t1 = std::chrono::high_resolution_clock::now();
             const double gpu_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -948,6 +1056,7 @@ private:
             out += ",\"cold_borrows\":" + std::to_string(eng_.stats().cold_borrows) +
                    ",\"deltas\":" + std::to_string(deltas) + "}";
         }
+        if (d_excl) cudaFree(d_excl);
         status = 200;
         return out;
 #else
@@ -1021,7 +1130,19 @@ private:
         if (quant == "int8" && vec->dtype() != VectorColumn::DType::INT8) return fail(400, "quant dtype mismatch");
         const JVal* cosv = jget(root, "cosine");
         const bool cosine = cosv && cosv->t == JVal::BOOL && cosv->b;
-        if (cosine && quant != "fp32") return fail(400, "cosine unsupported for quantized");
+        // M15E: cosine is served by a normalized-on-load column. Require the column's
+        // stored metric to be "cosine", then normalize the host query; the kernels keep
+        // their plain dot path (unit query · unit rows == cosine). cosine=false stays dot.
+        if (cosine) {
+            auto mit = table->vec_metric.find(vecname);
+            if (mit == table->vec_metric.end() || mit->second != "cosine")
+                return fail(400, "metric mismatch");
+            double nrm = 0.0;
+            for (float v : query) nrm += (double)v * v;
+            nrm = std::sqrt(nrm);
+            if (nrm > 0.0)
+                for (float& v : query) v = (float)(v / nrm);
+        }
         // filters (<=4): each resolves to a device u32 column pointer + M10Filter
         std::vector<const uint32_t*> fptrs;
         std::vector<M10Filter> fs;
@@ -1066,6 +1187,8 @@ private:
         int grid = (int)((rows + 255) / 256); if (grid > 1024) grid = 1024; if (grid < 1) grid = 1;
         const size_t cand = (size_t)grid * (size_t)(k > 1 ? k : 1);
         const int fM = (int)fptrs.size();
+        int* d_mask = nullptr;
+        if (!table->tombstones.empty()) sync_tombstone_mask_locked(*table, &d_mask);
         float* d_query = nullptr; uint32_t** d_fptrs = nullptr; M10Filter* d_fs = nullptr;
         cudaMalloc(&d_query, dim * sizeof(float));
         cudaMemcpy(d_query, query.data(), dim * sizeof(float), cudaMemcpyHostToDevice);
@@ -1080,9 +1203,9 @@ private:
         if (quant == "fp16" || quant == "int8") {
             std::vector<VectorTopKHit> out(cand); int on = 0;
             if (quant == "fp16")
-                matrix_gpu_vector_topk_dev_fp16_devfilt((const __half*)vec->device_fp16(), d_query, nullptr, (const uint32_t* const*)d_fptrs, d_fs, fM, rows, dim, k, out.data(), &on, nullptr, nullptr, nullptr, true, cand);
+                matrix_gpu_vector_topk_dev_fp16_devfilt((const __half*)vec->device_fp16(), d_query, d_mask, (const uint32_t* const*)d_fptrs, d_fs, fM, rows, dim, k, out.data(), &on, nullptr, nullptr, nullptr, true, cand);
             else
-                matrix_gpu_vector_topk_dev_int8_devfilt((const int8_t*)vec->device_int8(), vec->scale(), vec->global_scale(), d_query, nullptr, (const uint32_t* const*)d_fptrs, d_fs, fM, rows, dim, k, out.data(), &on, nullptr, nullptr, nullptr, true, cand);
+                matrix_gpu_vector_topk_dev_int8_devfilt((const int8_t*)vec->device_int8(), vec->scale(), vec->global_scale(), d_query, d_mask, (const uint32_t* const*)d_fptrs, d_fs, fM, rows, dim, k, out.data(), &on, nullptr, nullptr, nullptr, true, cand);
             hits.reserve((size_t)on);
             for (int i = 0; i < on; ++i) hits.emplace_back(out[i].score, out[i].row_id);
         } else {
@@ -1092,7 +1215,7 @@ private:
             cudaMalloc(&d_n, sizeof(unsigned));
             matrix_gpu_vector_topk_dev_mand_devfilt(vec->device_ptr(), rows, dim,
                                                     (const uint32_t* const*)d_fptrs, d_fs, fM,
-                                                    d_query, k, cosine, d_ids, d_scores, d_n);
+                                                    d_query, k, false, d_ids, d_scores, d_n, d_mask);
             cudaDeviceSynchronize();
             unsigned n = 0;
             cudaMemcpy(&n, d_n, sizeof(unsigned), cudaMemcpyDeviceToHost);
@@ -1110,6 +1233,7 @@ private:
         cudaDeviceSynchronize();
         const auto t1 = std::chrono::high_resolution_clock::now();
         cudaFree(d_query);
+        if (d_mask) cudaFree(d_mask);
         if (fM > 0) { cudaFree(d_fptrs); cudaFree(d_fs); }
         std::sort(hits.begin(), hits.end(), [](const auto& a, const auto& b) {
             if (a.first != b.first) return a.first > b.first;   // score desc
@@ -1132,6 +1256,146 @@ private:
         (void)body;
         return fail(400, "cuda required");
 #endif
+    }
+
+    // M15B: POST /tables/{name}/delete  {"row":N} -> tombstone=1, persist, reply.
+    std::string delete_rows(const std::string& name, const std::string& body, int& status) {
+        auto fail = [&](int st, const char* msg) -> std::string { status = st; return http_error_json(msg); };
+        JVal root;
+        if (!jparse(body.data(), body.size(), root) || root.t != JVal::OBJ) return fail(400, "bad json");
+        std::shared_ptr<M12Table> table;
+        {
+            std::lock_guard<std::mutex> lk(tables_mu_);
+            auto it = tables_.find(name);
+            if (it == tables_.end()) return fail(404, "no such table");
+            table = it->second;
+        }
+        std::lock_guard<std::mutex> tlk(table->mu);
+        const JVal* rowv = jget(root, "row");
+        const double rowd = jnum(rowv);
+        if (!rowv || rowv->t != JVal::NUM || !std::isfinite(rowd) || rowd < 0.0 ||
+            rowd != std::floor(rowd) || rowd >= (double)table->rows)
+            return fail(400, "row out of range");
+        const uint64_t row = (uint64_t)rowd;
+        table->tombstones.resize((size_t)table->rows, 0);
+        table->tombstones[(size_t)row] = 1;
+        persist_table_locked(*table, name);
+        status = 200;
+        return std::string("{\"ok\":true,\"row\":") + std::to_string(row) + "}";
+    }
+
+    // M15C: POST /tables/{name}/insert — append one row from JSON fields.
+    // {"vec":[dim floats],"price":N,"tenant":"acme","acl":"public"}. vec is required;
+    // every meta col (u32) defaults to 0 when absent; every dict col requires a known string.
+    std::string insert_row(const std::string& name, const std::string& body, int& status) {
+        auto fail = [&](int st, const char* msg) -> std::string { status = st; return http_error_json(msg); };
+        JVal root;
+        if (!jparse(body.data(), body.size(), root) || root.t != JVal::OBJ) return fail(400, "bad json");
+        const JVal* vecv = jget(root, "vec");
+        if (!vecv || vecv->t != JVal::ARR) return fail(400, "vec array required");
+        for (const JVal& x : vecv->a)
+            if (x.t != JVal::NUM || !std::isfinite(x.num)) return fail(400, "vec must be finite numbers");
+
+        std::shared_ptr<M12Table> table;
+        {
+            std::lock_guard<std::mutex> lk(tables_mu_);
+            auto it = tables_.find(name);
+            if (it == tables_.end()) return fail(404, "no such table");
+            table = it->second;
+        }
+        std::lock_guard<std::mutex> tlk(table->mu);
+#if !defined(MATRIX_USE_CUDA)
+        return fail(501, "cuda required");
+#endif
+        // Resolve the target vector column (single column, or explicit "vec_name").
+        if (table->vecs.empty()) return fail(400, "no vector column");
+        std::string vname;
+        if (table->vecs.size() == 1) {
+            vname = table->vecs.begin()->first;
+        } else {
+            vname = jstr(jget(root, "vec_name"));
+            if (vname.empty()) return fail(400, "vec_name required");
+        }
+        auto vit = table->vecs.find(vname);
+        if (vit == table->vecs.end()) return fail(400, "no such vector column");
+        VectorColumn* vc = vit->second.get();
+        const size_t dim = vc->dim();
+        if (vecv->a.size() != dim) return fail(400, "vec dim mismatch");
+
+        // Reject unknown fields; validate every meta/dict value before mutating.
+        for (const auto& p : root.o) {
+            const std::string& k = p.first;
+            if (k == "vec" || k == "vec_name") continue;
+            if (!table->meta.count(k) && !table->dicts.count(k)) return fail(400, "unknown field");
+        }
+        std::unordered_map<std::string, uint32_t> meta_vals;
+        for (auto& kv : table->meta) {
+            if (!table->meta_wal.count(kv.first)) return fail(400, "unsupported meta column");
+            const JVal* v = jget(root, kv.first.c_str());
+            uint32_t u = 0;
+            if (v && !j_u32(v, u)) return fail(400, "meta value must be u32");
+            meta_vals[kv.first] = u;
+        }
+        std::unordered_map<std::string, uint32_t> dict_vals;
+        for (auto& kv : table->dicts) {
+            const JVal* v = jget(root, kv.first.c_str());
+            if (!v || v->t != JVal::STR) return fail(400, "dict value required");
+            const uint32_t id = kv.second->id_of(v->s);
+            if (id == UINT32_MAX) return fail(400, "unknown dict value");
+            dict_vals[kv.first] = id;
+        }
+
+        // VECTOR: rebuild with the appended row (dtype preserved).
+        {
+            const uint64_t vid = vc->id();
+            const VectorColumn::DType dt = vc->dtype();
+            vc->migrate_to(MemorySpace::HOST);
+            std::vector<float> floats;
+            const size_t old_n = (size_t)table->rows * dim;
+            if (old_n) floats.assign(vc->host_ptr(), vc->host_ptr() + old_n);
+            for (const JVal& x : vecv->a) floats.push_back((float)x.num);
+            auto nv = std::make_unique<VectorColumn>(vid, floats.data(), (size_t)table->rows + 1, dim);
+            nv->set_dtype(dt);
+            nv->migrate_to(MemorySpace::DEVICE);
+            table->vecs[vname] = std::move(nv);
+        }
+        // META: fold deltas, append 4-byte LE value, rebuild column + Compactor.
+        for (auto& kv : table->meta) {
+            TieredColumn& c = *kv.second;
+            const uint64_t cid = c.id();
+            if (c.tier() != MemorySpace::HOST) c.migrate_to(MemorySpace::HOST);
+            c.compact_u32_deltas();
+            std::vector<unsigned char> bytes(c.host_ptr(), c.host_ptr() + c.size_bytes());
+            const uint32_t val = meta_vals[kv.first];
+            for (int b = 0; b < 4; ++b) bytes.push_back((unsigned char)(val >> (8 * b)));
+            auto nc = std::make_unique<TieredColumn>(cid, bytes.data(), bytes.size());
+            nc->migrate_to(MemorySpace::DEVICE);
+#if defined(MATRIX_USE_CUDA)
+            M12Table::MetaWal& mw = *table->meta_wal.find(kv.first)->second;
+            mw.comp.reset();
+#endif
+            kv.second = std::move(nc);
+#if defined(MATRIX_USE_CUDA)
+            mw.comp = std::make_unique<Compactor>(*kv.second, nullptr, 2000, std::chrono::milliseconds(50));
+#endif
+        }
+        // DICT: fold deltas, append 4-byte LE code in place (codes is a value member).
+        for (auto& kv : table->dicts) {
+            TieredColumn& c = kv.second->codes;
+            if (c.tier() != MemorySpace::HOST) c.migrate_to(MemorySpace::HOST);
+            c.compact_u32_deltas();
+            const uint32_t val = dict_vals[kv.first];
+            unsigned char p[4];
+            for (int b = 0; b < 4; ++b) p[b] = (unsigned char)(val >> (8 * b));
+            c.append_bytes(p, sizeof(p));
+            c.migrate_to(MemorySpace::DEVICE);
+        }
+
+        table->rows += 1;
+        table->tombstones.resize((size_t)table->rows, 0);
+        persist_table_locked(*table, name);
+        status = 200;
+        return std::string("{\"ok\":true,\"row\":") + std::to_string(table->rows - 1) + "}";
     }
 
     // M12: POST /tables/{name}/upsert. WAL append (col_idx,row,val) -> commit -> publish delta.
@@ -1382,6 +1646,14 @@ private:
 
             auto t = std::make_shared<M12Table>();
             t->rows = (uint64_t)jnum(jget(root_j, "rows"));
+            {
+                std::vector<unsigned char> tb;
+                if (read_all(root + "/tombstones.bin", tb)) {
+                    t->tombstones.assign(tb.begin(), tb.end());
+                    if (t->tombstones.size() < (size_t)t->rows)
+                        t->tombstones.resize((size_t)t->rows, 0);
+                }
+            }
             uint32_t colIndex = 0;
 
             // meta columns: meta_<c>.bin -> TieredColumn on DEVICE (+ MetaWal)
@@ -1456,6 +1728,9 @@ private:
                     auto vc = std::make_unique<VectorColumn>(
                         id, reinterpret_cast<const float*>(bytes.data()), (size_t)t->rows, (size_t)dim);
                     vc->set_dtype((VectorColumn::DType)(int)jnum(jget(c, "dtype")));
+                    std::string metric = jstr(jget(c, "metric"));
+                    if (metric.empty()) metric = "dot";
+                    t->vec_metric[cn] = metric;
                     vc->migrate_to(MemorySpace::DEVICE);
                     t->vecs[cn] = std::move(vc);
                 }
@@ -1538,6 +1813,13 @@ private:
             if (!ok) return false;
         }
 
+        // M15B: tombstone bitmap (written only when non-empty).
+        const bool has_tomb = !t.tombstones.empty();
+        if (has_tomb) {
+            if (!write_atomic(root + "/tombstones.bin", t.tombstones.data(), t.tombstones.size()))
+                return false;
+        }
+
         // meta.json: hand-built descriptor (escape " and \ in every string).
         auto esc = [](const std::string& in) {
             std::string o; o.reserve(in.size());
@@ -1551,13 +1833,18 @@ private:
         s += esc(name);
         s += "\",\"rows\":";
         s += std::to_string(t.rows);
+        if (has_tomb) s += ",\"tombstones\":\"tombstones.bin\"";
         s += ",\"vecs\":[";
         bool first = true;
         for (auto& kv : t.vecs) {
             if (!first) s += ',';
             first = false;
+            auto mit = t.vec_metric.find(kv.first);
+            const std::string metric =
+                (mit != t.vec_metric.end() && !mit->second.empty()) ? mit->second : "dot";
             s += "{\"name\":\"" + esc(kv.first) + "\",\"dim\":" + std::to_string(kv.second->dim()) +
-                 ",\"dtype\":" + std::to_string((int)kv.second->dtype()) + "}";
+                 ",\"dtype\":" + std::to_string((int)kv.second->dtype()) +
+                 ",\"metric\":\"" + esc(metric) + "\"}";
         }
         s += "],\"meta\":[";
         first = true;
@@ -1603,6 +1890,30 @@ private:
         }
         std::lock_guard<std::mutex> tlk(table->mu);
         persist_table_locked(*table, name);
+    }
+
+    // M15B: sorted row ids with tombstone=1.
+    std::vector<uint32_t> dead_rows_locked(M12Table& t) {
+        std::vector<uint32_t> out;
+        for (size_t i = 0; i < t.tombstones.size(); ++i)
+            if (t.tombstones[i]) out.push_back((uint32_t)i);
+        return out;
+    }
+
+    // M15B: build device mask (1=alive, 0=deleted). Caller cudaFree()s *d_mask.
+    void sync_tombstone_mask_locked(M12Table& t, int** d_mask) {
+#if defined(MATRIX_USE_CUDA)
+        *d_mask = nullptr;
+        if (t.rows == 0) return;
+        std::vector<int> mask((size_t)t.rows, 1);
+        for (size_t i = 0; i < t.tombstones.size() && i < (size_t)t.rows; ++i)
+            if (t.tombstones[i]) mask[i] = 0;
+        cudaMalloc((void**)d_mask, (size_t)t.rows * sizeof(int));
+        cudaMemcpy(*d_mask, mask.data(), (size_t)t.rows * sizeof(int), cudaMemcpyHostToDevice);
+#else
+        (void)t;
+        *d_mask = nullptr;
+#endif
     }
 
     CPUMockEngine& eng_;

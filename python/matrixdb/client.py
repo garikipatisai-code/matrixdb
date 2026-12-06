@@ -238,6 +238,14 @@ class MatrixDBClient:
         }
         return self._json(f"/tables/{table}/vector_search", payload)
 
+    def delete(self, table, row_id):
+        return self._json(f"/tables/{table}/delete", {"row": int(row_id)})
+
+    def insert(self, table, vec, **fields):
+        body = {"vec": [float(x) for x in vec]}
+        body.update(fields)
+        return self._json(f"/tables/{table}/insert", body)
+
     def aggregate(self, table, col, op="sum", group_by=None, where=None):
         payload = _jsonable(
             {"col": col, "op": op, "group_by": group_by, "where": where}

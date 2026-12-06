@@ -43,9 +43,9 @@ static void on_signal(int) {
 }
 
 int main(int argc, char** argv) {
-    if (argc < 2) { std::cerr << "usage: matrixdbd <port> [--open <snapshot>] [--token <token>] [--http] [--wal <dir>]\n"; return 2; }
+    if (argc < 2) { std::cerr << "usage: matrixdbd <port> [--open <snapshot>] [--token <token>] [--http] [--wal <dir>] [--api-key <secret>]\n"; return 2; }
     const uint16_t port = static_cast<uint16_t>(std::strtoul(argv[1], nullptr, 10));
-    std::string snapshot, token, wal_dir, data_dir;
+    std::string snapshot, token, wal_dir, data_dir, api_key;
     bool http_mode = false;
     for (int i = 2; i < argc; ++i) {
         if      (std::strcmp(argv[i], "--open")     == 0 && i + 1 < argc) snapshot  = argv[++i];
@@ -53,6 +53,7 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--http")     == 0) http_mode = true;
         else if (std::strcmp(argv[i], "--wal")      == 0 && i + 1 < argc) wal_dir   = argv[++i];
         else if (std::strcmp(argv[i], "--data-dir") == 0 && i + 1 < argc) data_dir  = argv[++i];
+        else if (std::strcmp(argv[i], "--api-key")  == 0 && i + 1 < argc) api_key   = argv[++i];
         else { std::cerr << "matrixdbd: unknown option " << argv[i] << "\n"; return 2; }
     }
     std::signal(SIGPIPE, SIG_IGN);   // a peer hanging up mid-send must not kill the server (EPIPE surfaces instead)
@@ -91,6 +92,7 @@ int main(int argc, char** argv) {
         HttpServer srv(eng);
         srv.set_wal_dir(wal_dir);
         srv.set_data_dir(data_dir);
+        srv.set_api_key(api_key);   // M15F: empty -> loopback-open (no auth)
         if (!srv.start(port)) {
             std::cerr << "matrixdbd: could not bind/listen on port " << port
                       << " (note: bind is blocked in the build sandbox — run this on a real host)\n";
