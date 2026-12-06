@@ -1,8 +1,8 @@
 ---
 spec: user M13.1 brief steps 1-3 + push
-status: draft
-approved_by:
-approved_at:
+status: approved
+approved_by: user M13.1 brief 2026-12-05 (Steps 1-3 + push)
+approved_at: 2026-12-06T05:30:00Z
 files:
   - src/c_api.cu
   - include/matrixdb_c.h
