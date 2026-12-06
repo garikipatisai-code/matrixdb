@@ -37,11 +37,11 @@ DUCKDB_THREADS = 12
 DUCKDB_TIMEOUT_S = 60
 TENANT_NAMES = ["acme", "globex", "initech", "umbrella"]
 ACL_NAMES = ["public", "private"]
-# Filter: tenant==acme (0) AND acl==public (0) AND price<=400 => ~10% combined
-# (0.25 tenant * 1.0 acl|tenant=acme * 0.401 price) = ~0.10025
+# Filter: tenant==acme (0) AND acl==public (0) AND price<=800 => ~10% combined
+# (0.25 tenant * 0.5 acl independent * 0.801 price) = ~0.100125
 FILTER_TENANT = "acme"
 FILTER_ACL = "public"
-FILTER_PRICE_LE = 400
+FILTER_PRICE_LE = 800
 SIFT_URLS = [
     "https://huggingface.co/datasets/KShivendu/sift-128-euclidean/resolve/main/sift_base.fvecs?download=true",
     "http://corpus-texmex.irisa.fr/ins_sift/sift_base.fvecs",
@@ -162,7 +162,12 @@ def make_synthetic_base(n, seed):
 
 
 def build_dataset(rows, seed, vec_source):
-    """Return (vecs_f32, tenant_codes, acl_codes, price_u32, source_name, tiling_desc)."""
+    """Return (vecs_f32, tenant_codes, acl_codes, price_u32, source_name, tiling_desc).
+
+    Meta: tenant=(i+tile)%4 (rotation per tile), acl=rng(seed+777).integers(0,2) 50/50
+    independent of (i+tile), price=(i*7919+tile*131)%1000. Vectors tiled from base with
+    jitter 0.01*tile*randn(seed+tile) and renormed.
+    """
     source_name = None
     base = None
     sift_url = None
@@ -179,7 +184,7 @@ def build_dataset(rows, seed, vec_source):
     base_len = len(base)
     # For small smoke rows, slice base directly (no tiling needed beyond 1 tile).
     tiles = (rows + base_len - 1) // base_len
-    tiling_desc = f"base={base_len} tiles={tiles} rows={rows} jitter=0.01*tile*randn(seed+tile) renormed; meta: tenant=(i+tile)%4 acl=public except (i+tile)%2==1->private price=(i*7919+tile*131)%1000"
+    tiling_desc = f"base={base_len} tiles={tiles} rows={rows} jitter=0.01*tile*randn(seed+tile) renormed; meta: tenant=(i+tile)%4 acl=rng(seed+777).integers(0,2) 50/50 independent price=(i*7919+tile*131)%1000"
     if sift_url:
         tiling_desc += f" sift_url={sift_url}"
 
@@ -187,6 +192,9 @@ def build_dataset(rows, seed, vec_source):
     tenant = np.empty(rows, dtype=np.uint32)
     acl = np.empty(rows, dtype=np.uint32)
     price = np.empty(rows, dtype=np.uint32)
+
+    # Dedicated RNG for acl so vec rng stream is untouched and acl is independent of (i+tile).
+    rng_acl = np.random.default_rng(seed + 777)
 
     filled = 0
     for tile in range(tiles):
@@ -201,7 +209,8 @@ def build_dataset(rows, seed, vec_source):
         i = np.arange(take, dtype=np.uint32)
         t = np.uint32(tile)
         tenant[filled:filled + take] = (i + t) % np.uint32(4)
-        acl[filled:filled + take] = (((i + t) % np.uint32(2)) == 1).astype(np.uint32)  # 1=private when odd
+        # acl independent of (i+tile): 50/50 via dedicated rng (deterministic, not derived from index).
+        acl[filled:filled + take] = rng_acl.integers(0, 2, size=take, endpoint=False, dtype=np.uint32)
         price[filled:filled + take] = (i * np.uint32(7919) + t * np.uint32(131)) % np.uint32(1000)
         vecs[filled:filled + take] = chunk
         filled += take
