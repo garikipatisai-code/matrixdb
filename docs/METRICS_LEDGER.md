@@ -391,3 +391,23 @@ b1c7dd7, 387853d, 52cdfd7, 3bcb057, 690da12, 004a18d, f25abde, 0d0ff2a, ed600ae,
 - Bench bench_m18_vdbbench_l4.py (single-table chunked + IVF + batched QPS + parquet cache); runner colab_l4_vdbbench.sh → m18 + -lcublas.
 - Regressions: tght/tvht/tm10/tm11 exit 0; test_m15_v1_prod M15_PROD_OK.
 - Caveats: P2200 shared with Ollama (~3.5GB resident) — free-mem-aware tiles (floor 16384 rows), fail-loud 400 when VRAM exhausted; exact INT8 batch falls back to serial (dequant path is FP16-only); L4 24GB run pending (bench_m18 --mode full).
+
+## M18.5b — streaming meta_wal fix (T4 15GB, 2026-12-07) — VERIFIED
+- Root cause (2): streaming init missed `meta_wal` (dict `tenant` worked via table->dicts; u32 `price` 400 "unknown filter column" via `meta_wal.find`). Fix: mirror `load_raw` meta_wal init in streaming path (Colab 66 insertions).
+- Tesla T4 15360 MiB sm_75 CUDA 13.0; cache `/tmp/vdb_cache` cohere_medium_1m only (3.0G, 6 files). Results JSON overwritten per run (final file shows B SKIP only).
+
+| case | dtype | load_s | build_s | p50_ms | p99_ms | qps_batch | qps_serial | recall10 | recall100 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| A | fp16 | 104.77 | 2.04 | 6.60 | 8.63 | 179.07 | 151.56 | 0.8961 | 0.83907 |
+| A | int8 | 141.96 | 2.26 | 6.59 | 9.06 | 200.38 | 151.71 | 0.8817 | 0.83248 |
+| C_1M_label_1p | int8 | 167.40 | 2.24 | 3.99 | 5.17 | 440.27 | 250.85 | 0.6825 | 0.40503 |
+| C_1M_int_head_99pass | int8 | 167.40 | 2.24 | 6.59 | 9.15 | 194.74 | 151.75 | 0.8811 | 0.83246 |
+
+- 4K smoke: tenant+price filters nprobe 0/8 all 200 OK (daemon up, chunks 2000+2000 finalized true, cold_borrows 0).
+- C filters: `tenant==acme` (label_1p 1% selectivity, official LabelFilter(0.01) gt); `price>=10000` (id>=size*0.01, 99% pass, official IntFilter(0.01) head gt). nprobe 16; cold [0,0,0,0]; truth OFFICIAL_GROUND_TRUTH; single_table True.
+
+**Caveats:**
+1. T4 15GB, not L4 24GB (hw_label T4); guard `size>=10M && hw_label!=L4` → C_10M SKIP_L4_ONLY, B SKIP_L4_ONLY.
+2. C INT8-only by design (bench ~L798). Cache 1M only; 10M not downloaded.
+3. Results JSON overwritten per run (final file only shows B SKIP). Prior hashes 3f92802, 5b11675, dcd90cd, 67f3578.
+4. 10M INT8 vec est ~7.68GB (fits T4) but NOT RUN — needs 10M S3 download + guard bypass + long runtime; honest SKIP.

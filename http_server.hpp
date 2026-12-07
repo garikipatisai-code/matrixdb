@@ -1597,6 +1597,7 @@ private:
             table->ivf_built = false; table->ivf_nlist = 0; table->ivf_dim = 0;
             table->load_has_total_rows = true;
             table->load_total_rows = total_rows;
+            uint32_t colIndex = 0;  // descriptor index across meta+dict cols (WAL col_id), mirrors load_raw
 
             for (const auto& ci : infos) {
                 if (ci.kind == "vec") {
@@ -1623,6 +1624,39 @@ private:
                         }
                     }
                     if (!dc->codes.reserve_device_bytes((size_t)total_rows * 4)) return fail(400, "cudaMalloc failed");
+                    // M12: dict codes get a MetaWal (comp over dict.codes) + WAL replay on reload.
+                    {
+                        auto mw = std::make_unique<M12Table::MetaWal>();
+                        mw->col_idx = colIndex++;
+                        if (!wal_dir_.empty()) {
+                            std::string tdir = wal_dir_ + "/" + name;
+                            ::mkdir(wal_dir_.c_str(), 0755); ::mkdir(tdir.c_str(), 0755);
+                            auto w = std::make_unique<WAL>();
+                            if (!w->open(tdir + "/" + ci.name + ".wal", WalSync::GROUP_COMMIT))
+                                return fail(500, "wal open failed");
+                            mw->wal = std::move(w);
+                        }
+                        if (mw->wal) {
+                            TieredColumn* colp = &dc->codes;
+                            std::unordered_map<uint64_t, uint64_t> replay;
+                            mw->wal->replay([&](const WalRecord& r) {
+                                if (r.row_id < total_rows) replay[r.row_id] = r.value;
+                            });
+                            for (auto& rp : replay) {
+                                if (!colp->append_delta(rp.first, rp.second)) {
+#if defined(MATRIX_USE_CUDA)
+                                    if (mw->comp) mw->comp->compact_once((uint32_t*)colp->device_ptr(), total_rows);
+#endif
+                                    if (!colp->append_delta(rp.first, rp.second))
+                                        return fail(500, "replay delta cap");
+                                }
+                            }
+                        }
+#if defined(MATRIX_USE_CUDA)
+                        mw->comp = std::make_unique<Compactor>(dc->codes, nullptr, 2000, std::chrono::milliseconds(100));
+#endif
+                        table->meta_wal[ci.name] = std::move(mw);
+                    }
                     table->dicts[ci.name] = std::move(dc);
                 } else { // u32/i64/f64
                     uint64_t width = (ci.kind == "u32") ? 4 : 8;
@@ -1630,6 +1664,39 @@ private:
                     unsigned char dummy = 0;
                     auto col = std::make_unique<TieredColumn>(id, &dummy, 0);
                     if (!col->reserve_device_bytes((size_t)total_rows * (size_t)width)) return fail(400, "cudaMalloc failed");
+                    const uint32_t myIdx = colIndex++;
+                    if (ci.kind == "u32") {
+                        auto mw = std::make_unique<M12Table::MetaWal>();
+                        mw->col_idx = myIdx;
+                        if (!wal_dir_.empty()) {
+                            std::string tdir = wal_dir_ + "/" + name;
+                            ::mkdir(wal_dir_.c_str(), 0755); ::mkdir(tdir.c_str(), 0755);
+                            auto w = std::make_unique<WAL>();
+                            if (!w->open(tdir + "/" + ci.name + ".wal", WalSync::GROUP_COMMIT))
+                                return fail(500, "wal open failed");
+                            mw->wal = std::move(w);
+                        }
+                        if (mw->wal) {
+                            TieredColumn* colp = col.get();
+                            std::unordered_map<uint64_t, uint64_t> replay;
+                            mw->wal->replay([&](const WalRecord& r) {
+                                if (r.row_id < total_rows) replay[r.row_id] = r.value;
+                            });
+                            for (auto& rp : replay) {
+                                if (!colp->append_delta(rp.first, rp.second)) {
+#if defined(MATRIX_USE_CUDA)
+                                    if (mw->comp) mw->comp->compact_once((uint32_t*)colp->device_ptr(), total_rows);
+#endif
+                                    if (!colp->append_delta(rp.first, rp.second))
+                                        return fail(500, "replay delta cap");
+                                }
+                            }
+                        }
+#if defined(MATRIX_USE_CUDA)
+                        mw->comp = std::make_unique<Compactor>(*col, nullptr, 2000, std::chrono::milliseconds(100));
+#endif
+                        table->meta_wal[ci.name] = std::move(mw);
+                    }
                     table->meta[ci.name] = std::move(col);
                 }
             }
