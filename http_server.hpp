@@ -36,6 +36,8 @@
 #include <sys/types.h>
 #include <algorithm>       // M12 T1c: sort hits
 #include <cmath>           // F1: isfinite/floor hardening
+#include <future>          // M18: micro-batch promises
+#include <condition_variable> // M18: micro-batch leader wait
 
 // ============================== Minimal JSON ==============================
 
@@ -322,11 +324,17 @@ inline int http_read_request(int fd, Req& req, std::string& buf) {
     else                           req.keep_alive = (conn_l == "keep-alive");
 
     // body (POST/PUT require Content-Length; capped). The load_raw route carries a
-    // 1 GiB raw envelope, so its cap is raw+json; every other route stays at 1 MiB JSON.
+    // 1 GiB raw envelope, so its cap is raw+json; search_batch carries B<=128 queries
+    // (worst case ~1.6MB) so 4MiB+json overhead; every other route stays at 1 MiB JSON.
     if (req.method == "POST" || req.method == "PUT") {
         if (content_length < 0) return 400;
         const bool load_raw = ends_with(req.path, "/load_raw");
-        const long long cap = load_raw ? (kRawCap + kJsonCap + 8) : kJsonCap;
+        const bool load_chunk = ends_with(req.path, "/load_chunk");
+        const bool search_batch = ends_with(req.path, "/search_batch");
+        const long long cap = load_raw ? (kRawCap + kJsonCap + 8)
+                            : load_chunk ? (kRawCap + kJsonCap + 8)
+                            : search_batch ? (4LL * 1024LL * 1024LL + kJsonCap + 8)
+                            : kJsonCap;
         if (content_length > cap) return 413;
         std::string body = rest;
         while ((long long)body.size() < content_length) {
@@ -388,7 +396,343 @@ struct M12Table {
     std::unordered_map<std::string, std::string> vec_metric;   // M15E: per-vec "dot"|"cosine"
     std::unordered_map<std::string, std::unique_ptr<MetaWal>> meta_wal;
     std::vector<uint8_t> tombstones;   // M15B: 1=deleted row (live delete bitmap)
+    // M18 IVF-Flat (additive). Centroids/ids/offsets live on DEVICE.
+    bool ivf_built = false;
+    int ivf_nlist = 0;
+    int ivf_dim = 0;
+    void *ivf_centroids_d = nullptr;   // float[nlist*dim]
+    uint32_t *ivf_ids_d = nullptr;     // row ids sorted by cluster, [rows]
+    uint32_t *ivf_off_d = nullptr;     // cluster offsets, [nlist+1]
 };
+
+#if defined(MATRIX_USE_CUDA)
+#include <cublas_v2.h>
+
+// ---- M18 IVF (k-means + inverted lists) ----
+__global__ void ivf_argmin_kernel(const float* scores, const float* xnrm, const float* cnrm,
+                                  int S, int N, uint32_t* assign) {
+    int r = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= S) return;
+    float best = 1e30f;
+    uint32_t bestj = 0;
+    float xr = xnrm[r];
+    const float* row = scores + (size_t)r * N;
+    for (int j = 0; j < N; ++j) {
+        float d = xr - 2.0f * row[j] + cnrm[j];
+        if (d < best) { best = d; bestj = (uint32_t)j; }
+    }
+    assign[r] = bestj;
+}
+
+__global__ void ivf_accum_kernel(const float* samp, const uint32_t* assign, int S, int D,
+                                 float* sums, uint32_t* counts) {
+    int r = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= S) return;
+    uint32_t j = assign[r];
+    atomicAdd(counts + j, 1u);
+    const float* src = samp + (size_t)r * D;
+    float* dst = sums + (size_t)j * D;
+    for (int d = 0; d < D; ++d) {
+        atomicAdd(dst + d, src[d]);
+    }
+}
+
+__global__ void ivf_finalize_kernel(float* cent, const float* sums, const uint32_t* counts,
+                                    int N, int D) {
+    int j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j >= N) return;
+    uint32_t c = counts[j];
+    float* dst = cent + (size_t)j * D;
+    const float* src = sums + (size_t)j * D;
+    if (c > 0) {
+        float inv = 1.0f / (float)c;
+        double acc = 0.0;
+        for (int d = 0; d < D; ++d) {
+            float v = src[d] * inv;
+            dst[d] = v;
+            acc += (double)v * (double)v;
+        }
+        float norm = sqrtf((float)acc);
+        if (norm > 0.0f) {
+            float ninv = 1.0f / norm;
+            for (int d = 0; d < D; ++d) dst[d] *= ninv;
+        }
+    }
+    // else keep existing centroid
+}
+
+__global__ void ivf_normalize_kernel(float* cent, int N, int D) {
+    int j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j >= N) return;
+    float* dst = cent + (size_t)j * D;
+    double acc = 0.0;
+    for (int d = 0; d < D; ++d) {
+        double v = dst[d];
+        acc += v * v;
+    }
+    float norm = sqrtf((float)acc);
+    if (norm > 0.0f) {
+        float inv = 1.0f / norm;
+        for (int d = 0; d < D; ++d) dst[d] *= inv;
+    }
+}
+
+bool m18_build_ivf(M12Table& t, int nlist, std::string& err) {
+    // free existing IVF bufs first
+    if (t.ivf_centroids_d) { cudaFree(t.ivf_centroids_d); t.ivf_centroids_d = nullptr; }
+    if (t.ivf_ids_d)       { cudaFree(t.ivf_ids_d);       t.ivf_ids_d = nullptr; }
+    if (t.ivf_off_d)       { cudaFree(t.ivf_off_d);       t.ivf_off_d = nullptr; }
+    t.ivf_built = false;
+    t.ivf_nlist = 0;
+    t.ivf_dim = 0;
+
+    auto it = t.vecs.find("v");
+    if (it == t.vecs.end() || !it->second) { err = "m18_build_ivf: missing vecs[\"v\"]"; return false; }
+    VectorColumn* vc = it->second.get();
+    auto dt = vc->dtype();
+    if (dt != VectorColumn::DType::FP32 && dt != VectorColumn::DType::FP16 && dt != VectorColumn::DType::INT8) { err = "m18_build_ivf: unsupported dtype"; return false; }
+    vc->migrate_to(MemorySpace::HOST);
+    const float* all = vc->host_ptr();
+    if (!all) { err = "m18_build_ivf: host_ptr null"; return false; }
+    int D = (int)vc->dim();
+    int rows = (int)vc->rows();
+    if (D <= 0 || rows <= 0) { err = "m18_build_ivf: empty table"; return false; }
+    if (nlist <= 0) { err = "m18_build_ivf: nlist must be > 0"; return false; }
+    int N = std::min(nlist, rows);
+    int S = std::min(rows, 64 * N);
+    if (S < N) N = S;
+
+    // scratch device pointers
+    float *samp_d = nullptr, *cent_d = nullptr, *scores_d = nullptr, *xnrm_d = nullptr, *cnrm_d = nullptr;
+    float *sums_d = nullptr;
+    float *batch_d = nullptr, *batch_xnrm_d = nullptr;
+    uint32_t *assign_d = nullptr, *counts_d = nullptr;
+    uint32_t *batch_assign_d = nullptr;
+    uint32_t *ids_d = nullptr, *off_d = nullptr;
+    cublasHandle_t handle = nullptr;
+    bool cublas_ok = false;
+    std::vector<float> h_xnrm;
+    std::vector<float> h_cnrm;
+    std::vector<uint32_t> h_assign;
+
+    auto cleanup = [&]() {
+        if (samp_d) cudaFree(samp_d);
+        if (cent_d) cudaFree(cent_d);
+        if (scores_d) cudaFree(scores_d);
+        if (xnrm_d) cudaFree(xnrm_d);
+        if (cnrm_d) cudaFree(cnrm_d);
+        if (sums_d) cudaFree(sums_d);
+        if (batch_d) cudaFree(batch_d);
+        if (batch_xnrm_d) cudaFree(batch_xnrm_d);
+        if (assign_d) cudaFree(assign_d);
+        if (counts_d) cudaFree(counts_d);
+        if (batch_assign_d) cudaFree(batch_assign_d);
+        if (ids_d) cudaFree(ids_d);
+        if (off_d) cudaFree(off_d);
+        if (cublas_ok) cublasDestroy(handle);
+    };
+
+#define M18_CKCUDA(call) do { cudaError_t _e = (call); if (_e != cudaSuccess) { err = std::string("cuda: ") + cudaGetErrorString(_e); cleanup(); return false; } } while(0)
+#define M18_CKBLAS(call) do { cublasStatus_t _s = (call); if (_s != CUBLAS_STATUS_SUCCESS) { err = std::string("cublas: ") + std::to_string((int)_s); cleanup(); return false; } } while(0)
+
+    // allocate sample/centroids/scores/norms
+    M18_CKCUDA(cudaMalloc(&samp_d, (size_t)S * D * sizeof(float)));
+    M18_CKCUDA(cudaMalloc(&cent_d, (size_t)N * D * sizeof(float)));
+    M18_CKCUDA(cudaMalloc(&scores_d, (size_t)S * N * sizeof(float)));
+    M18_CKCUDA(cudaMalloc(&xnrm_d, (size_t)S * sizeof(float)));
+    M18_CKCUDA(cudaMalloc(&cnrm_d, (size_t)N * sizeof(float)));
+    M18_CKCUDA(cudaMalloc(&assign_d, (size_t)S * sizeof(uint32_t)));
+    M18_CKCUDA(cudaMalloc(&sums_d, (size_t)N * D * sizeof(float)));
+    M18_CKCUDA(cudaMalloc(&counts_d, (size_t)N * sizeof(uint32_t)));
+
+    // copy sample (first S rows) to device
+    M18_CKCUDA(cudaMemcpy(samp_d, all, (size_t)S * D * sizeof(float), cudaMemcpyHostToDevice));
+    // init centroids = strided rows over full table (covers ordered/clustered data)
+    {
+        std::vector<float> h_init((size_t)N * D);
+        for (int j = 0; j < N; ++j) {
+            size_t src_row = (size_t)j * (size_t)rows / (size_t)N;
+            std::memcpy(h_init.data() + (size_t)j * D, all + src_row * D, (size_t)D * sizeof(float));
+        }
+        M18_CKCUDA(cudaMemcpy(cent_d, h_init.data(), (size_t)N * D * sizeof(float), cudaMemcpyHostToDevice));
+    }
+    {
+        int tpb = 256;
+        int blocksN = (N + tpb - 1) / tpb;
+        ivf_normalize_kernel<<<blocksN, tpb>>>(cent_d, N, D);
+        M18_CKCUDA(cudaGetLastError());
+    }
+
+    // precompute sample norms on host
+    h_xnrm.assign(S, 0.0f);
+    for (int r = 0; r < S; ++r) {
+        const float* p = all + (size_t)r * D;
+        double acc = 0.0;
+        for (int d = 0; d < D; ++d) { double v = p[d]; acc += v * v; }
+        h_xnrm[r] = (float)acc;
+    }
+    M18_CKCUDA(cudaMemcpy(xnrm_d, h_xnrm.data(), (size_t)S * sizeof(float), cudaMemcpyHostToDevice));
+
+    M18_CKBLAS(cublasCreate(&handle));
+    cublas_ok = true;
+
+    const float alpha = 1.0f;
+    const float beta0 = 0.0f;
+    h_cnrm.assign(N, 0.0f);
+
+    for (int iter = 0; iter < 10; ++iter) {
+        // compute centroid norms on host (N*D small) - download centroids
+        std::vector<float> h_cent((size_t)N * D);
+        M18_CKCUDA(cudaMemcpy(h_cent.data(), cent_d, (size_t)N * D * sizeof(float), cudaMemcpyDeviceToHost));
+        for (int j = 0; j < N; ++j) {
+            const float* p = h_cent.data() + (size_t)j * D;
+            double acc = 0.0;
+            for (int d = 0; d < D; ++d) { double v = p[d]; acc += v * v; }
+            h_cnrm[j] = (float)acc;
+        }
+        M18_CKCUDA(cudaMemcpy(cnrm_d, h_cnrm.data(), (size_t)N * sizeof(float), cudaMemcpyHostToDevice));
+
+        // scores = samp (SxD) * cent^T (DxN) => SxN row-major
+        // cublas: op(A)=A^T: A is cent_d viewed as D x N col-major, op_T gives N x D
+        //         op(B)=B:   B is samp_d viewed as D x S col-major, op_N gives D x S
+        //         C is N x S col-major = S x N row-major
+        M18_CKBLAS(cublasSgemm(handle, CUBLAS_OP_T, CUBLAS_OP_N,
+                               N, S, D,
+                               &alpha,
+                               cent_d, D,
+                               samp_d, D,
+                               &beta0,
+                               scores_d, N));
+
+        int tpb = 256;
+        int blocks = (S + tpb - 1) / tpb;
+        ivf_argmin_kernel<<<blocks, tpb>>>(scores_d, xnrm_d, cnrm_d, S, N, assign_d);
+        M18_CKCUDA(cudaGetLastError());
+
+        M18_CKCUDA(cudaMemset(sums_d, 0, (size_t)N * D * sizeof(float)));
+        M18_CKCUDA(cudaMemset(counts_d, 0, (size_t)N * sizeof(uint32_t)));
+        ivf_accum_kernel<<<blocks, tpb>>>(samp_d, assign_d, S, D, sums_d, counts_d);
+        M18_CKCUDA(cudaGetLastError());
+
+        int blocksN = (N + tpb - 1) / tpb;
+        ivf_finalize_kernel<<<blocksN, tpb>>>(cent_d, sums_d, counts_d, N, D);
+        M18_CKCUDA(cudaGetLastError());
+        M18_CKCUDA(cudaDeviceSynchronize());
+    }
+
+    // full assign in batches of <= 1M rows
+    int batch_max = 1000000;
+    if (batch_max > rows) batch_max = rows;
+    // limit batch so scores buffer not absurd: reuse scores_d if batch<=S else realloc
+    int assign_batch = batch_max;
+    // ensure scores_d big enough for assign_batch*N
+    if (assign_batch > S) {
+        cudaFree(scores_d); scores_d = nullptr;
+        M18_CKCUDA(cudaMalloc(&scores_d, (size_t)assign_batch * N * sizeof(float)));
+    }
+    // buffers for batch
+    M18_CKCUDA(cudaMalloc(&batch_d, (size_t)assign_batch * D * sizeof(float)));
+    M18_CKCUDA(cudaMalloc(&batch_xnrm_d, (size_t)assign_batch * sizeof(float)));
+    M18_CKCUDA(cudaMalloc(&batch_assign_d, (size_t)assign_batch * sizeof(uint32_t)));
+
+    // final centroid norms
+    {
+        std::vector<float> h_cent((size_t)N * D);
+        M18_CKCUDA(cudaMemcpy(h_cent.data(), cent_d, (size_t)N * D * sizeof(float), cudaMemcpyDeviceToHost));
+        for (int j = 0; j < N; ++j) {
+            const float* p = h_cent.data() + (size_t)j * D;
+            double acc = 0.0;
+            for (int d = 0; d < D; ++d) { double v = p[d]; acc += v * v; }
+            h_cnrm[j] = (float)acc;
+        }
+        M18_CKCUDA(cudaMemcpy(cnrm_d, h_cnrm.data(), (size_t)N * sizeof(float), cudaMemcpyHostToDevice));
+    }
+
+    h_assign.assign((size_t)rows, 0);
+    std::vector<float> h_batch_xnrm((size_t)assign_batch, 0.0f);
+    for (int base = 0; base < rows; base += assign_batch) {
+        int B = std::min(assign_batch, rows - base);
+        const float* batch_h = all + (size_t)base * D;
+        // xnrm for batch
+        for (int r = 0; r < B; ++r) {
+            const float* p = batch_h + (size_t)r * D;
+            double acc = 0.0;
+            for (int d = 0; d < D; ++d) { double v = p[d]; acc += v * v; }
+            h_batch_xnrm[r] = (float)acc;
+        }
+        M18_CKCUDA(cudaMemcpy(batch_d, batch_h, (size_t)B * D * sizeof(float), cudaMemcpyHostToDevice));
+        M18_CKCUDA(cudaMemcpy(batch_xnrm_d, h_batch_xnrm.data(), (size_t)B * sizeof(float), cudaMemcpyHostToDevice));
+
+        M18_CKBLAS(cublasSgemm(handle, CUBLAS_OP_T, CUBLAS_OP_N,
+                               N, B, D,
+                               &alpha,
+                               cent_d, D,
+                               batch_d, D,
+                               &beta0,
+                               scores_d, N));
+        int tpb = 256;
+        int blocks = (B + tpb - 1) / tpb;
+        ivf_argmin_kernel<<<blocks, tpb>>>(scores_d, batch_xnrm_d, cnrm_d, B, N, batch_assign_d);
+        M18_CKCUDA(cudaGetLastError());
+        M18_CKCUDA(cudaMemcpy(h_assign.data() + base, batch_assign_d, (size_t)B * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+    }
+
+    cudaFree(batch_d); batch_d = nullptr;
+    cudaFree(batch_xnrm_d); batch_xnrm_d = nullptr;
+    cudaFree(batch_assign_d); batch_assign_d = nullptr;
+
+    // host counting sort -> offsets (N+1), ids (rows)
+    std::vector<uint32_t> h_off((size_t)N + 1, 0);
+    for (int i = 0; i < rows; ++i) {
+        uint32_t a = h_assign[i];
+        if (a >= (uint32_t)N) a = 0;
+        h_off[(size_t)a + 1]++;
+    }
+    for (int j = 0; j < N; ++j) h_off[(size_t)j + 1] += h_off[j];
+    std::vector<uint32_t> h_ids((size_t)rows, 0);
+    std::vector<uint32_t> cursor = h_off; // copy of starts
+    for (int i = 0; i < rows; ++i) {
+        uint32_t a = h_assign[i];
+        if (a >= (uint32_t)N) a = 0;
+        h_ids[cursor[a]++] = (uint32_t)i;
+    }
+
+    // upload ids/offsets
+    M18_CKCUDA(cudaMalloc(&ids_d, (size_t)rows * sizeof(uint32_t)));
+    M18_CKCUDA(cudaMalloc(&off_d, ((size_t)N + 1) * sizeof(uint32_t)));
+    M18_CKCUDA(cudaMemcpy(ids_d, h_ids.data(), (size_t)rows * sizeof(uint32_t), cudaMemcpyHostToDevice));
+    M18_CKCUDA(cudaMemcpy(off_d, h_off.data(), ((size_t)N + 1) * sizeof(uint32_t), cudaMemcpyHostToDevice));
+
+    // commit to table
+    t.ivf_centroids_d = cent_d; cent_d = nullptr;
+    t.ivf_ids_d = ids_d; ids_d = nullptr;
+    t.ivf_off_d = off_d; off_d = nullptr;
+    t.ivf_nlist = N;
+    t.ivf_dim = D;
+    t.ivf_built = true;
+
+    // free scratch
+    if (samp_d) cudaFree(samp_d);
+    if (scores_d) cudaFree(scores_d);
+    if (xnrm_d) cudaFree(xnrm_d);
+    if (cnrm_d) cudaFree(cnrm_d);
+    if (sums_d) cudaFree(sums_d);
+    if (assign_d) cudaFree(assign_d);
+    if (counts_d) cudaFree(counts_d);
+    if (cublas_ok) cublasDestroy(handle);
+
+    // M18 fix: build migrated vec to HOST for sampling; restore to DEVICE so
+    // post-build searches take the same tier path as pre-build (id-order parity).
+    vc->migrate_to(MemorySpace::DEVICE);
+
+#undef M18_CKCUDA
+#undef M18_CKBLAS
+    err.clear();
+    return true;
+}
+
+#endif // MATRIX_USE_CUDA
+
 
 class HttpServer {
 public:
@@ -564,6 +908,16 @@ private:
                 if (req.method != "POST") { status = 405; return http_error_json("method not allowed"); }
                 return load_raw(tname, req.body, status);
             }
+            // M18: POST /tables/{name}/load_chunk (append chunk)
+            if (action == "load_chunk") {
+                if (req.method != "POST") { status = 405; return http_error_json("method not allowed"); }
+                return load_chunk(tname, req.body, status);
+            }
+            // M18: POST /tables/{name}/build_ivf
+            if (action == "build_ivf") {
+                if (req.method != "POST") { status = 405; return http_error_json("method not allowed"); }
+                return build_ivf_route(tname, req.body, status);
+            }
             // M12 T1c: POST /tables/{name}/aggregate
             if (action == "aggregate") {
                 if (req.method != "POST") { status = 405; return http_error_json("method not allowed"); }
@@ -583,6 +937,11 @@ private:
             if (action == "vector_search") {
                 if (req.method != "POST") { status = 405; return http_error_json("method not allowed"); }
                 return vector_search(tname, req.body, status);
+            }
+            // M18: POST /tables/{name}/search_batch
+            if (action == "search_batch") {
+                if (req.method != "POST") { status = 405; return http_error_json("method not allowed"); }
+                return search_batch(tname, req.body, status);
             }
             // M15B: POST /tables/{name}/delete  {"row":N}
             if (action == "delete") {
@@ -746,6 +1105,14 @@ private:
         table->meta.clear();
         table->vecs.clear();
         table->vec_metric.clear();
+#if defined(MATRIX_USE_CUDA)
+        if (table->ivf_centroids_d) { cudaFree(table->ivf_centroids_d); table->ivf_centroids_d = nullptr; }
+        if (table->ivf_ids_d)       { cudaFree(table->ivf_ids_d);       table->ivf_ids_d = nullptr; }
+        if (table->ivf_off_d)       { cudaFree(table->ivf_off_d);       table->ivf_off_d = nullptr; }
+#endif
+        table->ivf_built = false;
+        table->ivf_nlist = 0;
+        table->ivf_dim = 0;
         table->rows = rows;
         const unsigned char* raw = reinterpret_cast<const unsigned char*>(body.data()) + raw_off;
         size_t nvec = 0, nmeta = 0, ndict = 0;
@@ -889,6 +1256,218 @@ private:
                ",\"vectors\":" + std::to_string(nvec) +
                ",\"meta\":" + std::to_string(nmeta) +
                ",\"dicts\":" + std::to_string(ndict) +
+               ",\"cold_borrows\":" + std::to_string(eng_.stats().cold_borrows) + "}";
+    }
+
+    std::string build_ivf_route(const std::string& name, const std::string& body, int& status) {
+        auto fail = [&](int st, const char* msg) -> std::string { status = st; return http_error_json(msg); };
+        JVal root;
+        if (!jparse(body.data(), body.size(), root) || root.t != JVal::OBJ) return fail(400, "bad json");
+        const JVal* nv = jget(root, "nlist");
+        if (!nv || nv->t != JVal::NUM) return fail(400, "missing nlist");
+        const int nlist = (int)jnum(nv);
+        if (nlist < 1 || nlist > 4096) return fail(400, "bad nlist");
+        std::shared_ptr<M12Table> table;
+        {
+            std::lock_guard<std::mutex> lk(tables_mu_);
+            auto it = tables_.find(name);
+            if (it == tables_.end()) return fail(404, "table not found");
+            table = it->second;
+        }
+        std::lock_guard<std::mutex> tlk(table->mu);
+        auto vit = table->vecs.find("v");
+        if (vit == table->vecs.end() || !vit->second) return fail(400, "missing vec v");
+        if ((int64_t)table->rows < (int64_t)nlist) return fail(400, "rows < nlist");
+        std::string err;
+        if (!m18_build_ivf(*table, nlist, err)) return fail(400, err.empty() ? "build_ivf failed" : err.c_str());
+        status = 200;
+        return std::string("{\"ok\":true,\"nlist\":") + std::to_string(nlist) + ",\"iters\":10}";
+    }
+
+    std::string load_chunk(const std::string& name, const std::string& body, int& status) {
+        const long long kJsonCap = 1024LL * 1024LL;
+        auto fail = [&](int st, const char* msg) -> std::string { status = st; return http_error_json(msg); };
+        if (body.size() < 4) return fail(400, "envelope too short");
+        uint32_t json_len = (uint32_t)(unsigned char)body[0] |
+                            ((uint32_t)(unsigned char)body[1] << 8) |
+                            ((uint32_t)(unsigned char)body[2] << 16) |
+                            ((uint32_t)(unsigned char)body[3] << 24);
+        if ((long long)json_len > kJsonCap) return fail(413, "json too large");
+        if ((size_t)4 + json_len > body.size()) return fail(400, "truncated json");
+        JVal root;
+        if (!jparse(body.data() + 4, json_len, root) || root.t != JVal::OBJ) return fail(400, "bad json");
+        const size_t raw_off = (size_t)4 + json_len;
+        const size_t raw_len = body.size() - raw_off;
+        const JVal* rowsv = jget(root, "rows");
+        const JVal* colsv = jget(root, "columns");
+        if (!rowsv || rowsv->t != JVal::NUM || !colsv || colsv->t != JVal::ARR) return fail(400, "missing rows/columns");
+        const JVal* appv = jget(root, "append");
+        if (!appv || appv->t != JVal::BOOL || !appv->b) return fail(400, "append must be true");
+        const JVal* roffv = jget(root, "row_offset");
+        if (!roffv || roffv->t != JVal::NUM) return fail(400, "bad row_offset");
+        const double roffd = roffv->num;
+        if (!std::isfinite(roffd) || roffd < 0.0 || roffd > 20000000.0 || roffd != std::floor(roffd))
+            return fail(400, "bad row_offset");
+        const uint64_t row_offset = (uint64_t)roffd;
+        const double rowsd = jnum(rowsv);
+        if (!std::isfinite(rowsd) || rowsd < 1.0 || rowsd > 20000000.0 || rowsd != std::floor(rowsd))
+            return fail(400, "bad rows");
+        const uint64_t chunk_rows = (uint64_t)rowsd;
+        const std::vector<JVal>& cols = colsv->a;
+        if (cols.size() > 32) return fail(400, "too many columns");
+        // ---- validate column table identically to load_raw ----
+        const double kGiB = 1073741824.0;
+        uint64_t expect_off = 0;
+        std::unordered_set<std::string> seen;
+        struct ColInfo { std::string name, kind, metric, dt; size_t dim=0; uint64_t off=0, byts=0; };
+        std::vector<ColInfo> infos;
+        for (const JVal& c : cols) {
+            const std::string cn = jstr(jget(c, "name"));
+            const std::string ck = jstr(jget(c, "kind"));
+            if (!valid_table_name(cn)) return fail(400, "bad column name");
+            if (!seen.insert(cn).second) return fail(400, "duplicate column");
+            const double offd = jnum(jget(c, "offset"));
+            const double bytd = jnum(jget(c, "bytes"));
+            if (!std::isfinite(offd) || offd < 0.0 || offd != std::floor(offd) || offd > kGiB)
+                return fail(400, "bad offset");
+            if (!std::isfinite(bytd) || bytd < 0.0 || bytd != std::floor(bytd) || bytd > kGiB)
+                return fail(400, "bad bytes");
+            uint64_t width;
+            size_t dim = 0;
+            std::string metric, dt;
+            if      (ck == "u32" || ck == "dict") width = 4;
+            else if (ck == "i64" || ck == "f64")  width = 8;
+            else if (ck == "vec") {
+                const double dimd = jnum(jget(c, "dim"));
+                if (!std::isfinite(dimd) || dimd < 1.0 || dimd > 4096.0 || dimd != std::floor(dimd))
+                    return fail(400, "bad dim");
+                dim = (size_t)dimd;
+                dt = jstr(jget(c, "dtype"));
+                for (char& ch : dt) ch = (char)std::toupper((unsigned char)ch);
+                if (!(dt == "FP16" || dt == "FLOAT16" || dt == "INT8" ||
+                      dt == "FP32" || dt == "FLOAT32"))
+                    return fail(400, "unknown dtype");
+                metric = jstr(jget(c, "metric"));
+                if (metric.empty()) metric = "dot";
+                if (__builtin_mul_overflow((uint64_t)dim, (uint64_t)4, &width))
+                    return fail(400, "size overflow");
+            } else return fail(400, "unknown kind");
+            uint64_t exp;
+            if (__builtin_mul_overflow(chunk_rows, width, &exp)) return fail(400, "size overflow");
+            if (exp > raw_len) return fail(400, "byte count mismatch");
+            if ((uint64_t)bytd != exp) return fail(400, "byte count mismatch");
+            if ((uint64_t)offd != expect_off) return fail(400, "non-contiguous offset");
+            uint64_t next;
+            if (__builtin_add_overflow(expect_off, exp, &next) || next > raw_len)
+                return fail(400, "size overflow");
+            expect_off = next;
+            infos.push_back({cn, ck, metric, dt, dim, (uint64_t)offd, (uint64_t)bytd});
+        }
+        if (expect_off != raw_len) return fail(400, "raw length mismatch");
+        if (row_offset == 0) return load_raw(name, body, status);
+        // ---- append path (row_offset != 0) ----
+        std::shared_ptr<M12Table> table;
+        {
+            std::lock_guard<std::mutex> lk(tables_mu_);
+            auto it = tables_.find(name);
+            if (it == tables_.end()) table = tables_[name] = std::make_shared<M12Table>();
+            else                    table = it->second;
+        }
+        std::lock_guard<std::mutex> tlk(table->mu);
+#if !defined(MATRIX_USE_CUDA)
+        (void)body;
+        return fail(501, "cuda required");
+#endif
+        if (table->rows == 0 || row_offset != table->rows) return fail(400, "bad row_offset");
+        uint64_t total;
+        if (__builtin_add_overflow(table->rows, chunk_rows, &total) || total > 20000000ULL)
+            return fail(400, "row limit exceeded");
+        // validate chunk columns match existing (kind/dim/dtype/metric)
+        if (infos.size() != table->vecs.size() + table->meta.size() + table->dicts.size())
+            return fail(400, "column mismatch");
+        for (const auto& ci : infos) {
+            if (ci.kind == "vec") {
+                auto it = table->vecs.find(ci.name);
+                if (it == table->vecs.end()) return fail(400, "column mismatch");
+                VectorColumn* old = it->second.get();
+                auto mit = table->vec_metric.find(ci.name);
+                std::string emetric = (mit == table->vec_metric.end()) ? "dot" : mit->second;
+                if (old->dim() != ci.dim) return fail(400, "column mismatch");
+                VectorColumn::DType want = VectorColumn::DType::FP32;
+                if      (ci.dt == "FP16" || ci.dt == "FLOAT16") want = VectorColumn::DType::FP16;
+                else if (ci.dt == "INT8") want = VectorColumn::DType::INT8;
+                else want = VectorColumn::DType::FP32;
+                if (old->dtype() != want) return fail(400, "column mismatch");
+                if (emetric != ci.metric) return fail(400, "column mismatch");
+            } else if (ci.kind == "dict") {
+                if (!table->dicts.count(ci.name)) return fail(400, "column mismatch");
+            } else { // u32/i64/f64 meta
+                auto it = table->meta.find(ci.name);
+                if (it == table->meta.end()) return fail(400, "column mismatch");
+                uint64_t width = (ci.kind == "u32") ? 4 : 8;
+                uint64_t exp_old = 0;
+                if (__builtin_mul_overflow(table->rows, width, &exp_old) || it->second->size_bytes() != (size_t)exp_old)
+                    return fail(400, "column mismatch");
+            }
+        }
+        // append: meta/dicts bytes; vecs rebuilt (no WAL/compactor touch)
+        const unsigned char* raw = reinterpret_cast<const unsigned char*>(body.data()) + raw_off;
+        for (const auto& ci : infos) {
+            const unsigned char* p = raw + ci.off;
+            if (ci.kind == "vec") {
+                auto& slot = table->vecs[ci.name];
+                slot->migrate_to(MemorySpace::HOST);
+                const float* oldp = slot->host_ptr();
+                const size_t oldn = slot->rows() * slot->dim();
+                const size_t addn = (size_t)chunk_rows * ci.dim;
+                std::vector<float> buf;
+                buf.reserve(oldn + addn);
+                if (oldp && oldn) buf.insert(buf.end(), oldp, oldp + oldn);
+                const float* cdata = reinterpret_cast<const float*>(p);
+                if (ci.metric == "cosine") {
+                    std::vector<float> norm(cdata, cdata + addn);
+                    for (size_t r = 0; r < (size_t)chunk_rows; ++r) {
+                        float* row = norm.data() + r * ci.dim;
+                        double nrm = 0.0;
+                        for (size_t d = 0; d < ci.dim; ++d) nrm += (double)row[d] * row[d];
+                        nrm = std::sqrt(nrm);
+                        if (nrm > 0.0)
+                            for (size_t d = 0; d < ci.dim; ++d) row[d] = (float)(row[d] / nrm);
+                    }
+                    buf.insert(buf.end(), norm.begin(), norm.end());
+                } else {
+                    buf.insert(buf.end(), cdata, cdata + addn);
+                }
+                auto nv = std::make_unique<VectorColumn>(slot->id(), buf.data(), (size_t)total, ci.dim);
+                nv->set_dtype(slot->dtype());
+                nv->migrate_to(MemorySpace::DEVICE);
+                slot = std::move(nv);
+                // keep vec_metric (unchanged)
+            } else if (ci.kind == "dict") {
+                auto& d = table->dicts[ci.name];
+                d->codes.migrate_to(MemorySpace::HOST);
+                d->codes.append_bytes(p, (size_t)ci.byts);
+                d->codes.migrate_to(MemorySpace::DEVICE);
+            } else { // u32/i64/f64
+                auto& col = table->meta[ci.name];
+                col->migrate_to(MemorySpace::HOST);
+                col->append_bytes(p, (size_t)ci.byts);
+                col->migrate_to(MemorySpace::DEVICE);
+            }
+        }
+        table->rows = total;
+        persist_table_locked(*table, name);
+#if defined(MATRIX_USE_CUDA)
+        if (table->ivf_centroids_d) { cudaFree(table->ivf_centroids_d); table->ivf_centroids_d = nullptr; }
+        if (table->ivf_ids_d)       { cudaFree(table->ivf_ids_d);       table->ivf_ids_d = nullptr; }
+        if (table->ivf_off_d)       { cudaFree(table->ivf_off_d);       table->ivf_off_d = nullptr; }
+#endif
+        table->ivf_built = false;
+        table->ivf_nlist = 0;
+        table->ivf_dim = 0;
+        status = 200;
+        return std::string("{\"ok\":true,\"rows\":") + std::to_string(total) +
+               ",\"appended\":" + std::to_string(chunk_rows) +
                ",\"cold_borrows\":" + std::to_string(eng_.stats().cold_borrows) + "}";
     }
 
@@ -1065,13 +1644,434 @@ private:
 #endif
     }
 
+    // M18: per-query search core. Table mu held, meta compacted, filters resolved/uploaded.
+    // Moves the original vector_search execution body (no logic change). Returns "" on success.
+    std::string run_one_search(M12Table& table, VectorColumn* vec, size_t dim, size_t rows,
+                               std::vector<float> query, int k, const std::string& quant,
+                               bool cosine, int nprobe_req,
+                               const std::vector<const uint32_t*>& fptrs,
+                               const std::vector<M10Filter>& fs,
+                               const uint32_t* const* d_fptrs, const M10Filter* d_fs, int fM,
+                               int* d_mask,
+                               std::vector<std::pair<float,uint32_t>>& hits,
+                               double& gpu_ms_out) {
+#if defined(MATRIX_USE_CUDA)
+        int nprobe = nprobe_req;
+        bool use_ivf = (nprobe > 0 && table.ivf_built);
+        if (use_ivf) {
+            if (quant != "fp16" && quant != "int8") return "ivf requires fp16/int8 table";
+            if (nprobe > table.ivf_nlist) nprobe = table.ivf_nlist;
+        }
+        // M15E: cosine is served by a normalized-on-load column. Require the column's
+        // stored metric to be "cosine", then normalize the host query; the kernels keep
+        // their plain dot path (unit query · unit rows == cosine). cosine=false stays dot.
+        if (cosine) {
+            double nrm = 0.0;
+            for (float v : query) nrm += (double)v * v;
+            nrm = std::sqrt(nrm);
+            if (nrm > 0.0)
+                for (float& v : query) v = (float)(v / nrm);
+        }
+        int grid = (int)((rows + 255) / 256); if (grid > 1024) grid = 1024; if (grid < 1) grid = 1;
+        const size_t cand = (size_t)grid * (size_t)(k > 1 ? k : 1);
+        float* d_query = nullptr;
+        cudaMalloc(&d_query, dim * sizeof(float));
+        cudaMemcpy(d_query, query.data(), dim * sizeof(float), cudaMemcpyHostToDevice);
+        hits.clear();
+        const auto t0 = std::chrono::high_resolution_clock::now();
+        if (quant == "fp16" || quant == "int8") {
+            // M18 IVF: build cluster membership mask (over original row ids) when nprobe>0.
+            uint8_t* d_cluster_ok = nullptr;
+            if (use_ivf) {
+                const int nlist = table.ivf_nlist;
+                const int ivfD = table.ivf_dim;
+                // centroid scores: query(1xD) x centroids(DxN) -> N scores
+                float* d_cscores = nullptr;
+                cudaMalloc(&d_cscores, (size_t)nlist * sizeof(float));
+                cublasHandle_t cb = nullptr;
+                cublasCreate(&cb);
+                const float alpha = 1.0f, beta0 = 0.0f;
+                cublasSgemm(cb, CUBLAS_OP_T, CUBLAS_OP_N,
+                            nlist, 1, ivfD,
+                            &alpha,
+                            (const float*)table.ivf_centroids_d, ivfD,
+                            d_query, ivfD,
+                            &beta0,
+                            d_cscores, nlist);
+                cudaDeviceSynchronize();
+                std::vector<float> h_cscores((size_t)nlist);
+                cudaMemcpy(h_cscores.data(), d_cscores, (size_t)nlist * sizeof(float), cudaMemcpyDeviceToHost);
+                cudaFree(d_cscores);
+                cublasDestroy(cb);
+                // top-nprobe centroid indices by score (desc)
+                std::vector<int> cidx((size_t)nlist);
+                for (int i = 0; i < nlist; ++i) cidx[i] = i;
+                const int np = std::min(nprobe, nlist);
+                std::partial_sort(cidx.begin(), cidx.begin() + np, cidx.end(),
+                                  [&](int a, int b) { return h_cscores[a] > h_cscores[b]; });
+                cidx.resize((size_t)np);
+                // build row membership mask on host, then upload
+                std::vector<uint32_t> h_off((size_t)nlist + 1, 0);
+                cudaMemcpy(h_off.data(), table.ivf_off_d, ((size_t)nlist + 1) * sizeof(uint32_t), cudaMemcpyDeviceToHost);
+                std::vector<uint32_t> h_ids((size_t)rows, 0);
+                if (rows > 0)
+                    cudaMemcpy(h_ids.data(), table.ivf_ids_d, (size_t)rows * sizeof(uint32_t), cudaMemcpyDeviceToHost);
+                std::vector<uint8_t> h_mask((size_t)rows, 0);
+                for (int ci = 0; ci < np; ++ci) {
+                    const uint32_t c = (uint32_t)cidx[(size_t)ci];
+                    const uint32_t beg = h_off[(size_t)c];
+                    const uint32_t end = h_off[(size_t)c + 1];
+                    for (uint32_t p = beg; p < end && p < (uint32_t)rows; ++p) {
+                        const uint32_t rid = h_ids[p];
+                        if (rid < (uint32_t)rows) h_mask[(size_t)rid] = 1;
+                    }
+                }
+                cudaMalloc(&d_cluster_ok, (size_t)rows * sizeof(uint8_t));
+                if (rows > 0)
+                    cudaMemcpy(d_cluster_ok, h_mask.data(), (size_t)rows * sizeof(uint8_t), cudaMemcpyHostToDevice);
+            }
+            std::vector<VectorTopKHit> out(cand); int on = 0;
+            if (quant == "fp16") {
+                if (d_cluster_ok)
+                    matrix_gpu_vector_topk_dev_fp16_ivf((const __half*)vec->device_fp16(), d_query, d_mask, (const uint32_t* const*)d_fptrs, d_fs, fM, rows, dim, k, out.data(), &on, nullptr, nullptr, nullptr, true, cand, d_cluster_ok);
+                else
+                    matrix_gpu_vector_topk_dev_fp16_devfilt((const __half*)vec->device_fp16(), d_query, d_mask, (const uint32_t* const*)d_fptrs, d_fs, fM, rows, dim, k, out.data(), &on, nullptr, nullptr, nullptr, true, cand);
+            } else {
+                if (d_cluster_ok)
+                    matrix_gpu_vector_topk_dev_int8_ivf((const int8_t*)vec->device_int8(), vec->scale(), vec->global_scale(), d_query, d_mask, (const uint32_t* const*)d_fptrs, d_fs, fM, rows, dim, k, out.data(), &on, nullptr, nullptr, nullptr, true, cand, d_cluster_ok);
+                else
+                    matrix_gpu_vector_topk_dev_int8_devfilt((const int8_t*)vec->device_int8(), vec->scale(), vec->global_scale(), d_query, d_mask, (const uint32_t* const*)d_fptrs, d_fs, fM, rows, dim, k, out.data(), &on, nullptr, nullptr, nullptr, true, cand);
+            }
+            if (d_cluster_ok) cudaFree(d_cluster_ok);
+            hits.reserve((size_t)on);
+            for (int i = 0; i < on; ++i) hits.emplace_back(out[i].score, out[i].row_id);
+        } else {
+            uint32_t* d_ids = nullptr; float* d_scores = nullptr; unsigned* d_n = nullptr;
+            cudaMalloc(&d_ids, cand * sizeof(uint32_t));
+            cudaMalloc(&d_scores, cand * sizeof(float));
+            cudaMalloc(&d_n, sizeof(unsigned));
+            matrix_gpu_vector_topk_dev_mand_devfilt(vec->device_ptr(), rows, dim,
+                                                    (const uint32_t* const*)d_fptrs, d_fs, fM,
+                                                    d_query, k, false, d_ids, d_scores, d_n, d_mask);
+            cudaDeviceSynchronize();
+            unsigned n = 0;
+            cudaMemcpy(&n, d_n, sizeof(unsigned), cudaMemcpyDeviceToHost);
+            if (n > cand) n = (unsigned)cand;
+            std::vector<uint32_t> h_ids(n);
+            std::vector<float> h_scores(n);
+            if (n > 0) {
+                cudaMemcpy(h_ids.data(), d_ids, (size_t)n * sizeof(uint32_t), cudaMemcpyDeviceToHost);
+                cudaMemcpy(h_scores.data(), d_scores, (size_t)n * sizeof(float), cudaMemcpyDeviceToHost);
+            }
+            cudaFree(d_ids); cudaFree(d_scores); cudaFree(d_n);
+            hits.reserve(n);
+            for (unsigned i = 0; i < n; ++i) hits.emplace_back(h_scores[i], h_ids[i]);
+        }
+        cudaDeviceSynchronize();
+        const auto t1 = std::chrono::high_resolution_clock::now();
+        cudaFree(d_query);
+        std::sort(hits.begin(), hits.end(), [](const auto& a, const auto& b) {
+            if (a.first != b.first) return a.first > b.first;   // score desc
+            return a.second < b.second;                          // row asc
+        });
+        if ((int)hits.size() > k) hits.resize((size_t)k);
+        gpu_ms_out = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        return "";
+#else
+        (void)table; (void)vec; (void)dim; (void)rows; (void)query; (void)k; (void)quant;
+        (void)cosine; (void)nprobe_req; (void)fptrs; (void)fs; (void)d_fptrs; (void)d_fs; (void)fM; (void)d_mask; (void)hits; (void)gpu_ms_out;
+        return "cuda required";
+#endif
+    }
+
     // M12 T1c: POST /tables/{name}/vector_search. Parses the query, compacts dirty u32
     // meta columns (D4), uploads query + filter column pointers + M10Filters, runs the
     // fused FP32 mand_devfilt top-K kernel, and returns ids/scores (score desc, row asc).
+    // M18: adaptive micro-batch hook (leader-executes, same-key only, solo fallback).
     std::string vector_search(const std::string& name, const std::string& body, int& status) {
         auto fail = [&](int st, const char* msg) -> std::string { status = st; return http_error_json(msg); };
         JVal root;
         if (!jparse(body.data(), body.size(), root) || root.t != JVal::OBJ) return fail(400, "bad json");
+
+        // --- M18 micro-batch gate: after parse/basic-validate, before table lock ---
+        // Extract key fields (no table-dependent validation). Build batch key.
+        const std::string vecname0 = jstr(jget(root, "vec"));
+        const JVal* qv0 = jget(root, "query");
+        if (!qv0 || qv0->t != JVal::ARR) return fail(400, "missing query");
+        std::vector<float> query0;
+        query0.reserve(qv0->a.size());
+        for (const JVal& e : qv0->a) query0.push_back((float)jnum(&e));
+        const int k0 = (int)jnum(jget(root, "k"));
+        if (k0 < 1 || k0 > 128) return fail(400, "k must be 1..128");
+        const std::string quant0 = jstr(jget(root, "quant")); // raw; may be empty (resolved later)
+        const JVal* npv0 = jget(root, "nprobe");
+        int nprobe_req0 = 0;
+        bool nprobe_bad_shape = false;
+        if (npv0 && npv0->t != JVal::NUL) {
+            const double npd = jnum(npv0);
+            if (!std::isfinite(npd) || npd < 0.0 || npd != std::floor(npd)) nprobe_bad_shape = true;
+            else nprobe_req0 = (int)npd;
+        }
+        const JVal* cosv0 = jget(root, "cosine");
+        const bool cosine0 = cosv0 && cosv0->t == JVal::BOOL && cosv0->b;
+        const JVal* fv0 = jget(root, "filters");
+        std::string filters_key = "[]";
+        if (fv0 && fv0->t == JVal::ARR) {
+            filters_key = "[";
+            for (size_t i = 0; i < fv0->a.size(); ++i) {
+                if (i) filters_key += ',';
+                const JVal& f = fv0->a[i];
+                filters_key += "{col=" + jstr(jget(f, "col"));
+                filters_key += ",kind=" + jstr(jget(f, "kind"));
+                const JVal* vv = jget(f, "value");
+                if (vv && vv->t == JVal::NUM) { char nb[64]; std::snprintf(nb,sizeof(nb),"%.17g",jnum(vv)); filters_key += ",v="; filters_key += nb; }
+                else if (vv && vv->t == JVal::STR) { filters_key += ",v=s:" + vv->s; }
+                const JVal* lo = jget(f, "lo"); const JVal* hi = jget(f, "hi");
+                if (lo && lo->t == JVal::NUM) { char nb[64]; std::snprintf(nb,sizeof(nb),"%.17g",jnum(lo)); filters_key += ",lo="; filters_key += nb; }
+                if (hi && hi->t == JVal::NUM) { char nb[64]; std::snprintf(nb,sizeof(nb),"%.17g",jnum(hi)); filters_key += ",hi="; filters_key += nb; }
+                filters_key += "}";
+            }
+            filters_key += "]";
+        } else if (fv0 && fv0->t != JVal::NUL) {
+            filters_key = "[bad]";
+        }
+        const std::string mb_key = name + "|" + vecname0 + "|" + std::to_string(k0) + "|" + quant0 + "|" + (cosine0?"1":"0") + "|" + std::to_string(nprobe_req0) + "|" + filters_key;
+
+        bool mb_is_leader = false;
+        bool mb_is_follower = false;
+        std::future<MBResult> mb_my_fut;
+        std::vector<MicroBatch::Job> mb_batch;
+        // Only attempt batching for well-shaped basic requests; malformed ones go solo (and fail there).
+        const bool mb_eligible = !nprobe_bad_shape && (filters_key != "[bad]");
+        if (mb_eligible) {
+            std::unique_lock<std::mutex> lk(mbatch_.m);
+            if (mbatch_.pend.empty()) {
+                MicroBatch::Job j; j.key = mb_key; j.q = query0;
+                mb_my_fut = j.pr.get_future();
+                mbatch_.pend.push_back(std::move(j));
+                mb_is_leader = true;
+                mbatch_.cv.wait_for(lk, std::chrono::microseconds(500));
+                mb_batch.swap(mbatch_.pend);
+            } else if (mbatch_.pend.back().key == mb_key) {
+                MicroBatch::Job j; j.key = mb_key; j.q = query0;
+                mb_my_fut = j.pr.get_future();
+                mbatch_.pend.push_back(std::move(j));
+                mb_is_follower = true;
+                mbatch_.cv.notify_all();
+            }
+            // else different key -> solo (do not push, do not wait)
+        }
+
+        if (mb_is_follower) {
+            if (mb_my_fut.wait_for(std::chrono::seconds(5)) == std::future_status::ready) {
+                try {
+                    MBResult r = mb_my_fut.get();
+                    status = r.status;
+                    return r.body;
+                } catch (...) {
+                    // exception from leader -> fall back to solo
+                }
+            }
+            // timeout -> fall back to solo
+        }
+
+        if (mb_is_leader) {
+            auto make_err = [&](int st, const char* msg) -> MBResult {
+                MBResult r; r.status = st; r.body = http_error_json(msg); return r;
+            };
+            std::vector<MBResult> results(mb_batch.size());
+            bool mb_done = false;
+            try {
+                auto mb_exec = [&]() {
+#if defined(MATRIX_USE_CUDA)
+                    // Mirror search_batch locking: table lookup + table lock + compaction + resolve + loop.
+                    std::shared_ptr<M12Table> table;
+                    {
+                        std::lock_guard<std::mutex> lk(tables_mu_);
+                        auto it = tables_.find(name);
+                        if (it == tables_.end()) {
+                            MBResult e = make_err(404, "no such table");
+                            for (auto& r : results) r = e;
+                            return;
+                        }
+                        table = it->second;
+                    }
+                    std::lock_guard<std::mutex> tlk(table->mu);
+                    // D4: fold dirty u32 meta columns on-device before the scan.
+                    for (auto& kv : table->meta_wal) {
+                        auto& mw = *kv.second;
+                        if (!mw.comp) continue;
+                        auto colit = table->meta.find(kv.first);
+                        if (colit != table->meta.end()) {
+                            if (colit->second->delta_count() > 0) {
+                                auto rr = mw.comp->compact_once((uint32_t*)colit->second->device_ptr(), table->rows);
+                                if (!rr.ok) { MBResult e = make_err(500, ("compaction failed: " + rr.error).c_str()); for (auto& r : results) r = e; return; }
+                            }
+                        } else {
+                            auto dit = table->dicts.find(kv.first);
+                            if (dit != table->dicts.end() && dit->second->codes.delta_count() > 0) {
+                                auto rr = mw.comp->compact_once((uint32_t*)dit->second->codes.device_ptr(), table->rows);
+                                if (!rr.ok) { MBResult e = make_err(500, ("compaction failed: " + rr.error).c_str()); for (auto& r : results) r = e; return; }
+                            }
+                        }
+                    }
+                    auto vit = table->vecs.find(vecname0);
+                    if (vit == table->vecs.end()) { MBResult e = make_err(400, "no such vector column"); for (auto& r : results) r = e; return; }
+                    VectorColumn* vec = vit->second.get();
+                    const size_t dim = vec->dim();
+                    for (auto& j : mb_batch) { if (j.q.size() != dim) { MBResult e = make_err(400, "query dim mismatch"); for (auto& r : results) r = e; return; } }
+                    std::string quant = quant0;
+                    if (quant.empty()) {
+                        switch (vec->dtype()) {
+                            case VectorColumn::DType::FP16: quant = "fp16"; break;
+                            case VectorColumn::DType::INT8: quant = "int8"; break;
+                            default:                        quant = "fp32"; break;
+                        }
+                    }
+                    if (quant != "fp32" && quant != "fp16" && quant != "int8") { MBResult e = make_err(400, "unknown quant"); for (auto& r : results) r = e; return; }
+                    if (quant == "fp16" && vec->dtype() != VectorColumn::DType::FP16) { MBResult e = make_err(400, "quant dtype mismatch"); for (auto& r : results) r = e; return; }
+                    if (quant == "int8" && vec->dtype() != VectorColumn::DType::INT8) { MBResult e = make_err(400, "quant dtype mismatch"); for (auto& r : results) r = e; return; }
+                    int nprobe_req = nprobe_req0;
+                    if (npv0 && npv0->t != JVal::NUL) {
+                        const double npd = jnum(npv0);
+                        if (!std::isfinite(npd) || npd < 0.0 || npd != std::floor(npd)) { MBResult e = make_err(400, "bad nprobe"); for (auto& r : results) r = e; return; }
+                        if (table->ivf_built) {
+                            if (npd > (double)table->ivf_nlist) { MBResult e = make_err(400, "bad nprobe"); for (auto& r : results) r = e; return; }
+                        } else {
+                            if (npd > 0.0) { MBResult e = make_err(400, "ivf not built"); for (auto& r : results) r = e; return; }
+                        }
+                        nprobe_req = (int)npd;
+                    }
+                    int nprobe = nprobe_req;
+                    bool use_ivf = (nprobe > 0 && table->ivf_built);
+                    if (use_ivf) {
+                        if (quant != "fp16" && quant != "int8") { MBResult e = make_err(400, "ivf requires fp16/int8 table"); for (auto& r : results) r = e; return; }
+                        if (nprobe > table->ivf_nlist) nprobe = table->ivf_nlist;
+                    }
+                    const bool cosine = cosine0;
+                    if (cosine) {
+                        auto mit = table->vec_metric.find(vecname0);
+                        if (mit == table->vec_metric.end() || mit->second != "cosine") { MBResult e = make_err(400, "metric mismatch"); for (auto& r : results) r = e; return; }
+                    }
+                    // normalize queries for cosine (per-query copy)
+                    std::vector<std::vector<float>> qnorms;
+                    qnorms.reserve(mb_batch.size());
+                    for (auto& j : mb_batch) {
+                        std::vector<float> qq = j.q;
+                        if (cosine) {
+                            double nrm = 0.0; for (float v : qq) nrm += (double)v * v; nrm = std::sqrt(nrm);
+                            if (nrm > 0.0) for (float& v : qq) v = (float)(v / nrm);
+                        }
+                        qnorms.push_back(std::move(qq));
+                    }
+                    // filters
+                    std::vector<const uint32_t*> fptrs;
+                    std::vector<M10Filter> fs;
+                    if (fv0 && fv0->t != JVal::NUL && fv0->t != JVal::ARR) { MBResult e = make_err(400, "bad filters"); for (auto& r : results) r = e; return; }
+                    if (fv0 && fv0->t == JVal::ARR) {
+                        if (fv0->a.size() > 4) { MBResult e = make_err(400, "too many filters"); for (auto& r : results) r = e; return; }
+                        for (const JVal& f : fv0->a) {
+                            if (f.t != JVal::OBJ) { MBResult e = make_err(400, "bad filter"); for (auto& r : results) r = e; return; }
+                            const std::string col = jstr(jget(f, "col"));
+                            const std::string kind = jstr(jget(f, "kind"));
+                            M10Filter mf{}; mf.col = (uint32_t)fs.size();
+                            const uint32_t* colptr = nullptr;
+                            auto dit = table->dicts.find(col);
+                            auto mit = table->meta_wal.find(col);
+                            if (dit != table->dicts.end()) {
+                                if (kind != "eq") { MBResult e = make_err(400, "dict filter eq only"); for (auto& r : results) r = e; return; }
+                                const uint32_t code = dit->second->id_of(jstr(jget(f, "value")));
+                                if (code == UINT32_MAX) { MBResult e = make_err(400, "unknown dict value"); for (auto& r : results) r = e; return; }
+                                mf.kind = M10Filter::EQ; mf.lo = code; mf.hi = code;
+                                colptr = (const uint32_t*)dit->second->codes.device_ptr();
+                            } else if (mit != table->meta_wal.end()) {
+                                colptr = (const uint32_t*)table->meta[col]->device_ptr();
+                                if (kind == "eq") {
+                                    uint32_t v = 0; if (!j_u32(jget(f, "value"), v)) { MBResult e = make_err(400, "bad filter value"); for (auto& r : results) r = e; return; }
+                                    mf.kind = M10Filter::EQ; mf.lo = v; mf.hi = v;
+                                } else if (kind == "le") {
+                                    uint32_t v = 0; if (!j_u32(jget(f, "value"), v)) { MBResult e = make_err(400, "bad filter value"); for (auto& r : results) r = e; return; }
+                                    mf.kind = M10Filter::LE; mf.lo = 0; mf.hi = v;
+                                } else if (kind == "between") {
+                                    uint32_t lo = 0, hi = 0;
+                                    if (!j_u32(jget(f, "lo"), lo) || !j_u32(jget(f, "hi"), hi)) { MBResult e = make_err(400, "bad filter range"); for (auto& r : results) r = e; return; }
+                                    if (lo > hi) { MBResult e = make_err(400, "bad filter range"); for (auto& r : results) r = e; return; }
+                                    mf.kind = M10Filter::BETWEEN; mf.lo = lo; mf.hi = hi;
+                                } else { MBResult e = make_err(400, "bad filter kind"); for (auto& r : results) r = e; return; }
+                            } else { MBResult e = make_err(400, "unknown filter column"); for (auto& r : results) r = e; return; }
+                            fptrs.push_back(colptr);
+                            fs.push_back(mf);
+                        }
+                    }
+                    const size_t rows = table->rows;
+                    const int fM = (int)fptrs.size();
+                    int* d_mask = nullptr;
+                    if (!table->tombstones.empty()) sync_tombstone_mask_locked(*table, &d_mask);
+                    uint32_t** d_fptrs = nullptr; M10Filter* d_fs = nullptr;
+                    if (fM > 0) {
+                        cudaMalloc(&d_fptrs, (size_t)fM * sizeof(uint32_t*));
+                        cudaMemcpy(d_fptrs, fptrs.data(), (size_t)fM * sizeof(uint32_t*), cudaMemcpyHostToDevice);
+                        cudaMalloc(&d_fs, (size_t)fM * sizeof(M10Filter));
+                        cudaMemcpy(d_fs, fs.data(), (size_t)fM * sizeof(M10Filter), cudaMemcpyHostToDevice);
+                    }
+                    for (size_t qi = 0; qi < mb_batch.size(); ++qi) {
+                        std::vector<std::pair<float, uint32_t>> hits;
+                        double gpu_ms = 0.0;
+                        std::string serr = run_one_search(*table, vec, dim, rows, qnorms[qi], k0, quant, cosine, nprobe_req,
+                                                          fptrs, fs, (const uint32_t* const*)d_fptrs, d_fs, fM, d_mask, hits, gpu_ms);
+                        if (!serr.empty()) {
+                            results[qi] = make_err(400, serr.c_str());
+                            continue;
+                        }
+                        uint64_t deltas = 0;
+                        for (auto& kv : table->meta) deltas += kv.second->delta_count();
+                        std::string out = "{\"ok\":true,\"ids\":[";
+                        for (size_t i = 0; i < hits.size(); ++i) { if (i) out += ','; out += std::to_string(hits[i].second); }
+                        out += "],\"scores\":[";
+                        for (size_t i = 0; i < hits.size(); ++i) { if (i) out += ','; char b[32]; std::snprintf(b, sizeof(b), "%g", hits[i].first); out += b; }
+                        out += "],\"gpu_ms\":"; { char b[32]; std::snprintf(b, sizeof(b), "%g", gpu_ms); out += b; }
+                        out += ",\"deltas\":" + std::to_string(deltas);
+                        out += ",\"cold_borrows\":" + std::to_string(eng_.stats().cold_borrows);
+                        if (use_ivf) {
+                            out += ",\"nprobe\":" + std::to_string(nprobe);
+                            out += ",\"ivf\":true";
+                        }
+                        out += "}";
+                        results[qi].body = out; results[qi].status = 200;
+                    }
+                    if (d_mask) cudaFree(d_mask);
+                    if (fM > 0) { cudaFree(d_fptrs); cudaFree(d_fs); }
+#else
+                    MBResult e = make_err(400, "cuda required");
+                    for (auto& r : results) r = e;
+#endif
+                };
+                mb_exec();
+                mb_done = true;
+            } catch (...) {
+                // never leave followers hanging: set exception so they fall back solo
+                for (size_t i = 0; i < mb_batch.size(); ++i) {
+                    try { mb_batch[i].pr.set_exception(std::current_exception()); } catch (...) {}
+                }
+                mb_done = false;
+            }
+            if (mb_done) {
+                for (size_t i = 0; i < mb_batch.size(); ++i) {
+                    try { mb_batch[i].pr.set_value(results[i]); } catch (...) {}
+                }
+                // return leader's own result (index 0)
+                try {
+                    if (mb_my_fut.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
+                        MBResult r = mb_my_fut.get();
+                        status = r.status;
+                        return r.body;
+                    }
+                } catch (...) {}
+            }
+            // fall through to solo on any leader failure
+        }
+
+        // SOLO path (existing, unchanged behavior) — also used as follower timeout/fallback.
         std::shared_ptr<M12Table> table;
         {
             std::lock_guard<std::mutex> lk(tables_mu_);
@@ -1128,6 +2128,25 @@ private:
         if (quant != "fp32" && quant != "fp16" && quant != "int8") return fail(400, "unknown quant");
         if (quant == "fp16" && vec->dtype() != VectorColumn::DType::FP16) return fail(400, "quant dtype mismatch");
         if (quant == "int8" && vec->dtype() != VectorColumn::DType::INT8) return fail(400, "quant dtype mismatch");
+        // M18 IVF: optional nprobe (default 0 = exact path). 0 or !ivf_built => existing path untouched.
+        const JVal* npv = jget(root, "nprobe");
+        int nprobe_req = 0;
+        if (npv && npv->t != JVal::NUL) {
+            const double npd = jnum(npv);
+            if (!std::isfinite(npd) || npd < 0.0 || npd != std::floor(npd)) return fail(400, "bad nprobe");
+            if (table->ivf_built) {
+                if (npd > (double)table->ivf_nlist) return fail(400, "bad nprobe");
+            } else {
+                if (npd > 0.0) return fail(400, "ivf not built");
+            }
+            nprobe_req = (int)npd;
+        }
+        int nprobe = nprobe_req;
+        bool use_ivf = (nprobe > 0 && table->ivf_built);
+        if (use_ivf) {
+            if (quant != "fp16" && quant != "int8") return fail(400, "ivf requires fp16/int8 table");
+            if (nprobe > table->ivf_nlist) nprobe = table->ivf_nlist;
+        }
         const JVal* cosv = jget(root, "cosine");
         const bool cosine = cosv && cosv->t == JVal::BOOL && cosv->b;
         // M15E: cosine is served by a normalized-on-load column. Require the column's
@@ -1184,14 +2203,10 @@ private:
             }
         }
         const size_t rows = table->rows;
-        int grid = (int)((rows + 255) / 256); if (grid > 1024) grid = 1024; if (grid < 1) grid = 1;
-        const size_t cand = (size_t)grid * (size_t)(k > 1 ? k : 1);
         const int fM = (int)fptrs.size();
         int* d_mask = nullptr;
         if (!table->tombstones.empty()) sync_tombstone_mask_locked(*table, &d_mask);
-        float* d_query = nullptr; uint32_t** d_fptrs = nullptr; M10Filter* d_fs = nullptr;
-        cudaMalloc(&d_query, dim * sizeof(float));
-        cudaMemcpy(d_query, query.data(), dim * sizeof(float), cudaMemcpyHostToDevice);
+        uint32_t** d_fptrs = nullptr; M10Filter* d_fs = nullptr;
         if (fM > 0) {
             cudaMalloc(&d_fptrs, (size_t)fM * sizeof(uint32_t*));
             cudaMemcpy(d_fptrs, fptrs.data(), (size_t)fM * sizeof(uint32_t*), cudaMemcpyHostToDevice);
@@ -1199,48 +2214,12 @@ private:
             cudaMemcpy(d_fs, fs.data(), (size_t)fM * sizeof(M10Filter), cudaMemcpyHostToDevice);
         }
         std::vector<std::pair<float, uint32_t>> hits;
-        const auto t0 = std::chrono::high_resolution_clock::now();
-        if (quant == "fp16" || quant == "int8") {
-            std::vector<VectorTopKHit> out(cand); int on = 0;
-            if (quant == "fp16")
-                matrix_gpu_vector_topk_dev_fp16_devfilt((const __half*)vec->device_fp16(), d_query, d_mask, (const uint32_t* const*)d_fptrs, d_fs, fM, rows, dim, k, out.data(), &on, nullptr, nullptr, nullptr, true, cand);
-            else
-                matrix_gpu_vector_topk_dev_int8_devfilt((const int8_t*)vec->device_int8(), vec->scale(), vec->global_scale(), d_query, d_mask, (const uint32_t* const*)d_fptrs, d_fs, fM, rows, dim, k, out.data(), &on, nullptr, nullptr, nullptr, true, cand);
-            hits.reserve((size_t)on);
-            for (int i = 0; i < on; ++i) hits.emplace_back(out[i].score, out[i].row_id);
-        } else {
-            uint32_t* d_ids = nullptr; float* d_scores = nullptr; unsigned* d_n = nullptr;
-            cudaMalloc(&d_ids, cand * sizeof(uint32_t));
-            cudaMalloc(&d_scores, cand * sizeof(float));
-            cudaMalloc(&d_n, sizeof(unsigned));
-            matrix_gpu_vector_topk_dev_mand_devfilt(vec->device_ptr(), rows, dim,
-                                                    (const uint32_t* const*)d_fptrs, d_fs, fM,
-                                                    d_query, k, false, d_ids, d_scores, d_n, d_mask);
-            cudaDeviceSynchronize();
-            unsigned n = 0;
-            cudaMemcpy(&n, d_n, sizeof(unsigned), cudaMemcpyDeviceToHost);
-            if (n > cand) n = (unsigned)cand;
-            std::vector<uint32_t> h_ids(n);
-            std::vector<float> h_scores(n);
-            if (n > 0) {
-                cudaMemcpy(h_ids.data(), d_ids, (size_t)n * sizeof(uint32_t), cudaMemcpyDeviceToHost);
-                cudaMemcpy(h_scores.data(), d_scores, (size_t)n * sizeof(float), cudaMemcpyDeviceToHost);
-            }
-            cudaFree(d_ids); cudaFree(d_scores); cudaFree(d_n);
-            hits.reserve(n);
-            for (unsigned i = 0; i < n; ++i) hits.emplace_back(h_scores[i], h_ids[i]);
-        }
-        cudaDeviceSynchronize();
-        const auto t1 = std::chrono::high_resolution_clock::now();
-        cudaFree(d_query);
+        double gpu_ms = 0.0;
+        std::string serr = run_one_search(*table, vec, dim, rows, query, k, quant, cosine, nprobe_req,
+                                          fptrs, fs, (const uint32_t* const*)d_fptrs, d_fs, fM, d_mask, hits, gpu_ms);
         if (d_mask) cudaFree(d_mask);
         if (fM > 0) { cudaFree(d_fptrs); cudaFree(d_fs); }
-        std::sort(hits.begin(), hits.end(), [](const auto& a, const auto& b) {
-            if (a.first != b.first) return a.first > b.first;   // score desc
-            return a.second < b.second;                          // row asc
-        });
-        if ((int)hits.size() > k) hits.resize((size_t)k);
-        const double gpu_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        if (!serr.empty()) return fail(400, serr.c_str());
         uint64_t deltas = 0;
         for (auto& kv : table->meta) deltas += kv.second->delta_count();
         std::string out = "{\"ok\":true,\"ids\":[";
@@ -1249,7 +2228,190 @@ private:
         for (size_t i = 0; i < hits.size(); ++i) { if (i) out += ','; char b[32]; std::snprintf(b, sizeof(b), "%g", hits[i].first); out += b; }
         out += "],\"gpu_ms\":"; { char b[32]; std::snprintf(b, sizeof(b), "%g", gpu_ms); out += b; }
         out += ",\"deltas\":" + std::to_string(deltas);
-        out += ",\"cold_borrows\":" + std::to_string(eng_.stats().cold_borrows) + "}";
+        out += ",\"cold_borrows\":" + std::to_string(eng_.stats().cold_borrows);
+        if (use_ivf) {
+            out += ",\"nprobe\":" + std::to_string(nprobe);
+            out += ",\"ivf\":true";
+        }
+        out += "}";
+        status = 200;
+        return out;
+#else
+        (void)body;
+        return fail(400, "cuda required");
+#endif
+    }
+
+    // M18: POST /tables/{name}/search_batch. Shared lock/filters/mask; per-query helper calls.
+    std::string search_batch(const std::string& name, const std::string& body, int& status) {
+        auto fail = [&](int st, const char* msg) -> std::string { status = st; return http_error_json(msg); };
+        JVal root;
+        if (!jparse(body.data(), body.size(), root) || root.t != JVal::OBJ) return fail(400, "bad json");
+        std::shared_ptr<M12Table> table;
+        {
+            std::lock_guard<std::mutex> lk(tables_mu_);
+            auto it = tables_.find(name);
+            if (it == tables_.end()) return fail(404, "no such table");
+            table = it->second;
+        }
+        std::lock_guard<std::mutex> tlk(table->mu);
+#if defined(MATRIX_USE_CUDA)
+        // D4: fold dirty u32 meta columns on-device before the scan (zero HOST borrow).
+        for (auto& kv : table->meta_wal) {
+            auto& mw = *kv.second;
+            if (!mw.comp) continue;
+            auto colit = table->meta.find(kv.first);
+            if (colit != table->meta.end()) {
+                if (colit->second->delta_count() > 0) {
+                    auto r = mw.comp->compact_once((uint32_t*)colit->second->device_ptr(), table->rows);
+                    if (!r.ok) return fail(500, ("compaction failed: " + r.error).c_str());
+                }
+            } else {
+                auto dit = table->dicts.find(kv.first);
+                if (dit != table->dicts.end() && dit->second->codes.delta_count() > 0) {
+                    auto r = mw.comp->compact_once((uint32_t*)dit->second->codes.device_ptr(), table->rows);
+                    if (!r.ok) return fail(500, ("compaction failed: " + r.error).c_str());
+                }
+            }
+        }
+        const std::string vecname = jstr(jget(root, "vec"));
+        auto vit = table->vecs.find(vecname);
+        if (vit == table->vecs.end()) return fail(400, "no such vector column");
+        VectorColumn* vec = vit->second.get();
+        const size_t dim = vec->dim();
+        const JVal* qsv = jget(root, "queries");
+        if (!qsv || qsv->t != JVal::ARR) return fail(400, "missing queries");
+        if (qsv->a.size() < 1 || qsv->a.size() > 128) return fail(400, "batch size must be 1..128");
+        const int k = (int)jnum(jget(root, "k"));
+        if (k < 1 || k > 128) return fail(400, "k must be 1..128");
+        std::string quant = jstr(jget(root, "quant"));
+        if (quant.empty()) {
+            switch (vec->dtype()) {
+                case VectorColumn::DType::FP16: quant = "fp16"; break;
+                case VectorColumn::DType::INT8: quant = "int8"; break;
+                default:                        quant = "fp32"; break;
+            }
+        }
+        if (quant != "fp32" && quant != "fp16" && quant != "int8") return fail(400, "unknown quant");
+        if (quant == "fp16" && vec->dtype() != VectorColumn::DType::FP16) return fail(400, "quant dtype mismatch");
+        if (quant == "int8" && vec->dtype() != VectorColumn::DType::INT8) return fail(400, "quant dtype mismatch");
+        const JVal* npv = jget(root, "nprobe");
+        int nprobe_req = 0;
+        if (npv && npv->t != JVal::NUL) {
+            const double npd = jnum(npv);
+            if (!std::isfinite(npd) || npd < 0.0 || npd != std::floor(npd)) return fail(400, "bad nprobe");
+            if (table->ivf_built) {
+                if (npd > (double)table->ivf_nlist) return fail(400, "bad nprobe");
+            } else {
+                if (npd > 0.0) return fail(400, "ivf not built");
+            }
+            nprobe_req = (int)npd;
+        }
+        int nprobe = nprobe_req;
+        bool use_ivf = (nprobe > 0 && table->ivf_built);
+        if (use_ivf) {
+            if (quant != "fp16" && quant != "int8") return fail(400, "ivf requires fp16/int8 table");
+            if (nprobe > table->ivf_nlist) nprobe = table->ivf_nlist;
+        }
+        const JVal* cosv = jget(root, "cosine");
+        const bool cosine = cosv && cosv->t == JVal::BOOL && cosv->b;
+        if (cosine) {
+            auto mit = table->vec_metric.find(vecname);
+            if (mit == table->vec_metric.end() || mit->second != "cosine")
+                return fail(400, "metric mismatch");
+        }
+        std::vector<const uint32_t*> fptrs;
+        std::vector<M10Filter> fs;
+        const JVal* fv = jget(root, "filters");
+        if (fv && fv->t != JVal::NUL && fv->t != JVal::ARR) return fail(400, "bad filters");
+        if (fv && fv->t == JVal::ARR) {
+            if (fv->a.size() > 4) return fail(400, "too many filters");
+            for (const JVal& f : fv->a) {
+                if (f.t != JVal::OBJ) return fail(400, "bad filter");
+                const std::string col = jstr(jget(f, "col"));
+                const std::string kind = jstr(jget(f, "kind"));
+                M10Filter mf{}; mf.col = (uint32_t)fs.size();
+                const uint32_t* colptr = nullptr;
+                auto dit = table->dicts.find(col);
+                auto mit = table->meta_wal.find(col);
+                if (dit != table->dicts.end()) {
+                    if (kind != "eq") return fail(400, "dict filter eq only");
+                    const uint32_t code = dit->second->id_of(jstr(jget(f, "value")));
+                    if (code == UINT32_MAX) return fail(400, "unknown dict value");
+                    mf.kind = M10Filter::EQ; mf.lo = code; mf.hi = code;
+                    colptr = (const uint32_t*)dit->second->codes.device_ptr();
+                } else if (mit != table->meta_wal.end()) {
+                    colptr = (const uint32_t*)table->meta[col]->device_ptr();
+                    if (kind == "eq") {
+                        uint32_t v = 0; if (!j_u32(jget(f, "value"), v)) return fail(400, "bad filter value");
+                        mf.kind = M10Filter::EQ; mf.lo = v; mf.hi = v;
+                    } else if (kind == "le") {
+                        uint32_t v = 0; if (!j_u32(jget(f, "value"), v)) return fail(400, "bad filter value");
+                        mf.kind = M10Filter::LE; mf.lo = 0; mf.hi = v;
+                    } else if (kind == "between") {
+                        uint32_t lo = 0, hi = 0;
+                        if (!j_u32(jget(f, "lo"), lo) || !j_u32(jget(f, "hi"), hi)) return fail(400, "bad filter range");
+                        if (lo > hi) return fail(400, "bad filter range");
+                        mf.kind = M10Filter::BETWEEN; mf.lo = lo; mf.hi = hi;
+                    } else return fail(400, "bad filter kind");
+                } else return fail(400, "unknown filter column");
+                fptrs.push_back(colptr);
+                fs.push_back(mf);
+            }
+        }
+        // parse all queries up front (validate dims)
+        std::vector<std::vector<float>> queries;
+        queries.reserve(qsv->a.size());
+        for (const JVal& qv : qsv->a) {
+            if (qv.t != JVal::ARR) return fail(400, "bad query");
+            std::vector<float> q;
+            q.reserve(qv.a.size());
+            for (const JVal& e : qv.a) q.push_back((float)jnum(&e));
+            if (q.size() != dim) return fail(400, "query dim mismatch");
+            queries.push_back(std::move(q));
+        }
+        const size_t rows = table->rows;
+        const int fM = (int)fptrs.size();
+        int* d_mask = nullptr;
+        if (!table->tombstones.empty()) sync_tombstone_mask_locked(*table, &d_mask);
+        uint32_t** d_fptrs = nullptr; M10Filter* d_fs = nullptr;
+        if (fM > 0) {
+            cudaMalloc(&d_fptrs, (size_t)fM * sizeof(uint32_t*));
+            cudaMemcpy(d_fptrs, fptrs.data(), (size_t)fM * sizeof(uint32_t*), cudaMemcpyHostToDevice);
+            cudaMalloc(&d_fs, (size_t)fM * sizeof(M10Filter));
+            cudaMemcpy(d_fs, fs.data(), (size_t)fM * sizeof(M10Filter), cudaMemcpyHostToDevice);
+        }
+        struct OneRes { std::vector<std::pair<float,uint32_t>> hits; double gpu_ms = 0.0; };
+        std::vector<OneRes> results;
+        results.resize(queries.size());
+        double total_gpu_ms = 0.0;
+        for (size_t qi = 0; qi < queries.size(); ++qi) {
+            double gpu_ms = 0.0;
+            std::string serr = run_one_search(*table, vec, dim, rows, queries[qi], k, quant, cosine, nprobe_req,
+                                              fptrs, fs, (const uint32_t* const*)d_fptrs, d_fs, fM, d_mask, results[qi].hits, gpu_ms);
+            if (!serr.empty()) {
+                if (d_mask) cudaFree(d_mask);
+                if (fM > 0) { cudaFree(d_fptrs); cudaFree(d_fs); }
+                return fail(400, serr.c_str());
+            }
+            results[qi].gpu_ms = gpu_ms;
+            total_gpu_ms += gpu_ms;
+        }
+        if (d_mask) cudaFree(d_mask);
+        if (fM > 0) { cudaFree(d_fptrs); cudaFree(d_fs); }
+        const uint64_t cold_borrows = eng_.stats().cold_borrows;
+        std::string out = "{\"ok\":true,\"results\":[";
+        for (size_t qi = 0; qi < results.size(); ++qi) {
+            if (qi) out += ',';
+            out += "{\"ids\":[";
+            for (size_t i = 0; i < results[qi].hits.size(); ++i) { if (i) out += ','; out += std::to_string(results[qi].hits[i].second); }
+            out += "],\"scores\":[";
+            for (size_t i = 0; i < results[qi].hits.size(); ++i) { if (i) out += ','; char b[32]; std::snprintf(b, sizeof(b), "%g", results[qi].hits[i].first); out += b; }
+            out += "]}";
+        }
+        out += "],\"gpu_ms\":"; { char b[32]; std::snprintf(b, sizeof(b), "%g", total_gpu_ms); out += b; }
+        out += ",\"cold_borrows\":" + std::to_string(cold_borrows);
+        out += "}";
         status = 200;
         return out;
 #else
@@ -1926,4 +3088,18 @@ private:
 
     std::unordered_map<std::string, std::shared_ptr<M12Table>> tables_;   // M12 table registry (placeholder)
     std::mutex tables_mu_;
+
+    // M18: adaptive micro-batch for concurrent /vector_search (same-key, leader-executes).
+    struct MBResult { std::string body; int status = 200; };
+    struct MicroBatch {
+        std::mutex m;
+        std::condition_variable cv;
+        struct Job {
+            std::string key;
+            std::vector<float> q;
+            std::promise<MBResult> pr;
+        };
+        std::vector<Job> pend;
+    };
+    MicroBatch mbatch_;
 };
