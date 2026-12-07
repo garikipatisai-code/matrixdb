@@ -1,17 +1,17 @@
 #!/usr/bin/env bash
-# M17 VectorDBBench L4 runner (free-only, no secrets, no sudo).
+# M18 VectorDBBench L4 runner (free-only, no secrets, no sudo).
 set -euo pipefail
 
 usage() {
   cat <<'USAGE'
 Usage: colab_l4_vdbbench.sh [--case A|B|C|ALL] [--quant fp16|int8|both] [--rev REV] [--help]
-Run M17 VectorDBBench-protocol benchmark on a Colab L4 GPU.
+Run M18 VectorDBBench-protocol benchmark on a Colab L4 GPU.
   --case   A|B|C|ALL   (default: ALL)
   --quant  fp16|int8|both (default: both)
   --rev    git rev to checkout (default: origin/main HEAD)
   --help   show this help and exit 0
 Notes: requires nvidia-smi+nvcc. Clones to /content/matrixdb if missing.
-  Results: /tmp/opencode/m17/results_m17_vdbbench_l4.json
+  Results: /tmp/opencode/m18/results_m18_vdbbench_l4.json
 USAGE
 }
 
@@ -33,7 +33,7 @@ case "$QUANT" in fp16|int8|both) ;; *) echo "ERROR: --quant must be fp16|int8|bo
 CASE_ARG="$CASE"; [[ "$CASE" == "ALL" ]] && CASE_ARG="A,B,C"
 QUANT_ARG="$QUANT"; [[ "$QUANT" == "both" ]] && QUANT_ARG="fp16,int8"
 
-echo "== M17 VectorDBBench L4 runner =="
+echo "== M18 VectorDBBench L4 runner =="
 echo "case=${CASE} quant=${QUANT} rev=${REV:-<origin/main HEAD>}"
 
 command -v nvidia-smi >/dev/null 2>&1 || { echo "ERROR: nvidia-smi not found (need NVIDIA GPU)." >&2; exit 1; }
@@ -57,13 +57,13 @@ git fetch origin
 if [[ -n "${REV}" ]]; then git checkout "${REV}"; else git checkout origin/main; fi
 echo "repo=$(pwd) commit=$(git rev-parse --short HEAD)"
 
-mkdir -p /tmp/opencode/m17
+mkdir -p /tmp/opencode/m18
 echo "Building matrixdbd (sm_${SM})..."
 nvcc -std=c++17 -O3 -x cu -arch="sm_${SM}" -DMATRIX_USE_CUDA -Xcompiler -pthread \
-  matrixdbd.cpp -o /tmp/m17_matrixdbd
-echo "built /tmp/m17_matrixdbd"
+  matrixdbd.cpp -o /tmp/m18_matrixdbd -lcublas
+echo "built /tmp/m18_matrixdbd"
 
-VDIR="/tmp/opencode/m17/venv"
+VDIR="/tmp/opencode/m18/venv"
 if [[ -x "${VDIR}/bin/python3" ]] && "${VDIR}/bin/python3" -m pip --version >/dev/null 2>&1; then
   if [ -x "${VDIR}/bin/python3" ]; then PYBIN="${VDIR}/bin/python3"; else ln -sf "$(command -v python3)" "${VDIR}/bin/python3" 2>/dev/null; PYBIN="${VDIR}/bin/python3"; fi
   echo "Reusing venv ${VDIR}"
@@ -80,11 +80,11 @@ fi
 "${PYBIN}" -m pip install -q --upgrade pip
 "${PYBIN}" -m pip install -q numpy vectordb-bench datasets huggingface_hub
 
-echo "Running M17 VectorDBBench (mode=full case=${CASE_ARG} quant=${QUANT_ARG})..."
-MATRIXDBD_BIN=/tmp/m17_matrixdbd "${PYBIN}" benchmarks/bench_m17_vdbbench_l4.py \
+echo "Running M18 VectorDBBench (mode=full case=${CASE_ARG} quant=${QUANT_ARG})..."
+MATRIXDBD_BIN=/tmp/m18_matrixdbd "${PYBIN}" benchmarks/bench_m18_vdbbench_l4.py \
   --mode full --case "${CASE_ARG}" --quant "${QUANT_ARG}"
 
-cp -f benchmarks/results_m17_vdbbench_l4.json /tmp/opencode/m17/results_m17_vdbbench_l4.json
+cp -f benchmarks/results_m18_vdbbench_l4.json /tmp/opencode/m18/results_m18_vdbbench_l4.json
 echo "== RESULT (tail) =="
-tail -n 40 /tmp/opencode/m17/results_m17_vdbbench_l4.json
+tail -n 40 /tmp/opencode/m18/results_m18_vdbbench_l4.json
 echo "== DONE =="

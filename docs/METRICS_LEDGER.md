@@ -382,3 +382,12 @@ b1c7dd7, 387853d, 52cdfd7, 3bcb057, 690da12, 004a18d, f25abde, 0d0ff2a, ed600ae,
 3. C mapping: label_1p tenant filter (official LabelFilter(0.01) gt, 1% selectivity); 99%-pass via official IntFilter(0.01) head gt (id>=size*0.01); no 99% label exists in official package (max label_50p).
 4. P2200 local smoke: quantized k=100 recall FP16 0.99 / INT8 0.97-0.99 (quantization, not a bug); T4 1M INT8 recall 1.00 vs official gt.
 5. qps_burst = 8-thread concurrent merged queries (not VDB max-QPS search); burst p50 inflated under contention (see full JSON on request).
+
+## M18.5 — v1.1 high-throughput engine fixes (P2200 5GB, 2026-12-07) — VERIFIED
+- Streaming load_chunk (total_rows reserve + finalize, O(N) device append, no HOST materialization): 500K×768 INT8 load+build_ivf server HWM 705MB (<2GB gate), top1 exact+ivf.
+- GPU IVF-Flat (normalized strided-init centroids, nlist=256, k-means 10 iters, GPU slices): fp16 recall@100 1.00/1.00 @ 46-49x (nprobe 16/32), int8 0.99/0.995 @ 7-8x; nprobe=0 bit-parity; append/insert invalidates (400 "ivf not built" proven).
+- True batched search (1 H2D, 1 N×B/nlist GEMM, 1 2D kernel, 1 sync+D2H): batch parity + 11.5x exact / 2.68x IVF (B=128, 20K rows); micro-batch leader 2.24-3.35x, parity.
+- Search_batch 4MiB cap; per-request GPU resources (no thread_local); all cuda/cublas allocs checked → 400 fail-loud (never silent).
+- Bench bench_m18_vdbbench_l4.py (single-table chunked + IVF + batched QPS + parquet cache); runner colab_l4_vdbbench.sh → m18 + -lcublas.
+- Regressions: tght/tvht/tm10/tm11 exit 0; test_m15_v1_prod M15_PROD_OK.
+- Caveats: P2200 shared with Ollama (~3.5GB resident) — free-mem-aware tiles (floor 16384 rows), fail-loud 400 when VRAM exhausted; exact INT8 batch falls back to serial (dequant path is FP16-only); L4 24GB run pending (bench_m18 --mode full).

@@ -37,16 +37,23 @@ def main():
                 break
             except Exception:
                 time.sleep(0.2)
-        rng = np.random.default_rng(21)
-        vecs = rng.standard_normal((20000, 768)).astype(np.float32)
-        vecs /= np.maximum(np.linalg.norm(vecs, axis=1, keepdims=True), 1e-9)
+        rng = np.random.default_rng(7)
+        NC, RPC, DIM = 256, 195, 768
+        centers = rng.standard_normal((NC, DIM)).astype(np.float32)
+        centers /= np.maximum(np.linalg.norm(centers, axis=1, keepdims=True), 1e-9)
+        vecs = np.empty((NC * RPC, DIM), dtype=np.float32)
+        for i in range(NC):
+            block = centers[i] + 0.03 * rng.standard_normal((RPC, DIM)).astype(np.float32)
+            block /= np.maximum(np.linalg.norm(block, axis=1, keepdims=True), 1e-9)
+            vecs[i * RPC:(i + 1) * RPC] = block
+        assert vecs.shape[0] == 49920
         c, j = raw("/tables/t/load_raw", envelope(vecs))
-        assert c == 200 and j.get("rows") == 20000, (c, j)
-        c, j = req("/tables/t/build_ivf", {"nlist": 64})
+        assert c == 200 and j.get("rows") == 49920, (c, j)
+        c, j = req("/tables/t/build_ivf", {"nlist": 256})
         assert c == 200 and j.get("ok"), (c, j)
         qs = []
         for i in range(64):
-            q = rng.standard_normal(768).astype(np.float32)
+            q = centers[(i * 37) % NC] + 0.01 * rng.standard_normal(DIM).astype(np.float32)
             qs.append((q / max(float(np.linalg.norm(q)), 1e-9)).tolist())
         body = lambda q: {"vec": "v", "query": q, "k": 10, "quant": "fp16", "cosine": True, "nprobe": 8}
         t0 = time.perf_counter()

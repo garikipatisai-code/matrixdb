@@ -403,6 +403,9 @@ struct M12Table {
     void *ivf_centroids_d = nullptr;   // float[nlist*dim]
     uint32_t *ivf_ids_d = nullptr;     // row ids sorted by cluster, [rows]
     uint32_t *ivf_off_d = nullptr;     // cluster offsets, [nlist+1]
+    // M18.5: streaming load contract (total_rows required for appends).
+    bool load_has_total_rows = false;
+    uint64_t load_total_rows = 0;
 };
 
 #if defined(MATRIX_USE_CUDA)
@@ -477,6 +480,37 @@ __global__ void ivf_normalize_kernel(float* cent, int N, int D) {
     }
 }
 
+// M18.5: per-row squared L2 norm (one thread per row).
+__global__ void m18_rownorm_kernel(const float* x, int rows, int D, float* out) {
+    int r = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= rows) return;
+    const float* p = x + (size_t)r * D;
+    double acc = 0.0;
+    for (int d = 0; d < D; ++d) { double v = (double)p[d]; acc += v * v; }
+    out[r] = (float)acc;
+}
+
+// M18.5: dequantize a contiguous slice of rows from device storage to FP32 scratch.
+// dtype: 0=FP32, 1=FP16, 2=INT8. Only the matching src pointer is read.
+__global__ void m18_dequant_rows_to_fp32(const float* src_fp32, const __half* src_fp16,
+                                         const int8_t* src_i8, const float* scales,
+                                         int dtype, float* dst, int D, int nrows, int src_row_base) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = nrows * D;
+    if (idx >= total) return;
+    int r = idx / D;
+    int d = idx % D;
+    size_t si = (size_t)(src_row_base + r) * D + (size_t)d;
+    if (dtype == 0) {
+        dst[idx] = src_fp32[si];
+    } else if (dtype == 1) {
+        dst[idx] = __half2float(src_fp16[si]);
+    } else {
+        float sc = scales ? scales[src_row_base + r] : 1.0f;
+        dst[idx] = sc * (float)src_i8[si];
+    }
+}
+
 bool m18_build_ivf(M12Table& t, int nlist, std::string& err) {
     // free existing IVF bufs first
     if (t.ivf_centroids_d) { cudaFree(t.ivf_centroids_d); t.ivf_centroids_d = nullptr; }
@@ -491,42 +525,46 @@ bool m18_build_ivf(M12Table& t, int nlist, std::string& err) {
     VectorColumn* vc = it->second.get();
     auto dt = vc->dtype();
     if (dt != VectorColumn::DType::FP32 && dt != VectorColumn::DType::FP16 && dt != VectorColumn::DType::INT8) { err = "m18_build_ivf: unsupported dtype"; return false; }
-    vc->migrate_to(MemorySpace::HOST);
-    const float* all = vc->host_ptr();
-    if (!all) { err = "m18_build_ivf: host_ptr null"; return false; }
+    if (vc->tier() != MemorySpace::DEVICE) vc->migrate_to(MemorySpace::DEVICE);
     int D = (int)vc->dim();
     int rows = (int)vc->rows();
     if (D <= 0 || rows <= 0) { err = "m18_build_ivf: empty table"; return false; }
     if (nlist <= 0) { err = "m18_build_ivf: nlist must be > 0"; return false; }
+    const float*  src_fp32 = (dt == VectorColumn::DType::FP32) ? vc->device_ptr() : nullptr;
+    const __half* src_fp16 = (dt == VectorColumn::DType::FP16) ? static_cast<const __half*>(vc->device_fp16()) : nullptr;
+    const int8_t* src_i8   = (dt == VectorColumn::DType::INT8) ? static_cast<const int8_t*>(vc->device_int8()) : nullptr;
+    const float*  src_sc   = (dt == VectorColumn::DType::INT8) ? vc->scale() : nullptr;
+    if (dt == VectorColumn::DType::FP32 && !src_fp32) { err = "m18_build_ivf: device_ptr null"; return false; }
+    if (dt == VectorColumn::DType::FP16 && !src_fp16) { err = "m18_build_ivf: device_fp16 null"; return false; }
+    if (dt == VectorColumn::DType::INT8 && (!src_i8 || !src_sc)) { err = "m18_build_ivf: device_int8 null"; return false; }
+    int dtype_i = (dt == VectorColumn::DType::FP32) ? 0 : (dt == VectorColumn::DType::FP16 ? 1 : 2);
+
     int N = std::min(nlist, rows);
     int S = std::min(rows, 64 * N);
+    if (S > 262144) S = 262144;
     if (S < N) N = S;
+    // 16384 rows * D*4 bytes scratch (~50MB at D=768) — fits P2200 5GB shared with resident Ollama; L4 may raise.
+    const int batch = 16384;
+    int scratch_rows = std::max(S, std::min(batch, rows));
 
-    // scratch device pointers
-    float *samp_d = nullptr, *cent_d = nullptr, *scores_d = nullptr, *xnrm_d = nullptr, *cnrm_d = nullptr;
+    // scratch device pointers (reusable)
+    float *batch_d = nullptr, *cent_d = nullptr, *scores_d = nullptr, *xnrm_d = nullptr, *cnrm_d = nullptr;
     float *sums_d = nullptr;
-    float *batch_d = nullptr, *batch_xnrm_d = nullptr;
     uint32_t *assign_d = nullptr, *counts_d = nullptr;
-    uint32_t *batch_assign_d = nullptr;
     uint32_t *ids_d = nullptr, *off_d = nullptr;
     cublasHandle_t handle = nullptr;
     bool cublas_ok = false;
-    std::vector<float> h_xnrm;
-    std::vector<float> h_cnrm;
     std::vector<uint32_t> h_assign;
 
     auto cleanup = [&]() {
-        if (samp_d) cudaFree(samp_d);
+        if (batch_d) cudaFree(batch_d);
         if (cent_d) cudaFree(cent_d);
         if (scores_d) cudaFree(scores_d);
         if (xnrm_d) cudaFree(xnrm_d);
         if (cnrm_d) cudaFree(cnrm_d);
         if (sums_d) cudaFree(sums_d);
-        if (batch_d) cudaFree(batch_d);
-        if (batch_xnrm_d) cudaFree(batch_xnrm_d);
         if (assign_d) cudaFree(assign_d);
         if (counts_d) cudaFree(counts_d);
-        if (batch_assign_d) cudaFree(batch_assign_d);
         if (ids_d) cudaFree(ids_d);
         if (off_d) cudaFree(off_d);
         if (cublas_ok) cublasDestroy(handle);
@@ -535,26 +573,59 @@ bool m18_build_ivf(M12Table& t, int nlist, std::string& err) {
 #define M18_CKCUDA(call) do { cudaError_t _e = (call); if (_e != cudaSuccess) { err = std::string("cuda: ") + cudaGetErrorString(_e); cleanup(); return false; } } while(0)
 #define M18_CKBLAS(call) do { cublasStatus_t _s = (call); if (_s != CUBLAS_STATUS_SUCCESS) { err = std::string("cublas: ") + std::to_string((int)_s); cleanup(); return false; } } while(0)
 
-    // allocate sample/centroids/scores/norms
-    M18_CKCUDA(cudaMalloc(&samp_d, (size_t)S * D * sizeof(float)));
+    // allocate scratch/centroids/scores/norms
+    M18_CKCUDA(cudaMalloc(&batch_d, (size_t)scratch_rows * D * sizeof(float)));
     M18_CKCUDA(cudaMalloc(&cent_d, (size_t)N * D * sizeof(float)));
-    M18_CKCUDA(cudaMalloc(&scores_d, (size_t)S * N * sizeof(float)));
-    M18_CKCUDA(cudaMalloc(&xnrm_d, (size_t)S * sizeof(float)));
+    M18_CKCUDA(cudaMalloc(&scores_d, (size_t)scratch_rows * N * sizeof(float)));
+    M18_CKCUDA(cudaMalloc(&xnrm_d, (size_t)scratch_rows * sizeof(float)));
     M18_CKCUDA(cudaMalloc(&cnrm_d, (size_t)N * sizeof(float)));
-    M18_CKCUDA(cudaMalloc(&assign_d, (size_t)S * sizeof(uint32_t)));
+    M18_CKCUDA(cudaMalloc(&assign_d, (size_t)scratch_rows * sizeof(uint32_t)));
     M18_CKCUDA(cudaMalloc(&sums_d, (size_t)N * D * sizeof(float)));
     M18_CKCUDA(cudaMalloc(&counts_d, (size_t)N * sizeof(uint32_t)));
 
-    // copy sample (first S rows) to device
-    M18_CKCUDA(cudaMemcpy(samp_d, all, (size_t)S * D * sizeof(float), cudaMemcpyHostToDevice));
-    // init centroids = strided rows over full table (covers ordered/clustered data)
+    // sample: STRIDED gather over full rows (step = rows/S) so ordered/clustered
+    // tables cover all regions (contiguous first-S missed late clusters -> 0.73 recall).
+    // Host-side one-row D2H + dequant to avoid materializing full FP32 on device;
+    // total D2H = S*D*elem_bytes (<= ~50MB FP16, 16384 tiny transfers, one-time build).
     {
-        std::vector<float> h_init((size_t)N * D);
-        for (int j = 0; j < N; ++j) {
-            size_t src_row = (size_t)j * (size_t)rows / (size_t)N;
-            std::memcpy(h_init.data() + (size_t)j * D, all + src_row * D, (size_t)D * sizeof(float));
+        std::vector<float> h_samp((size_t)S * (size_t)D);
+        if (dtype_i == 0) {
+            std::vector<float> h_row((size_t)D);
+            for (int j = 0; j < S; ++j) {
+                int src_row = (int)((size_t)j * (size_t)rows / (size_t)S);
+                M18_CKCUDA(cudaMemcpy(h_row.data(), src_fp32 + (size_t)src_row * D,
+                                      (size_t)D * sizeof(float), cudaMemcpyDeviceToHost));
+                std::memcpy(h_samp.data() + (size_t)j * D, h_row.data(), (size_t)D * sizeof(float));
+            }
+        } else if (dtype_i == 1) {
+            std::vector<__half> h_row((size_t)D);
+            for (int j = 0; j < S; ++j) {
+                int src_row = (int)((size_t)j * (size_t)rows / (size_t)S);
+                M18_CKCUDA(cudaMemcpy(h_row.data(), src_fp16 + (size_t)src_row * D,
+                                      (size_t)D * sizeof(__half), cudaMemcpyDeviceToHost));
+                float* dst = h_samp.data() + (size_t)j * D;
+                for (int d = 0; d < D; ++d) dst[d] = __half2float(h_row[(size_t)d]);
+            }
+        } else { // INT8
+            std::vector<int8_t> h_row((size_t)D);
+            for (int j = 0; j < S; ++j) {
+                int src_row = (int)((size_t)j * (size_t)rows / (size_t)S);
+                M18_CKCUDA(cudaMemcpy(h_row.data(), src_i8 + (size_t)src_row * D,
+                                      (size_t)D * sizeof(int8_t), cudaMemcpyDeviceToHost));
+                float sc = 1.0f;
+                M18_CKCUDA(cudaMemcpy(&sc, src_sc + src_row, sizeof(float), cudaMemcpyDeviceToHost));
+                float* dst = h_samp.data() + (size_t)j * D;
+                for (int d = 0; d < D; ++d) dst[d] = sc * (float)h_row[(size_t)d];
+            }
         }
-        M18_CKCUDA(cudaMemcpy(cent_d, h_init.data(), (size_t)N * D * sizeof(float), cudaMemcpyHostToDevice));
+        M18_CKCUDA(cudaMemcpy(batch_d, h_samp.data(), (size_t)S * (size_t)D * sizeof(float), cudaMemcpyHostToDevice));
+    }
+    // init centroids = strided rows from scratch (device-to-device)
+    for (int j = 0; j < N; ++j) {
+        size_t src_row = (size_t)j * (size_t)S / (size_t)N;
+        M18_CKCUDA(cudaMemcpy(cent_d + (size_t)j * D,
+                              batch_d + src_row * D,
+                              (size_t)D * sizeof(float), cudaMemcpyDeviceToDevice));
     }
     {
         int tpb = 256;
@@ -563,44 +634,35 @@ bool m18_build_ivf(M12Table& t, int nlist, std::string& err) {
         M18_CKCUDA(cudaGetLastError());
     }
 
-    // precompute sample norms on host
-    h_xnrm.assign(S, 0.0f);
-    for (int r = 0; r < S; ++r) {
-        const float* p = all + (size_t)r * D;
-        double acc = 0.0;
-        for (int d = 0; d < D; ++d) { double v = p[d]; acc += v * v; }
-        h_xnrm[r] = (float)acc;
+    // precompute sample norms on GPU
+    {
+        int tpb = 256;
+        int blocks = (S + tpb - 1) / tpb;
+        m18_rownorm_kernel<<<blocks, tpb>>>(batch_d, S, D, xnrm_d);
+        M18_CKCUDA(cudaGetLastError());
     }
-    M18_CKCUDA(cudaMemcpy(xnrm_d, h_xnrm.data(), (size_t)S * sizeof(float), cudaMemcpyHostToDevice));
 
     M18_CKBLAS(cublasCreate(&handle));
     cublas_ok = true;
 
     const float alpha = 1.0f;
     const float beta0 = 0.0f;
-    h_cnrm.assign(N, 0.0f);
 
     for (int iter = 0; iter < 10; ++iter) {
-        // compute centroid norms on host (N*D small) - download centroids
-        std::vector<float> h_cent((size_t)N * D);
-        M18_CKCUDA(cudaMemcpy(h_cent.data(), cent_d, (size_t)N * D * sizeof(float), cudaMemcpyDeviceToHost));
-        for (int j = 0; j < N; ++j) {
-            const float* p = h_cent.data() + (size_t)j * D;
-            double acc = 0.0;
-            for (int d = 0; d < D; ++d) { double v = p[d]; acc += v * v; }
-            h_cnrm[j] = (float)acc;
+        // centroid norms on GPU
+        {
+            int tpb = 256;
+            int blocksN = (N + tpb - 1) / tpb;
+            m18_rownorm_kernel<<<blocksN, tpb>>>(cent_d, N, D, cnrm_d);
+            M18_CKCUDA(cudaGetLastError());
         }
-        M18_CKCUDA(cudaMemcpy(cnrm_d, h_cnrm.data(), (size_t)N * sizeof(float), cudaMemcpyHostToDevice));
 
-        // scores = samp (SxD) * cent^T (DxN) => SxN row-major
-        // cublas: op(A)=A^T: A is cent_d viewed as D x N col-major, op_T gives N x D
-        //         op(B)=B:   B is samp_d viewed as D x S col-major, op_N gives D x S
-        //         C is N x S col-major = S x N row-major
+        // scores = sample (SxD) * cent^T (DxN) => SxN row-major
         M18_CKBLAS(cublasSgemm(handle, CUBLAS_OP_T, CUBLAS_OP_N,
                                N, S, D,
                                &alpha,
                                cent_d, D,
-                               samp_d, D,
+                               batch_d, D,
                                &beta0,
                                scores_d, N));
 
@@ -611,57 +673,36 @@ bool m18_build_ivf(M12Table& t, int nlist, std::string& err) {
 
         M18_CKCUDA(cudaMemset(sums_d, 0, (size_t)N * D * sizeof(float)));
         M18_CKCUDA(cudaMemset(counts_d, 0, (size_t)N * sizeof(uint32_t)));
-        ivf_accum_kernel<<<blocks, tpb>>>(samp_d, assign_d, S, D, sums_d, counts_d);
+        ivf_accum_kernel<<<blocks, tpb>>>(batch_d, assign_d, S, D, sums_d, counts_d);
         M18_CKCUDA(cudaGetLastError());
 
         int blocksN = (N + tpb - 1) / tpb;
         ivf_finalize_kernel<<<blocksN, tpb>>>(cent_d, sums_d, counts_d, N, D);
         M18_CKCUDA(cudaGetLastError());
-        M18_CKCUDA(cudaDeviceSynchronize());
     }
+    M18_CKCUDA(cudaDeviceSynchronize());
 
-    // full assign in batches of <= 1M rows
-    int batch_max = 1000000;
-    if (batch_max > rows) batch_max = rows;
-    // limit batch so scores buffer not absurd: reuse scores_d if batch<=S else realloc
-    int assign_batch = batch_max;
-    // ensure scores_d big enough for assign_batch*N
-    if (assign_batch > S) {
-        cudaFree(scores_d); scores_d = nullptr;
-        M18_CKCUDA(cudaMalloc(&scores_d, (size_t)assign_batch * N * sizeof(float)));
-    }
-    // buffers for batch
-    M18_CKCUDA(cudaMalloc(&batch_d, (size_t)assign_batch * D * sizeof(float)));
-    M18_CKCUDA(cudaMalloc(&batch_xnrm_d, (size_t)assign_batch * sizeof(float)));
-    M18_CKCUDA(cudaMalloc(&batch_assign_d, (size_t)assign_batch * sizeof(uint32_t)));
-
-    // final centroid norms
+    // final centroid norms on GPU
     {
-        std::vector<float> h_cent((size_t)N * D);
-        M18_CKCUDA(cudaMemcpy(h_cent.data(), cent_d, (size_t)N * D * sizeof(float), cudaMemcpyDeviceToHost));
-        for (int j = 0; j < N; ++j) {
-            const float* p = h_cent.data() + (size_t)j * D;
-            double acc = 0.0;
-            for (int d = 0; d < D; ++d) { double v = p[d]; acc += v * v; }
-            h_cnrm[j] = (float)acc;
-        }
-        M18_CKCUDA(cudaMemcpy(cnrm_d, h_cnrm.data(), (size_t)N * sizeof(float), cudaMemcpyHostToDevice));
+        int tpb = 256;
+        int blocksN = (N + tpb - 1) / tpb;
+        m18_rownorm_kernel<<<blocksN, tpb>>>(cent_d, N, D, cnrm_d);
+        M18_CKCUDA(cudaGetLastError());
     }
 
+    // full assign: contiguous 16384-row batches, download ONLY assigns
     h_assign.assign((size_t)rows, 0);
-    std::vector<float> h_batch_xnrm((size_t)assign_batch, 0.0f);
-    for (int base = 0; base < rows; base += assign_batch) {
-        int B = std::min(assign_batch, rows - base);
-        const float* batch_h = all + (size_t)base * D;
-        // xnrm for batch
-        for (int r = 0; r < B; ++r) {
-            const float* p = batch_h + (size_t)r * D;
-            double acc = 0.0;
-            for (int d = 0; d < D; ++d) { double v = p[d]; acc += v * v; }
-            h_batch_xnrm[r] = (float)acc;
-        }
-        M18_CKCUDA(cudaMemcpy(batch_d, batch_h, (size_t)B * D * sizeof(float), cudaMemcpyHostToDevice));
-        M18_CKCUDA(cudaMemcpy(batch_xnrm_d, h_batch_xnrm.data(), (size_t)B * sizeof(float), cudaMemcpyHostToDevice));
+    for (int base = 0; base < rows; base += batch) {
+        int B = std::min(batch, rows - base);
+        int tpb = 256;
+        int total = B * D;
+        int blocks_deq = (total + tpb - 1) / tpb;
+        m18_dequant_rows_to_fp32<<<blocks_deq, tpb>>>(src_fp32, src_fp16, src_i8, src_sc,
+                                                      dtype_i, batch_d, D, B, base);
+        M18_CKCUDA(cudaGetLastError());
+        int blocks_rows = (B + tpb - 1) / tpb;
+        m18_rownorm_kernel<<<blocks_rows, tpb>>>(batch_d, B, D, xnrm_d);
+        M18_CKCUDA(cudaGetLastError());
 
         M18_CKBLAS(cublasSgemm(handle, CUBLAS_OP_T, CUBLAS_OP_N,
                                N, B, D,
@@ -670,16 +711,20 @@ bool m18_build_ivf(M12Table& t, int nlist, std::string& err) {
                                batch_d, D,
                                &beta0,
                                scores_d, N));
-        int tpb = 256;
-        int blocks = (B + tpb - 1) / tpb;
-        ivf_argmin_kernel<<<blocks, tpb>>>(scores_d, batch_xnrm_d, cnrm_d, B, N, batch_assign_d);
+        ivf_argmin_kernel<<<blocks_rows, tpb>>>(scores_d, xnrm_d, cnrm_d, B, N, assign_d);
         M18_CKCUDA(cudaGetLastError());
-        M18_CKCUDA(cudaMemcpy(h_assign.data() + base, batch_assign_d, (size_t)B * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+        M18_CKCUDA(cudaMemcpy(h_assign.data() + base, assign_d, (size_t)B * sizeof(uint32_t), cudaMemcpyDeviceToHost));
     }
 
-    cudaFree(batch_d); batch_d = nullptr;
-    cudaFree(batch_xnrm_d); batch_xnrm_d = nullptr;
-    cudaFree(batch_assign_d); batch_assign_d = nullptr;
+    // free batch scratch before host sort/upload
+    if (batch_d) { cudaFree(batch_d); batch_d = nullptr; }
+    if (scores_d) { cudaFree(scores_d); scores_d = nullptr; }
+    if (xnrm_d) { cudaFree(xnrm_d); xnrm_d = nullptr; }
+    if (cnrm_d) { cudaFree(cnrm_d); cnrm_d = nullptr; }
+    if (sums_d) { cudaFree(sums_d); sums_d = nullptr; }
+    if (assign_d) { cudaFree(assign_d); assign_d = nullptr; }
+    if (counts_d) { cudaFree(counts_d); counts_d = nullptr; }
+    if (cublas_ok) { cublasDestroy(handle); cublas_ok = false; }
 
     // host counting sort -> offsets (N+1), ids (rows)
     std::vector<uint32_t> h_off((size_t)N + 1, 0);
@@ -712,18 +757,10 @@ bool m18_build_ivf(M12Table& t, int nlist, std::string& err) {
     t.ivf_built = true;
 
     // free scratch
-    if (samp_d) cudaFree(samp_d);
-    if (scores_d) cudaFree(scores_d);
-    if (xnrm_d) cudaFree(xnrm_d);
-    if (cnrm_d) cudaFree(cnrm_d);
-    if (sums_d) cudaFree(sums_d);
-    if (assign_d) cudaFree(assign_d);
-    if (counts_d) cudaFree(counts_d);
-    if (cublas_ok) cublasDestroy(handle);
-
-    // M18 fix: build migrated vec to HOST for sampling; restore to DEVICE so
-    // post-build searches take the same tier path as pre-build (id-order parity).
-    vc->migrate_to(MemorySpace::DEVICE);
+    cleanup();
+    batch_d = nullptr; cent_d = nullptr; scores_d = nullptr; xnrm_d = nullptr; cnrm_d = nullptr;
+    sums_d = nullptr; assign_d = nullptr; counts_d = nullptr; ids_d = nullptr; off_d = nullptr;
+    cublas_ok = false;
 
 #undef M18_CKCUDA
 #undef M18_CKBLAS
@@ -1113,6 +1150,8 @@ private:
         table->ivf_built = false;
         table->ivf_nlist = 0;
         table->ivf_dim = 0;
+        table->load_has_total_rows = false;
+        table->load_total_rows = 0;
         table->rows = rows;
         const unsigned char* raw = reinterpret_cast<const unsigned char*>(body.data()) + raw_off;
         size_t nvec = 0, nmeta = 0, ndict = 0;
@@ -1251,6 +1290,12 @@ private:
             }
         }
         persist_table_locked(*table, name);
+        // M18.5: OOM check after successful commit (before 200)
+        for (auto& kv : table->vecs)  { if (kv.second && kv.second->oom()) return fail(400, "cudaMalloc failed"); }
+        for (auto& kv : table->meta)  { if (kv.second && kv.second->oom()) return fail(400, "cudaMalloc failed"); }
+        for (auto& kv : table->dicts) { if (kv.second && kv.second->codes.oom()) return fail(400, "cudaMalloc failed"); }
+        table->load_has_total_rows = false;
+        table->load_total_rows = 0;
         status = 200;
         return std::string("{\"ok\":true,\"rows\":") + std::to_string(rows) +
                ",\"vectors\":" + std::to_string(nvec) +
@@ -1280,6 +1325,12 @@ private:
         if ((int64_t)table->rows < (int64_t)nlist) return fail(400, "rows < nlist");
         std::string err;
         if (!m18_build_ivf(*table, nlist, err)) return fail(400, err.empty() ? "build_ivf failed" : err.c_str());
+        // M18.5: defensive OOM check on involved vec column
+        {
+            auto vit2 = table->vecs.find("v");
+            if (vit2 != table->vecs.end() && vit2->second && vit2->second->oom())
+                return fail(400, "cudaMalloc failed");
+        }
         status = 200;
         return std::string("{\"ok\":true,\"nlist\":") + std::to_string(nlist) + ",\"iters\":10}";
     }
@@ -1313,6 +1364,24 @@ private:
         if (!std::isfinite(rowsd) || rowsd < 1.0 || rowsd > 20000000.0 || rowsd != std::floor(rowsd))
             return fail(400, "bad rows");
         const uint64_t chunk_rows = (uint64_t)rowsd;
+        // M18.5: optional total_rows (reserve on row_offset==0) + finalize flag.
+        const JVal* trv = jget(root, "total_rows");
+        bool has_total_rows = false;
+        uint64_t total_rows = 0;
+        if (trv && trv->t != JVal::NUL) {
+            if (trv->t != JVal::NUM) return fail(400, "bad total_rows");
+            const double trd = trv->num;
+            if (!std::isfinite(trd) || trd < 1.0 || trd > 20000000.0 || trd != std::floor(trd))
+                return fail(400, "bad total_rows");
+            total_rows = (uint64_t)trd;
+            has_total_rows = true;
+        }
+        const JVal* finv = jget(root, "finalize");
+        bool finalize = !has_total_rows; // default true when total_rows omitted
+        if (finv) {
+            if (finv->t != JVal::BOOL) return fail(400, "bad finalize");
+            finalize = finv->b;
+        }
         const std::vector<JVal>& cols = colsv->a;
         if (cols.size() > 32) return fail(400, "too many columns");
         // ---- validate column table identically to load_raw ----
@@ -1364,8 +1433,12 @@ private:
             infos.push_back({cn, ck, metric, dt, dim, (uint64_t)offd, (uint64_t)bytd});
         }
         if (expect_off != raw_len) return fail(400, "raw length mismatch");
-        if (row_offset == 0) return load_raw(name, body, status);
-        // ---- append path (row_offset != 0) ----
+        // M18.5: row_offset==0 + no total_rows => legacy replace path (backward-compat).
+        if (row_offset == 0 && !has_total_rows) return load_raw(name, body, status);
+#if !defined(MATRIX_USE_CUDA)
+        (void)body;
+        return fail(501, "cuda required");
+#endif
         std::shared_ptr<M12Table> table;
         {
             std::lock_guard<std::mutex> lk(tables_mu_);
@@ -1374,100 +1447,335 @@ private:
             else                    table = it->second;
         }
         std::lock_guard<std::mutex> tlk(table->mu);
-#if !defined(MATRIX_USE_CUDA)
-        (void)body;
-        return fail(501, "cuda required");
-#endif
-        if (table->rows == 0 || row_offset != table->rows) return fail(400, "bad row_offset");
-        uint64_t total;
-        if (__builtin_add_overflow(table->rows, chunk_rows, &total) || total > 20000000ULL)
-            return fail(400, "row limit exceeded");
-        // validate chunk columns match existing (kind/dim/dtype/metric)
-        if (infos.size() != table->vecs.size() + table->meta.size() + table->dicts.size())
-            return fail(400, "column mismatch");
-        for (const auto& ci : infos) {
-            if (ci.kind == "vec") {
-                auto it = table->vecs.find(ci.name);
-                if (it == table->vecs.end()) return fail(400, "column mismatch");
-                VectorColumn* old = it->second.get();
-                auto mit = table->vec_metric.find(ci.name);
-                std::string emetric = (mit == table->vec_metric.end()) ? "dot" : mit->second;
-                if (old->dim() != ci.dim) return fail(400, "column mismatch");
-                VectorColumn::DType want = VectorColumn::DType::FP32;
-                if      (ci.dt == "FP16" || ci.dt == "FLOAT16") want = VectorColumn::DType::FP16;
-                else if (ci.dt == "INT8") want = VectorColumn::DType::INT8;
-                else want = VectorColumn::DType::FP32;
-                if (old->dtype() != want) return fail(400, "column mismatch");
-                if (emetric != ci.metric) return fail(400, "column mismatch");
-            } else if (ci.kind == "dict") {
-                if (!table->dicts.count(ci.name)) return fail(400, "column mismatch");
-            } else { // u32/i64/f64 meta
-                auto it = table->meta.find(ci.name);
-                if (it == table->meta.end()) return fail(400, "column mismatch");
-                uint64_t width = (ci.kind == "u32") ? 4 : 8;
-                uint64_t exp_old = 0;
-                if (__builtin_mul_overflow(table->rows, width, &exp_old) || it->second->size_bytes() != (size_t)exp_old)
-                    return fail(400, "column mismatch");
-            }
-        }
-        // append: meta/dicts bytes; vecs rebuilt (no WAL/compactor touch)
         const unsigned char* raw = reinterpret_cast<const unsigned char*>(body.data()) + raw_off;
-        for (const auto& ci : infos) {
-            const unsigned char* p = raw + ci.off;
-            if (ci.kind == "vec") {
-                auto& slot = table->vecs[ci.name];
-                slot->migrate_to(MemorySpace::HOST);
-                const float* oldp = slot->host_ptr();
-                const size_t oldn = slot->rows() * slot->dim();
-                const size_t addn = (size_t)chunk_rows * ci.dim;
+        uint64_t total = 0;
+
+        // Legacy full-rebuild append: row_offset>0, no total_rows (verify_m18_chunk.py path).
+        // Atomic by construction: replacements built off to the side, swapped only on full success.
+        if (row_offset > 0 && !has_total_rows) {
+            if (!table->load_has_total_rows && table->rows == 0) return fail(400, "bad row_offset");
+            if (table->load_has_total_rows) return fail(400, "total_rows required for appends");
+            if (table->rows == 0 || row_offset != table->rows) return fail(400, "bad row_offset");
+            uint64_t total2 = 0;
+            if (__builtin_add_overflow(table->rows, (uint64_t)chunk_rows, &total2) || total2 > 20000000ULL)
+                return fail(400, "row limit exceeded");
+            // (validation of columns/dicts/strings identical to streaming path — reuse the same checks already present below by NOT duplicating: perform minimal kind/name/dtype/metric + strings equality checks inline)
+            for (const auto& cii : infos) {
+                if (cii.kind == "vec") {
+                    auto itv = table->vecs.find(cii.name);
+                    if (itv == table->vecs.end()) return fail(400, "column mismatch");
+                    VectorColumn* old = itv->second.get();
+                    auto mit = table->vec_metric.find(cii.name);
+                    std::string emetric = (mit == table->vec_metric.end()) ? "dot" : mit->second;
+                    VectorColumn::DType want = VectorColumn::DType::FP32;
+                    if      (cii.dt == "FP16" || cii.dt == "FLOAT16") want = VectorColumn::DType::FP16;
+                    else if (cii.dt == "INT8") want = VectorColumn::DType::INT8;
+                    if (old->dim() != cii.dim || old->dtype() != want || emetric != cii.metric) return fail(400, "column mismatch");
+                } else if (cii.kind == "dict") {
+                    auto itd = table->dicts.find(cii.name);
+                    if (itd == table->dicts.end()) return fail(400, "column mismatch");
+                    const JVal* cjson = nullptr;
+                    for (const JVal& c : cols) { if (jstr(jget(c, "name")) == cii.name) { cjson = &c; break; } }
+                    const JVal* strs = cjson ? jget(*cjson, "strings") : nullptr;
+                    if (!strs || strs->t != JVal::ARR) return fail(400, "missing strings");
+                    std::vector<std::string> in;
+                    for (const JVal& s : strs->a) if (s.t == JVal::STR) in.push_back(s.s);
+                    if (in != itd->second->id2str) return fail(400, "dict strings mismatch");
+                } else {
+                    if (table->meta.find(cii.name) == table->meta.end()) return fail(400, "column mismatch");
+                }
+            }
+            // Pre-grow before ANY column mutation (atomic: on failure return 400, no data mutations).
+            for (const auto& cii : infos) {
+                if (cii.kind == "vec") {
+                    auto itv = table->vecs.find(cii.name);
+                    if (itv == table->vecs.end()) return fail(400, "column mismatch");
+                    if (!itv->second->grow_device((size_t)total2)) return fail(400, "cuda reserve failed");
+                } else if (cii.kind == "dict") {
+                    auto itd = table->dicts.find(cii.name);
+                    if (itd == table->dicts.end()) return fail(400, "column mismatch");
+                    TieredColumn* col = &itd->second->codes;
+                    const size_t need_bytes = col->size_bytes() + (size_t)cii.byts;
+                    if (!col->grow_device_bytes(need_bytes)) return fail(400, "cuda reserve failed");
+                } else {
+                    auto itm = table->meta.find(cii.name);
+                    if (itm == table->meta.end()) return fail(400, "column mismatch");
+                    TieredColumn* col = itm->second.get();
+                    const size_t need_bytes = col->size_bytes() + (size_t)cii.byts;
+                    if (!col->grow_device_bytes(need_bytes)) return fail(400, "cuda reserve failed");
+                }
+            }
+            std::unordered_map<std::string, std::unique_ptr<VectorColumn>> new_vecs;
+            for (const auto& cii : infos) {
+                if (cii.kind != "vec") continue;
+                VectorColumn* old = table->vecs.find(cii.name)->second.get();
+                old->migrate_to(MemorySpace::HOST);
+                if (old->oom()) return fail(400, "cuda append failed");
+                const float* oldp = old->host_ptr();
+                const size_t oldn = old->rows() * old->dim();
+                const size_t addn = (size_t)chunk_rows * cii.dim;
+                const float* cdata = reinterpret_cast<const float*>(raw + cii.off);
                 std::vector<float> buf;
                 buf.reserve(oldn + addn);
                 if (oldp && oldn) buf.insert(buf.end(), oldp, oldp + oldn);
-                const float* cdata = reinterpret_cast<const float*>(p);
-                if (ci.metric == "cosine") {
-                    std::vector<float> norm(cdata, cdata + addn);
+                if (cii.metric == "cosine") {
                     for (size_t r = 0; r < (size_t)chunk_rows; ++r) {
-                        float* row = norm.data() + r * ci.dim;
+                        const float* srow = cdata + r * cii.dim;
                         double nrm = 0.0;
-                        for (size_t d = 0; d < ci.dim; ++d) nrm += (double)row[d] * row[d];
+                        for (size_t d = 0; d < cii.dim; ++d) nrm += (double)srow[d] * srow[d];
                         nrm = std::sqrt(nrm);
-                        if (nrm > 0.0)
-                            for (size_t d = 0; d < ci.dim; ++d) row[d] = (float)(row[d] / nrm);
+                        if (nrm > 0.0) { for (size_t d = 0; d < cii.dim; ++d) buf.push_back((float)(srow[d] / nrm)); }
+                        else { for (size_t d = 0; d < cii.dim; ++d) buf.push_back(srow[d]); }
                     }
-                    buf.insert(buf.end(), norm.begin(), norm.end());
                 } else {
                     buf.insert(buf.end(), cdata, cdata + addn);
                 }
-                auto nv = std::make_unique<VectorColumn>(slot->id(), buf.data(), (size_t)total, ci.dim);
-                nv->set_dtype(slot->dtype());
+                auto nv = std::make_unique<VectorColumn>(old->id(), buf.data(), (size_t)total2, cii.dim);
+                nv->set_dtype(old->dtype());
                 nv->migrate_to(MemorySpace::DEVICE);
-                slot = std::move(nv);
-                // keep vec_metric (unchanged)
+                if (nv->oom()) return fail(400, "cudaMalloc failed");
+                new_vecs[cii.name] = std::move(nv);
+            }
+            for (const auto& cii : infos) {
+                const unsigned char* pp = raw + cii.off;
+                if (cii.kind == "dict") {
+                    auto& dc = table->dicts.find(cii.name)->second->codes;
+                    if (!dc.append_device_bytes(pp, (size_t)cii.byts)) return fail(400, "cuda append failed");
+                } else if (cii.kind != "vec") {
+                    auto itm = table->meta.find(cii.name);
+                    if (itm == table->meta.end()) return fail(400, "column mismatch");
+                    if (!itm->second->append_device_bytes(pp, (size_t)cii.byts)) return fail(400, "cuda append failed");
+                }
+            }
+            for (auto& kv : new_vecs) table->vecs[kv.first] = std::move(kv.second);
+            table->rows = total2;
+            #if defined(MATRIX_USE_CUDA)
+            if (table->ivf_centroids_d) { cudaFree(table->ivf_centroids_d); table->ivf_centroids_d = nullptr; }
+            if (table->ivf_ids_d)       { cudaFree(table->ivf_ids_d);       table->ivf_ids_d = nullptr; }
+            if (table->ivf_off_d)       { cudaFree(table->ivf_off_d);       table->ivf_off_d = nullptr; }
+            #endif
+            table->ivf_built = false; table->ivf_nlist = 0; table->ivf_dim = 0;
+            persist_table_locked(*table, name);
+            status = 200;
+            return std::string("{\"ok\":true,\"rows\":") + std::to_string(total2) +
+                   ",\"appended\":" + std::to_string(chunk_rows) +
+                   ",\"cold_borrows\":" + std::to_string(eng_.stats().cold_borrows) + "}";
+        }
+
+        if (row_offset == 0) {
+            // ---- M18.5 streaming init: reserve once, then append first chunk (no D2H). ----
+            if (total_rows < chunk_rows) return fail(400, "bad total_rows");
+            // Reset table for a fresh streaming load.
+            table->vecs.clear();
+            table->meta.clear();
+            table->dicts.clear();
+            table->vec_metric.clear();
+            table->meta_wal.clear();
+            table->tombstones.clear();
+            table->rows = 0;
+#if defined(MATRIX_USE_CUDA)
+            if (table->ivf_centroids_d) { cudaFree(table->ivf_centroids_d); table->ivf_centroids_d = nullptr; }
+            if (table->ivf_ids_d)       { cudaFree(table->ivf_ids_d);       table->ivf_ids_d = nullptr; }
+            if (table->ivf_off_d)       { cudaFree(table->ivf_off_d);       table->ivf_off_d = nullptr; }
+#endif
+            table->ivf_built = false; table->ivf_nlist = 0; table->ivf_dim = 0;
+            table->load_has_total_rows = true;
+            table->load_total_rows = total_rows;
+
+            for (const auto& ci : infos) {
+                if (ci.kind == "vec") {
+                    VectorColumn::DType want = VectorColumn::DType::FP32;
+                    if      (ci.dt == "FP16" || ci.dt == "FLOAT16") want = VectorColumn::DType::FP16;
+                    else if (ci.dt == "INT8") want = VectorColumn::DType::INT8;
+                    float dummy = 0.0f;
+                    const uint64_t id = (uint64_t)std::hash<std::string>{}(ci.name);
+                    auto vc = std::make_unique<VectorColumn>(id, &dummy, 0, ci.dim);
+                    vc->set_dtype(want);
+                    if (!vc->reserve_device((size_t)total_rows)) return fail(400, "cudaMalloc failed");
+                    table->vec_metric[ci.name] = ci.metric.empty() ? "dot" : ci.metric;
+                    table->vecs[ci.name] = std::move(vc);
+                } else if (ci.kind == "dict") {
+                    auto dc = std::make_unique<DictStringColumn>();
+                    const JVal* cjson = nullptr;
+                    for (const JVal& c : cols) { if (jstr(jget(c, "name")) == ci.name) { cjson = &c; break; } }
+                    const JVal* strs = cjson ? jget(*cjson, "strings") : nullptr;
+                    if (!strs || strs->t != JVal::ARR) return fail(400, "missing strings");
+                    {
+                        uint32_t di = 0;
+                        for (const JVal& s : strs->a) if (s.t == JVal::STR) {
+                            dc->str2id[s.s] = di; dc->id2str.push_back(s.s); ++di;
+                        }
+                    }
+                    if (!dc->codes.reserve_device_bytes((size_t)total_rows * 4)) return fail(400, "cudaMalloc failed");
+                    table->dicts[ci.name] = std::move(dc);
+                } else { // u32/i64/f64
+                    uint64_t width = (ci.kind == "u32") ? 4 : 8;
+                    const uint64_t id = (uint64_t)std::hash<std::string>{}(ci.name);
+                    unsigned char dummy = 0;
+                    auto col = std::make_unique<TieredColumn>(id, &dummy, 0);
+                    if (!col->reserve_device_bytes((size_t)total_rows * (size_t)width)) return fail(400, "cudaMalloc failed");
+                    table->meta[ci.name] = std::move(col);
+                }
+            }
+            // fall through to append below (row_offset==0)
+        } else {
+            // ---- streaming append: validate against existing reserved/loaded columns. ----
+            if (table->rows == 0 && table->vecs.empty() && table->meta.empty() && table->dicts.empty())
+                return fail(400, "bad row_offset");
+            if (!table->load_has_total_rows || table->load_total_rows != total_rows)
+                return fail(400, "total_rows mismatch");
+            if (row_offset != table->rows) return fail(400, "bad row_offset");
+            if (infos.size() != table->vecs.size() + table->meta.size() + table->dicts.size())
+                return fail(400, "column mismatch");
+            for (const auto& ci : infos) {
+                if (ci.kind == "vec") {
+                    auto it = table->vecs.find(ci.name);
+                    if (it == table->vecs.end()) return fail(400, "column mismatch");
+                    VectorColumn* old = it->second.get();
+                    auto mit = table->vec_metric.find(ci.name);
+                    std::string emetric = (mit == table->vec_metric.end()) ? "dot" : mit->second;
+                    if (old->dim() != ci.dim) return fail(400, "column mismatch");
+                    VectorColumn::DType want = VectorColumn::DType::FP32;
+                    if      (ci.dt == "FP16" || ci.dt == "FLOAT16") want = VectorColumn::DType::FP16;
+                    else if (ci.dt == "INT8") want = VectorColumn::DType::INT8;
+                    else want = VectorColumn::DType::FP32;
+                    if (old->dtype() != want) return fail(400, "column mismatch");
+                    if (emetric != ci.metric) return fail(400, "column mismatch");
+                } else if (ci.kind == "dict") {
+                    auto it = table->dicts.find(ci.name);
+                    if (it == table->dicts.end()) return fail(400, "column mismatch");
+                    const JVal* cjson = nullptr;
+                    for (const JVal& c : cols) { if (jstr(jget(c, "name")) == ci.name) { cjson = &c; break; } }
+                    const JVal* strs = cjson ? jget(*cjson, "strings") : nullptr;
+                    if (!strs || strs->t != JVal::ARR) return fail(400, "missing strings");
+                    std::vector<std::string> in;
+                    for (const JVal& s : strs->a) if (s.t == JVal::STR) in.push_back(s.s);
+                    if (in != it->second->id2str) return fail(400, "dict strings mismatch");
+                } else {
+                    auto it = table->meta.find(ci.name);
+                    if (it == table->meta.end()) return fail(400, "column mismatch");
+                }
+            }
+        }
+
+        if (__builtin_add_overflow(table->rows, chunk_rows, &total) || total > 20000000ULL)
+            return fail(400, "row limit exceeded");
+        if (has_total_rows && total > total_rows) return fail(400, "chunk exceeds total_rows");
+
+        // Pre-grow ALL involved columns before ANY column mutation.
+        // On any grow failure -> 400 immediately, zero data mutations.
+        for (const auto& ci : infos) {
+            if (ci.kind == "vec") {
+                auto itv = table->vecs.find(ci.name);
+                if (itv == table->vecs.end()) return fail(400, "column mismatch");
+                if (!itv->second->grow_device((size_t)total)) return fail(400, "cuda reserve failed");
             } else if (ci.kind == "dict") {
-                auto& d = table->dicts[ci.name];
-                d->codes.migrate_to(MemorySpace::HOST);
-                d->codes.append_bytes(p, (size_t)ci.byts);
-                d->codes.migrate_to(MemorySpace::DEVICE);
+                auto it = table->dicts.find(ci.name);
+                if (it == table->dicts.end()) return fail(400, "column mismatch");
+                TieredColumn* col = &it->second->codes;
+                const size_t need_bytes = col->size_bytes() + (size_t)ci.byts;
+                if (!col->grow_device_bytes(need_bytes)) return fail(400, "cuda reserve failed");
             } else { // u32/i64/f64
-                auto& col = table->meta[ci.name];
-                col->migrate_to(MemorySpace::HOST);
-                col->append_bytes(p, (size_t)ci.byts);
-                col->migrate_to(MemorySpace::DEVICE);
+                auto it = table->meta.find(ci.name);
+                if (it == table->meta.end()) return fail(400, "column mismatch");
+                TieredColumn* col = it->second.get();
+                const size_t need_bytes = col->size_bytes() + (size_t)ci.byts;
+                if (!col->grow_device_bytes(need_bytes)) return fail(400, "cuda reserve failed");
+            }
+        }
+
+        // ---- append chunk (D2H-free). Record entry state for rollback safety net. ----
+        struct _EntryState { std::string kind; std::string name; size_t rows_or_bytes = 0; };
+        std::vector<_EntryState> _entry;
+        _entry.reserve(infos.size());
+        for (const auto& ci : infos) {
+            if (ci.kind == "vec") {
+                auto itv = table->vecs.find(ci.name);
+                if (itv == table->vecs.end()) return fail(400, "column mismatch");
+                _entry.push_back({"vec", ci.name, itv->second->rows()});
+            } else if (ci.kind == "dict") {
+                auto it = table->dicts.find(ci.name);
+                if (it == table->dicts.end()) return fail(400, "column mismatch");
+                _entry.push_back({"dict", ci.name, it->second->codes.size_bytes()});
+            } else {
+                auto it = table->meta.find(ci.name);
+                if (it == table->meta.end()) return fail(400, "column mismatch");
+                _entry.push_back({"meta", ci.name, it->second->size_bytes()});
+            }
+        }
+        auto rollback_entry = [&]() {
+            for (const auto& e : _entry) {
+                if (e.kind == "vec") {
+                    auto itv = table->vecs.find(e.name);
+                    if (itv != table->vecs.end() && itv->second) itv->second->truncate_rows(e.rows_or_bytes);
+                } else if (e.kind == "dict") {
+                    auto it = table->dicts.find(e.name);
+                    if (it != table->dicts.end() && it->second) it->second->codes.truncate_bytes(e.rows_or_bytes);
+                } else {
+                    auto it = table->meta.find(e.name);
+                    if (it != table->meta.end() && it->second) it->second->truncate_bytes(e.rows_or_bytes);
+                }
+            }
+        };
+        for (const auto& ci : infos) {
+            const unsigned char* p = raw + ci.off;
+            if (ci.kind == "vec") {
+                auto itv = table->vecs.find(ci.name);
+                if (itv == table->vecs.end()) { rollback_entry(); return fail(400, "column mismatch"); }
+                VectorColumn* vc = itv->second.get();
+                const float* cdata = reinterpret_cast<const float*>(p);
+                if (!vc->append_device_chunk(cdata, (size_t)chunk_rows, ci.metric == "cosine")) {
+                    rollback_entry();
+                    return fail(400, "cuda append failed");
+                }
+            } else if (ci.kind == "dict") {
+                auto it = table->dicts.find(ci.name);
+                if (it == table->dicts.end()) { rollback_entry(); return fail(400, "column mismatch"); }
+                if (!it->second->codes.append_device_bytes(p, (size_t)ci.byts)) {
+                    rollback_entry();
+                    return fail(400, "cuda append failed");
+                }
+            } else { // u32/i64/f64
+                auto it = table->meta.find(ci.name);
+                if (it == table->meta.end()) { rollback_entry(); return fail(400, "column mismatch"); }
+                if (!it->second->append_device_bytes(p, (size_t)ci.byts)) {
+                    rollback_entry();
+                    return fail(400, "cuda append failed");
+                }
             }
         }
         table->rows = total;
-        persist_table_locked(*table, name);
 #if defined(MATRIX_USE_CUDA)
-        if (table->ivf_centroids_d) { cudaFree(table->ivf_centroids_d); table->ivf_centroids_d = nullptr; }
-        if (table->ivf_ids_d)       { cudaFree(table->ivf_ids_d);       table->ivf_ids_d = nullptr; }
-        if (table->ivf_off_d)       { cudaFree(table->ivf_off_d);       table->ivf_off_d = nullptr; }
+        if (table->ivf_built) {
+            if (table->ivf_centroids_d) { cudaFree(table->ivf_centroids_d); table->ivf_centroids_d = nullptr; }
+            if (table->ivf_ids_d)       { cudaFree(table->ivf_ids_d);       table->ivf_ids_d = nullptr; }
+            if (table->ivf_off_d)       { cudaFree(table->ivf_off_d);       table->ivf_off_d = nullptr; }
+            table->ivf_built = false; table->ivf_nlist = 0; table->ivf_dim = 0;
+        }
 #endif
-        table->ivf_built = false;
-        table->ivf_nlist = 0;
-        table->ivf_dim = 0;
+        // M18.5: OOM check after appends (each chunk, incl. finalizing)
+        for (const auto& ci : infos) {
+            if (ci.kind == "vec") {
+                auto itv = table->vecs.find(ci.name);
+                if (itv != table->vecs.end() && itv->second && itv->second->oom()) return fail(400, "cudaMalloc failed");
+            } else if (ci.kind == "dict") {
+                auto it = table->dicts.find(ci.name);
+                if (it != table->dicts.end() && it->second && it->second->codes.oom()) return fail(400, "cudaMalloc failed");
+            } else {
+                auto it = table->meta.find(ci.name);
+                if (it != table->meta.end() && it->second && it->second->oom()) return fail(400, "cudaMalloc failed");
+            }
+        }
+
+        if (finalize) {
+            if (has_total_rows && total != total_rows) return fail(400, "incomplete: rows != total_rows");
+            persist_table_locked(*table, name);
+        }
+
         status = 200;
         return std::string("{\"ok\":true,\"rows\":") + std::to_string(total) +
                ",\"appended\":" + std::to_string(chunk_rows) +
+               ",\"finalized\":" + (finalize ? "true" : "false") +
                ",\"cold_borrows\":" + std::to_string(eng_.stats().cold_borrows) + "}";
     }
 
@@ -1583,8 +1891,10 @@ private:
         }
         uint32_t* d_excl = nullptr;
         if (!excl_h.empty()) {
-            cudaMalloc((void**)&d_excl, excl_h.size() * sizeof(uint32_t));
-            cudaMemcpy(d_excl, excl_h.data(), excl_h.size() * sizeof(uint32_t), cudaMemcpyHostToDevice);
+            cudaError_t ce = cudaMalloc((void**)&d_excl, excl_h.size() * sizeof(uint32_t));
+            if (ce != cudaSuccess) return fail(400, "cudaMalloc failed");
+            ce = cudaMemcpy(d_excl, excl_h.data(), excl_h.size() * sizeof(uint32_t), cudaMemcpyHostToDevice);
+            if (ce != cudaSuccess) { cudaFree(d_excl); return fail(400, "cudaMemcpy failed"); }
         }
         const size_t excl_n = excl_h.size();
         uint64_t deltas = 0;
@@ -1644,6 +1954,346 @@ private:
 #endif
     }
 
+    // M18.5: batched core. Table mu held, meta compacted, filters resolved/uploaded.
+    // Fills out_hits[qi] with top-k (score desc,row asc). Returns "" on success.
+    // Fallbacks: nprobe==0+int8 and nprobe==0+fp32 use serial run_one_search loop.
+    std::string run_batched_core(M12Table& table, VectorColumn* vec, size_t dim, size_t rows,
+                                 const std::vector<std::vector<float>>& queries_in, int k,
+                                 const std::string& quant, bool cosine, int nprobe_req,
+                                 const std::vector<const uint32_t*>& fptrs,
+                                 const std::vector<M10Filter>& fs,
+                                 const uint32_t* const* d_fptrs, const M10Filter* d_fs, int fM,
+                                 int* d_mask,
+                                 std::vector<std::vector<std::pair<float,uint32_t>>>& out_hits,
+                                 double& total_gpu_ms_out,
+                                 int& nprobe_out, bool& use_ivf_out) {
+#if defined(MATRIX_USE_CUDA)
+        const int B = (int)queries_in.size();
+        out_hits.assign((size_t)B, {});
+        total_gpu_ms_out = 0.0;
+        int nprobe = nprobe_req;
+        bool use_ivf = (nprobe > 0 && table.ivf_built);
+        if (use_ivf) {
+            if (quant != "fp16" && quant != "int8") return "ivf requires fp16/int8 table";
+            if (nprobe > table.ivf_nlist) nprobe = table.ivf_nlist;
+        }
+        nprobe_out = nprobe;
+        use_ivf_out = use_ivf;
+
+        // Normalize queries for cosine (copy). Same rule as run_one_search.
+        std::vector<std::vector<float>> queries = queries_in;
+        if (cosine) {
+            for (auto& q : queries) {
+                double nrm = 0.0;
+                for (float v : q) nrm += (double)v * v;
+                nrm = std::sqrt(nrm);
+                if (nrm > 0.0) for (float& v : q) v = (float)(v / nrm);
+            }
+        }
+
+        // Documented fallback: INT8 exact batch deferred; fp32 exact unchanged.
+        // fp16 exact batched path does not apply mask/filters in-kernel; fall back when present.
+        if (!use_ivf && (quant == "int8" || quant == "fp32" || d_mask != nullptr || fM > 0)) {
+            for (int qi = 0; qi < B; ++qi) {
+                double gpu_ms = 0.0;
+                std::string serr = run_one_search(table, vec, dim, rows, queries[qi], k, quant, cosine, nprobe_req,
+                                                  fptrs, fs, d_fptrs, d_fs, fM, d_mask, out_hits[(size_t)qi], gpu_ms);
+                if (!serr.empty()) return serr;
+                total_gpu_ms_out += gpu_ms;
+            }
+            return "";
+        }
+
+        // Upload d_queries B×D once (row-major).
+        std::vector<float> hq((size_t)B * dim, 0.0f);
+        for (int qi = 0; qi < B; ++qi)
+            for (size_t d = 0; d < dim; ++d) hq[(size_t)qi * dim + d] = queries[(size_t)qi][d];
+        float* d_queries = nullptr;
+        cudaError_t _cq = cudaMalloc(&d_queries, (size_t)B * dim * sizeof(float));
+        if (_cq != cudaSuccess || d_queries == nullptr) {
+            if (d_queries) cudaFree(d_queries);
+            return std::string("batched_core: cudaMalloc d_queries failed err=") + std::to_string((int)_cq);
+        }
+        cudaError_t _cq2 = cudaMemcpy(d_queries, hq.data(), (size_t)B * dim * sizeof(float), cudaMemcpyHostToDevice);
+        if (_cq2 != cudaSuccess) {
+            cudaFree(d_queries);
+            return std::string("batched_core: cudaMemcpy d_queries failed err=") + std::to_string((int)_cq2);
+        }
+
+        cublasHandle_t tl_h = nullptr;
+        cublasStatus_t _cb = cublasCreate(&tl_h);
+        if (_cb != CUBLAS_STATUS_SUCCESS || tl_h == nullptr) {
+            if (tl_h) cublasDestroy(tl_h);
+            cudaFree(d_queries);
+            return std::string("batched_core: cublasCreate failed st=") + std::to_string((int)_cb);
+        }
+        cublasSetMathMode(tl_h, CUBLAS_DEFAULT_MATH);
+
+        const auto t0 = std::chrono::high_resolution_clock::now();
+
+        if (use_ivf) {
+            // ONE sgemm centroids(Nlist×D)×queries(D×B)→Nlist×B
+            const int nlist = table.ivf_nlist;
+            const int ivfD = table.ivf_dim;
+            float* d_cscores = nullptr;
+            cudaError_t _ec = cudaMalloc(&d_cscores, (size_t)nlist * (size_t)B * sizeof(float));
+            if (_ec != cudaSuccess || d_cscores == nullptr) {
+                if (d_cscores) cudaFree(d_cscores);
+                cublasDestroy(tl_h);
+                cudaFree(d_queries);
+                return std::string("batched_core: cudaMalloc d_cscores failed err=") + std::to_string((int)_ec);
+            }
+            const float alpha = 1.0f, beta0 = 0.0f;
+            // scores_col(nlist x B) = centroids_cm(ivfD x nlist)^T ? we want (nlist x B)
+            // centroids stored as (nlist x ivfD) row-major on device = (ivfD x nlist) col-major, lda=ivfD
+            // queries (B x ivfD) row-major = (ivfD x B) col-major, ldb=ivfD
+            // result (nlist x B) col-major ldc=nlist => row-major (B x nlist)
+            cublasStatus_t _sg = cublasSgemm(tl_h, CUBLAS_OP_T, CUBLAS_OP_N,
+                        nlist, B, ivfD,
+                        &alpha,
+                        (const float*)table.ivf_centroids_d, ivfD,
+                        d_queries, ivfD,
+                        &beta0,
+                        d_cscores, nlist);
+            if (_sg != CUBLAS_STATUS_SUCCESS) {
+                cudaFree(d_cscores);
+                cublasDestroy(tl_h);
+                cudaFree(d_queries);
+                return std::string("batched_core: cublasSgemm centroids failed st=") + std::to_string((int)_sg);
+            }
+            std::vector<float> h_cs((size_t)nlist * (size_t)B);
+            cudaError_t _ec2 = cudaMemcpy(h_cs.data(), d_cscores, h_cs.size() * sizeof(float), cudaMemcpyDeviceToHost);
+            cudaFree(d_cscores);
+            if (_ec2 != cudaSuccess) {
+                cublasDestroy(tl_h);
+                cudaFree(d_queries);
+                return std::string("batched_core: cudaMemcpy d_cscores D2H failed err=") + std::to_string((int)_ec2);
+            }
+
+            // host top-nprobe per query (B small)
+            const int np = std::min(nprobe, nlist);
+            std::vector<uint32_t> h_probe((size_t)B * (size_t)np, 0);
+            std::vector<int> cidx((size_t)nlist);
+            for (int qi = 0; qi < B; ++qi) {
+                for (int i = 0; i < nlist; ++i) cidx[(size_t)i] = i;
+                const float* row = h_cs.data() + (size_t)qi * (size_t)nlist;
+                std::partial_sort(cidx.begin(), cidx.begin() + np, cidx.end(),
+                                  [&](int a, int b) { return row[a] > row[b]; });
+                for (int i = 0; i < np; ++i) h_probe[(size_t)qi * (size_t)np + (size_t)i] = (uint32_t)cidx[(size_t)i];
+            }
+            uint32_t* d_probe_all = nullptr;
+            cudaError_t _ep = cudaMalloc(&d_probe_all, h_probe.size() * sizeof(uint32_t));
+            if (_ep != cudaSuccess || d_probe_all == nullptr) {
+                if (d_probe_all) cudaFree(d_probe_all);
+                cublasDestroy(tl_h);
+                cudaFree(d_queries);
+                return std::string("batched_core: cudaMalloc d_probe_all failed err=") + std::to_string((int)_ep);
+            }
+            cudaError_t _ep2 = cudaMemcpy(d_probe_all, h_probe.data(), h_probe.size() * sizeof(uint32_t), cudaMemcpyHostToDevice);
+            if (_ep2 != cudaSuccess) {
+                cudaFree(d_probe_all);
+                cublasDestroy(tl_h);
+                cudaFree(d_queries);
+                return std::string("batched_core: cudaMemcpy d_probe_all failed err=") + std::to_string((int)_ep2);
+            }
+
+            const int grid0 = (int)(((size_t)rows + 255) / 256);
+            int g = grid0 < 1024 ? grid0 : 1024; if (g < 1) g = 1;
+            const size_t cand = (size_t)g * (size_t)k;
+            std::vector<VectorTopKHit> out((size_t)B * cand);
+            std::vector<int> out_n((size_t)B, 0);
+
+            if (quant == "fp16") {
+                if (!matrix_gpu_vector_topk_dev_fp16_clist_batched(
+                    (const __half*)vec->device_fp16(), d_queries, B, np,
+                    d_mask, (const uint32_t* const*)d_fptrs, d_fs, fM,
+                    rows, dim, k, out.data(), out_n.data(),
+                    nullptr, nullptr, nullptr, true, cand,
+                    d_probe_all, np, table.ivf_off_d, table.ivf_ids_d)) {
+                    cudaFree(d_probe_all); cudaFree(d_queries); cublasDestroy(tl_h);
+                    return "batched_core: fp16_clist_batched cudaMalloc/cudaMemcpy failed";
+                }
+            } else {
+                if (!matrix_gpu_vector_topk_dev_int8_clist_batched(
+                    (const int8_t*)vec->device_int8(), vec->scale(), vec->global_scale(),
+                    d_queries, B, np,
+                    d_mask, (const uint32_t* const*)d_fptrs, d_fs, fM,
+                    rows, dim, k, out.data(), out_n.data(),
+                    nullptr, nullptr, nullptr, true, cand,
+                    d_probe_all, np, table.ivf_off_d, table.ivf_ids_d)) {
+                    cudaFree(d_probe_all); cudaFree(d_queries); cublasDestroy(tl_h);
+                    return "batched_core: int8_clist_batched cudaMalloc/cudaMemcpy failed";
+                }
+            }
+            cudaFree(d_probe_all);
+            cudaFree(d_queries);
+
+            for (int qi = 0; qi < B; ++qi) {
+                auto& hv = out_hits[(size_t)qi];
+                hv.clear();
+                const int n = out_n[(size_t)qi];
+                hv.reserve((size_t)n);
+                for (int i = 0; i < n; ++i) {
+                    const auto& h = out[(size_t)qi * cand + (size_t)i];
+                    if (h.row_id == 0xFFFFFFFFu) continue;
+                    hv.emplace_back(h.score, h.row_id);
+                }
+                std::sort(hv.begin(), hv.end(), [](const auto& a, const auto& b) {
+                    if (a.first != b.first) return a.first > b.first;
+                    return a.second < b.second;
+                });
+                if ((int)hv.size() > k) hv.resize((size_t)k);
+            }
+            const auto t1 = std::chrono::high_resolution_clock::now();
+            total_gpu_ms_out = std::chrono::duration<double, std::milli>(t1 - t0).count();
+            cublasDestroy(tl_h);
+            return "";
+        }
+
+        // nprobe==0 + fp16: row tiles of 1M rows, dequant FP16->FP32 + sgemm FP32, batched_row_topk_kernel per tile, host merge.
+        // (fp32/int8 exact handled by serial fallback above)
+        {
+            size_t tile_rows = 1000000;
+            // Query free VRAM once before tiling loop / any tile allocs.
+            size_t _fr_vram = 0, _tot_vram = 0;
+            cudaError_t _mi_vram = cudaMemGetInfo(&_fr_vram, &_tot_vram);
+            if (_mi_vram != cudaSuccess) {
+                cudaFree(d_queries); cublasDestroy(tl_h);
+                return std::string("batched_exact_topk: cudaMemGetInfo failed err=") + std::to_string((int)_mi_vram);
+            }
+            const size_t floor_rows = 16384;
+            const size_t floor_bytes = floor_rows * (size_t)dim * 4 * 4; // floor: free_bytes/4/dim/4 >= floor_rows
+            if (_fr_vram < floor_bytes) {
+                cudaFree(d_queries); cublasDestroy(tl_h);
+                return "insufficient GPU memory";
+            }
+            size_t vram_tile_rows = _fr_vram / 4 / (size_t)dim / 4; // tile bytes <= free/4
+            if (vram_tile_rows < floor_rows) vram_tile_rows = floor_rows;
+            if (vram_tile_rows > 1048576) vram_tile_rows = 1048576;
+            tile_rows = vram_tile_rows;
+            // 1GiB absolute cap (take min of both).
+            while (tile_rows > 250000 && ((size_t)B * tile_rows * sizeof(float)) > (size_t)1024 * 1024 * 1024) {
+                tile_rows /= 2;
+                if (tile_rows < 250000) tile_rows = 250000;
+            }
+            if (tile_rows > rows) tile_rows = rows;
+            if (tile_rows == 0) tile_rows = 1;
+
+            float* d_vec_fp32 = nullptr;
+            float* d_scores = nullptr;
+            VectorTopKHit* d_out = nullptr;
+            int* d_out_n = nullptr;
+            cudaError_t _ce = cudaMalloc(&d_vec_fp32, tile_rows * dim * sizeof(float));
+            if (_ce != cudaSuccess) { cudaFree(d_queries); cublasDestroy(tl_h); return std::string("batched_exact_topk: cudaMalloc d_vec_fp32 failed err=") + std::to_string((int)_ce); }
+            _ce = cudaMalloc(&d_scores, (size_t)B * tile_rows * sizeof(float));
+            if (_ce != cudaSuccess) { cudaFree(d_vec_fp32); cudaFree(d_queries); cublasDestroy(tl_h); return std::string("batched_exact_topk: cudaMalloc d_scores failed err=") + std::to_string((int)_ce); }
+            _ce = cudaMalloc(&d_out, (size_t)B * (size_t)k * sizeof(VectorTopKHit));
+            if (_ce != cudaSuccess) { cudaFree(d_scores); cudaFree(d_vec_fp32); cudaFree(d_queries); cublasDestroy(tl_h); return std::string("batched_exact_topk: cudaMalloc d_out failed err=") + std::to_string((int)_ce); }
+            _ce = cudaMalloc(&d_out_n, (size_t)B * sizeof(int));
+            if (_ce != cudaSuccess) { cudaFree(d_out); cudaFree(d_scores); cudaFree(d_vec_fp32); cudaFree(d_queries); cublasDestroy(tl_h); return std::string("batched_exact_topk: cudaMalloc d_out_n failed err=") + std::to_string((int)_ce); }
+
+            std::vector<VectorTopKHit> h_out((size_t)B * (size_t)k);
+            std::vector<int> h_n((size_t)B, 0);
+            // per-query best-k accumulators
+            std::vector<std::vector<std::pair<float,uint32_t>>> acc((size_t)B);
+
+            for (size_t row_off = 0; row_off < rows; row_off += tile_rows) {
+                int cur = (int)std::min(tile_rows, rows - row_off);
+                const int tpb = 256;
+                const int total = cur * (int)dim;
+                const int blocks_deq = (total + tpb - 1) / tpb;
+                m18_dequant_rows_to_fp32<<<blocks_deq, tpb>>>(
+                    nullptr,
+                    static_cast<const __half*>(vec->device_fp16()),
+                    nullptr, nullptr,
+                    1 /*FP16*/, d_vec_fp32, (int)dim, cur, (int)row_off);
+                cudaError_t deq_err = cudaGetLastError();
+                if (deq_err != cudaSuccess) {
+                    size_t _fr=0,_tot=0; cudaError_t _mi = cudaMemGetInfo(&_fr,&_tot);
+                    std::string _ms = (_mi==cudaSuccess)?(" freeMb="+std::to_string((unsigned long long)(_fr/(1024*1024)))+" totalMb="+std::to_string((unsigned long long)(_tot/(1024*1024)))):(" memInfoErr="+std::to_string((int)_mi));
+                    cudaFree(d_out_n); cudaFree(d_out); cudaFree(d_scores); cudaFree(d_vec_fp32); cudaFree(d_queries); cublasDestroy(tl_h);
+                    return std::string("batched_exact_topk: dequant failed err=") + std::to_string((int)deq_err) + _ms;
+                }
+
+                const float alpha = 1.0f, beta0 = 0.0f;
+                // scores(cur x B) col-major = row-major (B x cur)
+                cublasStatus_t st = cublasSgemm(tl_h, CUBLAS_OP_T, CUBLAS_OP_N,
+                                                /*m=*/cur, /*n=*/B, /*k=*/(int)dim,
+                                                &alpha,
+                                                d_vec_fp32, (int)dim,
+                                                d_queries, (int)dim,
+                                                &beta0,
+                                                d_scores, /*ldc=*/cur);
+                if (st != CUBLAS_STATUS_SUCCESS) {
+                    size_t _fr=0,_tot=0; cudaError_t _mi = cudaMemGetInfo(&_fr,&_tot);
+                    std::string _ms = (_mi==cudaSuccess)?(" freeMb="+std::to_string((unsigned long long)(_fr/(1024*1024)))+" totalMb="+std::to_string((unsigned long long)(_tot/(1024*1024)))):(" memInfoErr="+std::to_string((int)_mi));
+                    cudaFree(d_out_n); cudaFree(d_out); cudaFree(d_scores); cudaFree(d_vec_fp32); cudaFree(d_queries); cublasDestroy(tl_h);
+                    return std::string("batched_exact_topk: cublasSgemm failed st=") + std::to_string((int)st) + _ms;
+                }
+                cudaError_t _me = cudaMemset(d_out_n, 0, (size_t)B * sizeof(int));
+                if (_me != cudaSuccess) {
+                    cudaFree(d_out_n); cudaFree(d_out); cudaFree(d_scores); cudaFree(d_vec_fp32); cudaFree(d_queries); cublasDestroy(tl_h);
+                    return std::string("batched_exact_topk: cudaMemset d_out_n failed err=") + std::to_string((int)_me);
+                }
+                const int TPB = 256;
+                batched_row_topk_kernel<<<B, TPB>>>(d_scores, cur, B, k, d_out, d_out_n);
+                cudaError_t _ke = cudaGetLastError();
+                if (_ke != cudaSuccess) {
+                    cudaFree(d_out_n); cudaFree(d_out); cudaFree(d_scores); cudaFree(d_vec_fp32); cudaFree(d_queries); cublasDestroy(tl_h);
+                    return std::string("batched_exact_topk: batched_row_topk_kernel failed err=") + std::to_string((int)_ke);
+                }
+                cudaError_t _sy = cudaDeviceSynchronize();
+                if (_sy != cudaSuccess) {
+                    cudaFree(d_out_n); cudaFree(d_out); cudaFree(d_scores); cudaFree(d_vec_fp32); cudaFree(d_queries); cublasDestroy(tl_h);
+                    return std::string("batched_exact_topk: cudaDeviceSynchronize failed err=") + std::to_string((int)_sy);
+                }
+                cudaError_t _cp1 = cudaMemcpy(h_out.data(), d_out, (size_t)B * (size_t)k * sizeof(VectorTopKHit), cudaMemcpyDeviceToHost);
+                if (_cp1 != cudaSuccess) {
+                    cudaFree(d_out_n); cudaFree(d_out); cudaFree(d_scores); cudaFree(d_vec_fp32); cudaFree(d_queries); cublasDestroy(tl_h);
+                    return std::string("batched_exact_topk: cudaMemcpy d_out failed err=") + std::to_string((int)_cp1);
+                }
+                cudaError_t _cp2 = cudaMemcpy(h_n.data(), d_out_n, (size_t)B * sizeof(int), cudaMemcpyDeviceToHost);
+                if (_cp2 != cudaSuccess) {
+                    cudaFree(d_out_n); cudaFree(d_out); cudaFree(d_scores); cudaFree(d_vec_fp32); cudaFree(d_queries); cublasDestroy(tl_h);
+                    return std::string("batched_exact_topk: cudaMemcpy d_out_n failed err=") + std::to_string((int)_cp2);
+                }
+                for (int qi = 0; qi < B; ++qi) {
+                    int n = h_n[(size_t)qi]; if (n > k) n = k;
+                    auto& a = acc[(size_t)qi];
+                    for (int i = 0; i < n; ++i) {
+                        const auto& h = h_out[(size_t)qi * (size_t)k + (size_t)i];
+                        if (h.row_id == 0xFFFFFFFFu) continue;
+                        a.emplace_back(h.score, (uint32_t)((size_t)h.row_id + row_off));
+                    }
+                    if ((int)a.size() > k * 2) {
+                        std::partial_sort(a.begin(), a.begin() + k, a.end(), [](const auto& x, const auto& y){
+                            if (x.first != y.first) return x.first > y.first; return x.second < y.second; });
+                        a.resize((size_t)k);
+                    }
+                }
+            }
+
+            for (int qi = 0; qi < B; ++qi) {
+                auto& a = acc[(size_t)qi];
+                std::sort(a.begin(), a.end(), [](const auto& x, const auto& y){
+                    if (x.first != y.first) return x.first > y.first; return x.second < y.second; });
+                if ((int)a.size() > k) a.resize((size_t)k);
+                out_hits[(size_t)qi] = std::move(a);
+            }
+
+            cudaFree(d_out_n); cudaFree(d_out); cudaFree(d_scores); cudaFree(d_vec_fp32); cudaFree(d_queries);
+            cublasDestroy(tl_h);
+            const auto t1 = std::chrono::high_resolution_clock::now();
+            total_gpu_ms_out = std::chrono::duration<double, std::milli>(t1 - t0).count();
+            return "";
+        }
+#else
+        (void)table; (void)vec; (void)dim; (void)rows; (void)queries_in; (void)k; (void)quant; (void)cosine; (void)nprobe_req;
+        (void)fptrs; (void)fs; (void)d_fptrs; (void)d_fs; (void)fM; (void)d_mask; (void)out_hits; (void)total_gpu_ms_out; (void)nprobe_out; (void)use_ivf_out;
+        return "cuda required";
+#endif
+    }
+
     // M18: per-query search core. Table mu held, meta compacted, filters resolved/uploaded.
     // Moves the original vector_search execution body (no logic change). Returns "" on success.
     std::string run_one_search(M12Table& table, VectorColumn* vec, size_t dim, size_t rows,
@@ -1674,108 +2324,153 @@ private:
         }
         int grid = (int)((rows + 255) / 256); if (grid > 1024) grid = 1024; if (grid < 1) grid = 1;
         const size_t cand = (size_t)grid * (size_t)(k > 1 ? k : 1);
+        // Per-request query buffer (no thread_local state).
         float* d_query = nullptr;
-        cudaMalloc(&d_query, dim * sizeof(float));
-        cudaMemcpy(d_query, query.data(), dim * sizeof(float), cudaMemcpyHostToDevice);
+        cudaError_t _dqe = cudaMalloc(&d_query, dim * sizeof(float));
+        if (_dqe != cudaSuccess || d_query == nullptr) {
+            if (d_query) cudaFree(d_query);
+            return std::string("vector_search: cudaMalloc d_query failed err=") + std::to_string((int)_dqe);
+        }
+        cudaError_t _dqe2 = cudaMemcpy(d_query, query.data(), dim * sizeof(float), cudaMemcpyHostToDevice);
+        if (_dqe2 != cudaSuccess) {
+            cudaFree(d_query);
+            return std::string("vector_search: cudaMemcpy d_query failed err=") + std::to_string((int)_dqe2);
+        }
+        cublasHandle_t tl_h = nullptr;
+        float* d_cscores = nullptr;
+        uint32_t* d_probe = nullptr;
+        auto cleanup_all = [&]() {
+            if (d_probe) cudaFree(d_probe);
+            if (d_cscores) cudaFree(d_cscores);
+            if (tl_h) cublasDestroy(tl_h);
+            if (d_query) cudaFree(d_query);
+        };
         hits.clear();
         const auto t0 = std::chrono::high_resolution_clock::now();
         if (quant == "fp16" || quant == "int8") {
-            // M18 IVF: build cluster membership mask (over original row ids) when nprobe>0.
-            uint8_t* d_cluster_ok = nullptr;
+            // M18.5 IVF: GPU-native cluster selection via clist kernels (no host row mask).
+            const uint32_t* d_probe_clusters = nullptr;
+            int np = 0;
             if (use_ivf) {
                 const int nlist = table.ivf_nlist;
                 const int ivfD = table.ivf_dim;
-                // centroid scores: query(1xD) x centroids(DxN) -> N scores
-                float* d_cscores = nullptr;
-                cudaMalloc(&d_cscores, (size_t)nlist * sizeof(float));
-                cublasHandle_t cb = nullptr;
-                cublasCreate(&cb);
+                // Per-request cuBLAS handle (no thread_local state).
+                cublasStatus_t _cb = cublasCreate(&tl_h);
+                if (_cb != CUBLAS_STATUS_SUCCESS || tl_h == nullptr) {
+                    if (tl_h) { cublasDestroy(tl_h); tl_h = nullptr; }
+                    cleanup_all();
+                    return std::string("vector_search: cublasCreate failed st=") + std::to_string((int)_cb);
+                }
+                // Per-request centroid-score buffer.
+                cudaError_t _ce = cudaMalloc(&d_cscores, (size_t)nlist * sizeof(float));
+                if (_ce != cudaSuccess || d_cscores == nullptr) {
+                    if (d_cscores) { cudaFree(d_cscores); d_cscores = nullptr; }
+                    cleanup_all();
+                    return std::string("vector_search: cudaMalloc d_cscores failed err=") + std::to_string((int)_ce);
+                }
                 const float alpha = 1.0f, beta0 = 0.0f;
-                cublasSgemm(cb, CUBLAS_OP_T, CUBLAS_OP_N,
+                // ONE cublasSgemm: scores(1xnlist) = query(1xD) x centroids(Dxnlist)
+                cublasStatus_t _sg = cublasSgemm(tl_h, CUBLAS_OP_T, CUBLAS_OP_N,
                             nlist, 1, ivfD,
                             &alpha,
                             (const float*)table.ivf_centroids_d, ivfD,
                             d_query, ivfD,
                             &beta0,
                             d_cscores, nlist);
-                cudaDeviceSynchronize();
+                if (_sg != CUBLAS_STATUS_SUCCESS) {
+                    cleanup_all();
+                    return std::string("vector_search: cublasSgemm centroids failed st=") + std::to_string((int)_sg);
+                }
+                // D2H ONLY centroid scores (nlist*4B).
                 std::vector<float> h_cscores((size_t)nlist);
-                cudaMemcpy(h_cscores.data(), d_cscores, (size_t)nlist * sizeof(float), cudaMemcpyDeviceToHost);
-                cudaFree(d_cscores);
-                cublasDestroy(cb);
+                cudaError_t _cp = cudaMemcpy(h_cscores.data(), d_cscores, (size_t)nlist * sizeof(float), cudaMemcpyDeviceToHost);
+                if (_cp != cudaSuccess) {
+                    cleanup_all();
+                    return std::string("vector_search: cudaMemcpy d_cscores D2H failed err=") + std::to_string((int)_cp);
+                }
                 // top-nprobe centroid indices by score (desc)
                 std::vector<int> cidx((size_t)nlist);
                 for (int i = 0; i < nlist; ++i) cidx[i] = i;
-                const int np = std::min(nprobe, nlist);
+                np = std::min(nprobe, nlist);
                 std::partial_sort(cidx.begin(), cidx.begin() + np, cidx.end(),
                                   [&](int a, int b) { return h_cscores[a] > h_cscores[b]; });
-                cidx.resize((size_t)np);
-                // build row membership mask on host, then upload
-                std::vector<uint32_t> h_off((size_t)nlist + 1, 0);
-                cudaMemcpy(h_off.data(), table.ivf_off_d, ((size_t)nlist + 1) * sizeof(uint32_t), cudaMemcpyDeviceToHost);
-                std::vector<uint32_t> h_ids((size_t)rows, 0);
-                if (rows > 0)
-                    cudaMemcpy(h_ids.data(), table.ivf_ids_d, (size_t)rows * sizeof(uint32_t), cudaMemcpyDeviceToHost);
-                std::vector<uint8_t> h_mask((size_t)rows, 0);
-                for (int ci = 0; ci < np; ++ci) {
-                    const uint32_t c = (uint32_t)cidx[(size_t)ci];
-                    const uint32_t beg = h_off[(size_t)c];
-                    const uint32_t end = h_off[(size_t)c + 1];
-                    for (uint32_t p = beg; p < end && p < (uint32_t)rows; ++p) {
-                        const uint32_t rid = h_ids[p];
-                        if (rid < (uint32_t)rows) h_mask[(size_t)rid] = 1;
+                // Upload probe cluster ids (nprobe u32, ONE H2D ≤512B).
+                if (np > 0) {
+                    cudaError_t _pe = cudaMalloc(&d_probe, (size_t)np * sizeof(uint32_t));
+                    if (_pe != cudaSuccess || d_probe == nullptr) {
+                        if (d_probe) { cudaFree(d_probe); d_probe = nullptr; }
+                        cleanup_all();
+                        return std::string("vector_search: cudaMalloc d_probe failed err=") + std::to_string((int)_pe);
+                    }
+                    std::vector<uint32_t> h_probe((size_t)np);
+                    for (int i = 0; i < np; ++i) h_probe[(size_t)i] = (uint32_t)cidx[(size_t)i];
+                    cudaError_t _pp = cudaMemcpy(d_probe, h_probe.data(), (size_t)np * sizeof(uint32_t), cudaMemcpyHostToDevice);
+                    if (_pp != cudaSuccess) {
+                        cleanup_all();
+                        return std::string("vector_search: cudaMemcpy d_probe H2D failed err=") + std::to_string((int)_pp);
                     }
                 }
-                cudaMalloc(&d_cluster_ok, (size_t)rows * sizeof(uint8_t));
-                if (rows > 0)
-                    cudaMemcpy(d_cluster_ok, h_mask.data(), (size_t)rows * sizeof(uint8_t), cudaMemcpyHostToDevice);
+                d_probe_clusters = d_probe;
             }
             std::vector<VectorTopKHit> out(cand); int on = 0;
             if (quant == "fp16") {
-                if (d_cluster_ok)
-                    matrix_gpu_vector_topk_dev_fp16_ivf((const __half*)vec->device_fp16(), d_query, d_mask, (const uint32_t* const*)d_fptrs, d_fs, fM, rows, dim, k, out.data(), &on, nullptr, nullptr, nullptr, true, cand, d_cluster_ok);
-                else
-                    matrix_gpu_vector_topk_dev_fp16_devfilt((const __half*)vec->device_fp16(), d_query, d_mask, (const uint32_t* const*)d_fptrs, d_fs, fM, rows, dim, k, out.data(), &on, nullptr, nullptr, nullptr, true, cand);
+                if (use_ivf) {
+                    if (!matrix_gpu_vector_topk_dev_fp16_clist((const __half*)vec->device_fp16(), d_query, d_mask, (const uint32_t* const*)d_fptrs, d_fs, fM, rows, dim, k, out.data(), &on, nullptr, nullptr, nullptr, true, cand, d_probe_clusters, np, table.ivf_off_d, table.ivf_ids_d)) { cleanup_all(); return "vector_search: fp16_clist cudaMalloc/cudaMemcpy failed"; }
+                } else {
+                    if (!matrix_gpu_vector_topk_dev_fp16_devfilt((const __half*)vec->device_fp16(), d_query, d_mask, (const uint32_t* const*)d_fptrs, d_fs, fM, rows, dim, k, out.data(), &on, nullptr, nullptr, nullptr, true, cand)) { cleanup_all(); return "vector_search: fp16_devfilt cudaMalloc/cudaMemcpy failed"; }
+                }
             } else {
-                if (d_cluster_ok)
-                    matrix_gpu_vector_topk_dev_int8_ivf((const int8_t*)vec->device_int8(), vec->scale(), vec->global_scale(), d_query, d_mask, (const uint32_t* const*)d_fptrs, d_fs, fM, rows, dim, k, out.data(), &on, nullptr, nullptr, nullptr, true, cand, d_cluster_ok);
-                else
-                    matrix_gpu_vector_topk_dev_int8_devfilt((const int8_t*)vec->device_int8(), vec->scale(), vec->global_scale(), d_query, d_mask, (const uint32_t* const*)d_fptrs, d_fs, fM, rows, dim, k, out.data(), &on, nullptr, nullptr, nullptr, true, cand);
+                if (use_ivf) {
+                    if (!matrix_gpu_vector_topk_dev_int8_clist((const int8_t*)vec->device_int8(), vec->scale(), vec->global_scale(), d_query, d_mask, (const uint32_t* const*)d_fptrs, d_fs, fM, rows, dim, k, out.data(), &on, nullptr, nullptr, nullptr, true, cand, d_probe_clusters, np, table.ivf_off_d, table.ivf_ids_d)) { cleanup_all(); return "vector_search: int8_clist cudaMalloc/cudaMemcpy failed"; }
+                } else {
+                    if (!matrix_gpu_vector_topk_dev_int8_devfilt((const int8_t*)vec->device_int8(), vec->scale(), vec->global_scale(), d_query, d_mask, (const uint32_t* const*)d_fptrs, d_fs, fM, rows, dim, k, out.data(), &on, nullptr, nullptr, nullptr, true, cand)) { cleanup_all(); return "vector_search: int8_devfilt cudaMalloc/cudaMemcpy failed"; }
+                }
             }
-            if (d_cluster_ok) cudaFree(d_cluster_ok);
             hits.reserve((size_t)on);
             for (int i = 0; i < on; ++i) hits.emplace_back(out[i].score, out[i].row_id);
         } else {
             uint32_t* d_ids = nullptr; float* d_scores = nullptr; unsigned* d_n = nullptr;
-            cudaMalloc(&d_ids, cand * sizeof(uint32_t));
-            cudaMalloc(&d_scores, cand * sizeof(float));
-            cudaMalloc(&d_n, sizeof(unsigned));
-            matrix_gpu_vector_topk_dev_mand_devfilt(vec->device_ptr(), rows, dim,
+            cudaError_t _ae = cudaMalloc(&d_ids, cand * sizeof(uint32_t));
+            if (_ae != cudaSuccess) { cleanup_all(); return std::string("vector_search: cudaMalloc d_ids failed err=") + std::to_string((int)_ae); }
+            _ae = cudaMalloc(&d_scores, cand * sizeof(float));
+            if (_ae != cudaSuccess) { cudaFree(d_ids); cleanup_all(); return std::string("vector_search: cudaMalloc d_scores failed err=") + std::to_string((int)_ae); }
+            _ae = cudaMalloc(&d_n, sizeof(unsigned));
+            if (_ae != cudaSuccess) { cudaFree(d_scores); cudaFree(d_ids); cleanup_all(); return std::string("vector_search: cudaMalloc d_n failed err=") + std::to_string((int)_ae); }
+            if (!matrix_gpu_vector_topk_dev_mand_devfilt(vec->device_ptr(), rows, dim,
                                                     (const uint32_t* const*)d_fptrs, d_fs, fM,
-                                                    d_query, k, false, d_ids, d_scores, d_n, d_mask);
-            cudaDeviceSynchronize();
+                                                    d_query, k, false, d_ids, d_scores, d_n, d_mask)) {
+                cudaFree(d_ids); cudaFree(d_scores); cudaFree(d_n); cleanup_all();
+                return "vector_search: mand_devfilt cudaMalloc/cudaMemcpy failed";
+            }
+            cudaError_t _sy = cudaDeviceSynchronize();
+            if (_sy != cudaSuccess) { cudaFree(d_ids); cudaFree(d_scores); cudaFree(d_n); cleanup_all(); return std::string("vector_search: cudaDeviceSynchronize failed err=") + std::to_string((int)_sy); }
             unsigned n = 0;
-            cudaMemcpy(&n, d_n, sizeof(unsigned), cudaMemcpyDeviceToHost);
+            cudaError_t _cpn = cudaMemcpy(&n, d_n, sizeof(unsigned), cudaMemcpyDeviceToHost);
+            if (_cpn != cudaSuccess) { cudaFree(d_ids); cudaFree(d_scores); cudaFree(d_n); cleanup_all(); return std::string("vector_search: cudaMemcpy d_n failed err=") + std::to_string((int)_cpn); }
             if (n > cand) n = (unsigned)cand;
             std::vector<uint32_t> h_ids(n);
             std::vector<float> h_scores(n);
             if (n > 0) {
-                cudaMemcpy(h_ids.data(), d_ids, (size_t)n * sizeof(uint32_t), cudaMemcpyDeviceToHost);
-                cudaMemcpy(h_scores.data(), d_scores, (size_t)n * sizeof(float), cudaMemcpyDeviceToHost);
+                cudaError_t _cpi = cudaMemcpy(h_ids.data(), d_ids, (size_t)n * sizeof(uint32_t), cudaMemcpyDeviceToHost);
+                if (_cpi != cudaSuccess) { cudaFree(d_ids); cudaFree(d_scores); cudaFree(d_n); cleanup_all(); return std::string("vector_search: cudaMemcpy d_ids failed err=") + std::to_string((int)_cpi); }
+                cudaError_t _cps = cudaMemcpy(h_scores.data(), d_scores, (size_t)n * sizeof(float), cudaMemcpyDeviceToHost);
+                if (_cps != cudaSuccess) { cudaFree(d_ids); cudaFree(d_scores); cudaFree(d_n); cleanup_all(); return std::string("vector_search: cudaMemcpy d_scores failed err=") + std::to_string((int)_cps); }
             }
             cudaFree(d_ids); cudaFree(d_scores); cudaFree(d_n);
             hits.reserve(n);
             for (unsigned i = 0; i < n; ++i) hits.emplace_back(h_scores[i], h_ids[i]);
         }
-        cudaDeviceSynchronize();
+        cudaError_t _sy2 = cudaDeviceSynchronize();
+        if (_sy2 != cudaSuccess) { cleanup_all(); return std::string("vector_search: cudaDeviceSynchronize tail failed err=") + std::to_string((int)_sy2); }
         const auto t1 = std::chrono::high_resolution_clock::now();
-        cudaFree(d_query);
+        // d_query is per-request (freed by cleanup_all); no thread_local state.
         std::sort(hits.begin(), hits.end(), [](const auto& a, const auto& b) {
             if (a.first != b.first) return a.first > b.first;   // score desc
             return a.second < b.second;                          // row asc
         });
         if ((int)hits.size() > k) hits.resize((size_t)k);
         gpu_ms_out = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        cleanup_all();
         return "";
 #else
         (void)table; (void)vec; (void)dim; (void)rows; (void)query; (void)k; (void)quant;
@@ -1871,8 +2566,9 @@ private:
                 } catch (...) {
                     // exception from leader -> fall back to solo
                 }
+            } else {
+                // timeout -> fall back to solo
             }
-            // timeout -> fall back to solo
         }
 
         if (mb_is_leader) {
@@ -2006,38 +2702,50 @@ private:
                     const size_t rows = table->rows;
                     const int fM = (int)fptrs.size();
                     int* d_mask = nullptr;
-                    if (!table->tombstones.empty()) sync_tombstone_mask_locked(*table, &d_mask);
+                    if (!table->tombstones.empty()) {
+                        if (!sync_tombstone_mask_locked(*table, &d_mask)) { MBResult e = make_err(400, "cudaMalloc failed"); for (auto& r : results) r = e; return; }
+                    }
                     uint32_t** d_fptrs = nullptr; M10Filter* d_fs = nullptr;
                     if (fM > 0) {
-                        cudaMalloc(&d_fptrs, (size_t)fM * sizeof(uint32_t*));
-                        cudaMemcpy(d_fptrs, fptrs.data(), (size_t)fM * sizeof(uint32_t*), cudaMemcpyHostToDevice);
-                        cudaMalloc(&d_fs, (size_t)fM * sizeof(M10Filter));
-                        cudaMemcpy(d_fs, fs.data(), (size_t)fM * sizeof(M10Filter), cudaMemcpyHostToDevice);
+                        cudaError_t ce = cudaMalloc(&d_fptrs, (size_t)fM * sizeof(uint32_t*));
+                        if (ce != cudaSuccess) { if (d_mask) cudaFree(d_mask); MBResult e = make_err(400, "cudaMalloc failed"); for (auto& r : results) r = e; return; }
+                        ce = cudaMemcpy(d_fptrs, fptrs.data(), (size_t)fM * sizeof(uint32_t*), cudaMemcpyHostToDevice);
+                        if (ce != cudaSuccess) { cudaFree(d_fptrs); if (d_mask) cudaFree(d_mask); MBResult e = make_err(400, "cudaMemcpy failed"); for (auto& r : results) r = e; return; }
+                        ce = cudaMalloc(&d_fs, (size_t)fM * sizeof(M10Filter));
+                        if (ce != cudaSuccess) { cudaFree(d_fptrs); if (d_mask) cudaFree(d_mask); MBResult e = make_err(400, "cudaMalloc failed"); for (auto& r : results) r = e; return; }
+                        ce = cudaMemcpy(d_fs, fs.data(), (size_t)fM * sizeof(M10Filter), cudaMemcpyHostToDevice);
+                        if (ce != cudaSuccess) { cudaFree(d_fs); cudaFree(d_fptrs); if (d_mask) cudaFree(d_mask); MBResult e = make_err(400, "cudaMemcpy failed"); for (auto& r : results) r = e; return; }
                     }
-                    for (size_t qi = 0; qi < mb_batch.size(); ++qi) {
-                        std::vector<std::pair<float, uint32_t>> hits;
-                        double gpu_ms = 0.0;
-                        std::string serr = run_one_search(*table, vec, dim, rows, qnorms[qi], k0, quant, cosine, nprobe_req,
-                                                          fptrs, fs, (const uint32_t* const*)d_fptrs, d_fs, fM, d_mask, hits, gpu_ms);
-                        if (!serr.empty()) {
-                            results[qi] = make_err(400, serr.c_str());
-                            continue;
-                        }
+                    std::vector<std::vector<std::pair<float,uint32_t>>> batched_hits;
+                    double total_gpu_ms = 0.0;
+                    int nprobe_out = 0; bool use_ivf_out = false;
+                    // qnorms already cosine-normalized; pass cosine=false to avoid double-normalize.
+                    std::string serr = run_batched_core(*table, vec, dim, rows, qnorms, k0, quant, false, nprobe_req,
+                                                        fptrs, fs, (const uint32_t* const*)d_fptrs, d_fs, fM, d_mask,
+                                                        batched_hits, total_gpu_ms, nprobe_out, use_ivf_out);
+                    if (!serr.empty()) {
+                        MBResult e = make_err(400, serr.c_str());
+                        for (auto& r : results) r = e;
+                    } else {
                         uint64_t deltas = 0;
                         for (auto& kv : table->meta) deltas += kv.second->delta_count();
-                        std::string out = "{\"ok\":true,\"ids\":[";
-                        for (size_t i = 0; i < hits.size(); ++i) { if (i) out += ','; out += std::to_string(hits[i].second); }
-                        out += "],\"scores\":[";
-                        for (size_t i = 0; i < hits.size(); ++i) { if (i) out += ','; char b[32]; std::snprintf(b, sizeof(b), "%g", hits[i].first); out += b; }
-                        out += "],\"gpu_ms\":"; { char b[32]; std::snprintf(b, sizeof(b), "%g", gpu_ms); out += b; }
-                        out += ",\"deltas\":" + std::to_string(deltas);
-                        out += ",\"cold_borrows\":" + std::to_string(eng_.stats().cold_borrows);
-                        if (use_ivf) {
-                            out += ",\"nprobe\":" + std::to_string(nprobe);
-                            out += ",\"ivf\":true";
+                        const double per_gpu_ms = mb_batch.empty() ? 0.0 : (total_gpu_ms / (double)mb_batch.size());
+                        for (size_t qi = 0; qi < mb_batch.size(); ++qi) {
+                            const auto& hits = batched_hits[qi];
+                            std::string out = "{\"ok\":true,\"ids\":[";
+                            for (size_t i = 0; i < hits.size(); ++i) { if (i) out += ','; out += std::to_string(hits[i].second); }
+                            out += "],\"scores\":[";
+                            for (size_t i = 0; i < hits.size(); ++i) { if (i) out += ','; char b[32]; std::snprintf(b, sizeof(b), "%g", hits[i].first); out += b; }
+                            out += "],\"gpu_ms\":"; { char b[32]; std::snprintf(b, sizeof(b), "%g", per_gpu_ms); out += b; }
+                            out += ",\"deltas\":" + std::to_string(deltas);
+                            out += ",\"cold_borrows\":" + std::to_string(eng_.stats().cold_borrows);
+                            if (use_ivf_out) {
+                                out += ",\"nprobe\":" + std::to_string(nprobe_out);
+                                out += ",\"ivf\":true";
+                            }
+                            out += "}";
+                            results[qi].body = out; results[qi].status = 200;
                         }
-                        out += "}";
-                        results[qi].body = out; results[qi].status = 200;
                     }
                     if (d_mask) cudaFree(d_mask);
                     if (fM > 0) { cudaFree(d_fptrs); cudaFree(d_fs); }
@@ -2205,13 +2913,19 @@ private:
         const size_t rows = table->rows;
         const int fM = (int)fptrs.size();
         int* d_mask = nullptr;
-        if (!table->tombstones.empty()) sync_tombstone_mask_locked(*table, &d_mask);
+        if (!table->tombstones.empty()) {
+            if (!sync_tombstone_mask_locked(*table, &d_mask)) return fail(400, "cudaMalloc failed");
+        }
         uint32_t** d_fptrs = nullptr; M10Filter* d_fs = nullptr;
         if (fM > 0) {
-            cudaMalloc(&d_fptrs, (size_t)fM * sizeof(uint32_t*));
-            cudaMemcpy(d_fptrs, fptrs.data(), (size_t)fM * sizeof(uint32_t*), cudaMemcpyHostToDevice);
-            cudaMalloc(&d_fs, (size_t)fM * sizeof(M10Filter));
-            cudaMemcpy(d_fs, fs.data(), (size_t)fM * sizeof(M10Filter), cudaMemcpyHostToDevice);
+            cudaError_t ce = cudaMalloc(&d_fptrs, (size_t)fM * sizeof(uint32_t*));
+            if (ce != cudaSuccess) { if (d_mask) cudaFree(d_mask); return fail(400, "cudaMalloc failed"); }
+            ce = cudaMemcpy(d_fptrs, fptrs.data(), (size_t)fM * sizeof(uint32_t*), cudaMemcpyHostToDevice);
+            if (ce != cudaSuccess) { cudaFree(d_fptrs); if (d_mask) cudaFree(d_mask); return fail(400, "cudaMemcpy failed"); }
+            ce = cudaMalloc(&d_fs, (size_t)fM * sizeof(M10Filter));
+            if (ce != cudaSuccess) { cudaFree(d_fptrs); if (d_mask) cudaFree(d_mask); return fail(400, "cudaMalloc failed"); }
+            ce = cudaMemcpy(d_fs, fs.data(), (size_t)fM * sizeof(M10Filter), cudaMemcpyHostToDevice);
+            if (ce != cudaSuccess) { cudaFree(d_fs); cudaFree(d_fptrs); if (d_mask) cudaFree(d_mask); return fail(400, "cudaMemcpy failed"); }
         }
         std::vector<std::pair<float, uint32_t>> hits;
         double gpu_ms = 0.0;
@@ -2373,40 +3087,41 @@ private:
         const size_t rows = table->rows;
         const int fM = (int)fptrs.size();
         int* d_mask = nullptr;
-        if (!table->tombstones.empty()) sync_tombstone_mask_locked(*table, &d_mask);
+        if (!table->tombstones.empty()) {
+            if (!sync_tombstone_mask_locked(*table, &d_mask)) return fail(400, "cudaMalloc failed");
+        }
         uint32_t** d_fptrs = nullptr; M10Filter* d_fs = nullptr;
         if (fM > 0) {
-            cudaMalloc(&d_fptrs, (size_t)fM * sizeof(uint32_t*));
-            cudaMemcpy(d_fptrs, fptrs.data(), (size_t)fM * sizeof(uint32_t*), cudaMemcpyHostToDevice);
-            cudaMalloc(&d_fs, (size_t)fM * sizeof(M10Filter));
-            cudaMemcpy(d_fs, fs.data(), (size_t)fM * sizeof(M10Filter), cudaMemcpyHostToDevice);
+            cudaError_t ce = cudaMalloc(&d_fptrs, (size_t)fM * sizeof(uint32_t*));
+            if (ce != cudaSuccess) { if (d_mask) cudaFree(d_mask); return fail(400, "cudaMalloc failed"); }
+            ce = cudaMemcpy(d_fptrs, fptrs.data(), (size_t)fM * sizeof(uint32_t*), cudaMemcpyHostToDevice);
+            if (ce != cudaSuccess) { cudaFree(d_fptrs); if (d_mask) cudaFree(d_mask); return fail(400, "cudaMemcpy failed"); }
+            ce = cudaMalloc(&d_fs, (size_t)fM * sizeof(M10Filter));
+            if (ce != cudaSuccess) { cudaFree(d_fptrs); if (d_mask) cudaFree(d_mask); return fail(400, "cudaMalloc failed"); }
+            ce = cudaMemcpy(d_fs, fs.data(), (size_t)fM * sizeof(M10Filter), cudaMemcpyHostToDevice);
+            if (ce != cudaSuccess) { cudaFree(d_fs); cudaFree(d_fptrs); if (d_mask) cudaFree(d_mask); return fail(400, "cudaMemcpy failed"); }
         }
-        struct OneRes { std::vector<std::pair<float,uint32_t>> hits; double gpu_ms = 0.0; };
-        std::vector<OneRes> results;
-        results.resize(queries.size());
+        std::vector<std::vector<std::pair<float,uint32_t>>> batched_hits;
         double total_gpu_ms = 0.0;
-        for (size_t qi = 0; qi < queries.size(); ++qi) {
-            double gpu_ms = 0.0;
-            std::string serr = run_one_search(*table, vec, dim, rows, queries[qi], k, quant, cosine, nprobe_req,
-                                              fptrs, fs, (const uint32_t* const*)d_fptrs, d_fs, fM, d_mask, results[qi].hits, gpu_ms);
-            if (!serr.empty()) {
-                if (d_mask) cudaFree(d_mask);
-                if (fM > 0) { cudaFree(d_fptrs); cudaFree(d_fs); }
-                return fail(400, serr.c_str());
-            }
-            results[qi].gpu_ms = gpu_ms;
-            total_gpu_ms += gpu_ms;
+        int nprobe_out = 0; bool use_ivf_out = false;
+        std::string serr = run_batched_core(*table, vec, dim, rows, queries, k, quant, cosine, nprobe_req,
+                                            fptrs, fs, (const uint32_t* const*)d_fptrs, d_fs, fM, d_mask,
+                                            batched_hits, total_gpu_ms, nprobe_out, use_ivf_out);
+        if (!serr.empty()) {
+            if (d_mask) cudaFree(d_mask);
+            if (fM > 0) { cudaFree(d_fptrs); cudaFree(d_fs); }
+            return fail(400, serr.c_str());
         }
         if (d_mask) cudaFree(d_mask);
         if (fM > 0) { cudaFree(d_fptrs); cudaFree(d_fs); }
         const uint64_t cold_borrows = eng_.stats().cold_borrows;
         std::string out = "{\"ok\":true,\"results\":[";
-        for (size_t qi = 0; qi < results.size(); ++qi) {
+        for (size_t qi = 0; qi < batched_hits.size(); ++qi) {
             if (qi) out += ',';
             out += "{\"ids\":[";
-            for (size_t i = 0; i < results[qi].hits.size(); ++i) { if (i) out += ','; out += std::to_string(results[qi].hits[i].second); }
+            for (size_t i = 0; i < batched_hits[qi].size(); ++i) { if (i) out += ','; out += std::to_string(batched_hits[qi][i].second); }
             out += "],\"scores\":[";
-            for (size_t i = 0; i < results[qi].hits.size(); ++i) { if (i) out += ','; char b[32]; std::snprintf(b, sizeof(b), "%g", results[qi].hits[i].first); out += b; }
+            for (size_t i = 0; i < batched_hits[qi].size(); ++i) { if (i) out += ','; char b[32]; std::snprintf(b, sizeof(b), "%g", batched_hits[qi][i].first); out += b; }
             out += "]}";
         }
         out += "],\"gpu_ms\":"; { char b[32]; std::snprintf(b, sizeof(b), "%g", total_gpu_ms); out += b; }
@@ -2512,6 +3227,7 @@ private:
             const uint64_t vid = vc->id();
             const VectorColumn::DType dt = vc->dtype();
             vc->migrate_to(MemorySpace::HOST);
+            if (vc->oom()) return fail(400, "cuda append failed");
             std::vector<float> floats;
             const size_t old_n = (size_t)table->rows * dim;
             if (old_n) floats.assign(vc->host_ptr(), vc->host_ptr() + old_n);
@@ -2519,6 +3235,7 @@ private:
             auto nv = std::make_unique<VectorColumn>(vid, floats.data(), (size_t)table->rows + 1, dim);
             nv->set_dtype(dt);
             nv->migrate_to(MemorySpace::DEVICE);
+            if (nv->oom()) return fail(400, "cudaMalloc failed");
             table->vecs[vname] = std::move(nv);
         }
         // META: fold deltas, append 4-byte LE value, rebuild column + Compactor.
@@ -2526,12 +3243,14 @@ private:
             TieredColumn& c = *kv.second;
             const uint64_t cid = c.id();
             if (c.tier() != MemorySpace::HOST) c.migrate_to(MemorySpace::HOST);
+            if (c.oom()) return fail(400, "cuda append failed");
             c.compact_u32_deltas();
             std::vector<unsigned char> bytes(c.host_ptr(), c.host_ptr() + c.size_bytes());
             const uint32_t val = meta_vals[kv.first];
             for (int b = 0; b < 4; ++b) bytes.push_back((unsigned char)(val >> (8 * b)));
             auto nc = std::make_unique<TieredColumn>(cid, bytes.data(), bytes.size());
             nc->migrate_to(MemorySpace::DEVICE);
+            if (nc->oom()) return fail(400, "cudaMalloc failed");
 #if defined(MATRIX_USE_CUDA)
             M12Table::MetaWal& mw = *table->meta_wal.find(kv.first)->second;
             mw.comp.reset();
@@ -2545,16 +3264,24 @@ private:
         for (auto& kv : table->dicts) {
             TieredColumn& c = kv.second->codes;
             if (c.tier() != MemorySpace::HOST) c.migrate_to(MemorySpace::HOST);
+            if (c.oom()) return fail(400, "cuda append failed");
             c.compact_u32_deltas();
             const uint32_t val = dict_vals[kv.first];
             unsigned char p[4];
             for (int b = 0; b < 4; ++b) p[b] = (unsigned char)(val >> (8 * b));
             c.append_bytes(p, sizeof(p));
             c.migrate_to(MemorySpace::DEVICE);
+            if (c.oom()) return fail(400, "cudaMalloc failed");
         }
 
         table->rows += 1;
         table->tombstones.resize((size_t)table->rows, 0);
+#if defined(MATRIX_USE_CUDA)
+        if (table->ivf_centroids_d) { cudaFree(table->ivf_centroids_d); table->ivf_centroids_d = nullptr; }
+        if (table->ivf_ids_d)       { cudaFree(table->ivf_ids_d);       table->ivf_ids_d = nullptr; }
+        if (table->ivf_off_d)       { cudaFree(table->ivf_off_d);       table->ivf_off_d = nullptr; }
+#endif
+        table->ivf_built = false; table->ivf_nlist = 0; table->ivf_dim = 0;
         persist_table_locked(*table, name);
         status = 200;
         return std::string("{\"ok\":true,\"row\":") + std::to_string(table->rows - 1) + "}";
@@ -2925,6 +3652,67 @@ private:
         ::closedir(d);
     }
 
+    // M18.5: stream one vector column to an open fd as raw FP32 (rows*dim floats),
+    // preserving on-disk format so reload is unchanged. No migrate_to: DEVICE stays on DEVICE.
+    static bool persist_vec_streaming(VectorColumn& vc, int fd) {
+        const size_t rows = vc.rows();
+        const size_t dim  = vc.dim();
+        const size_t slice_rows = 65536;
+        std::vector<float> hbuf(std::min(slice_rows, rows > 0 ? rows : (size_t)1) * dim);
+#if defined(MATRIX_USE_CUDA)
+        float* d_scratch = nullptr;
+        if (vc.tier() == MemorySpace::DEVICE && vc.dtype() != VectorColumn::DType::FP32) {
+            const size_t scratch_floats = std::min(slice_rows, rows > 0 ? rows : (size_t)1) * dim;
+            if (cudaMalloc(&d_scratch, scratch_floats * sizeof(float)) != cudaSuccess) return false;
+        }
+#endif
+        size_t done = 0;
+        bool ok = true;
+        while (done < rows) {
+            const size_t n = std::min(slice_rows, rows - done);
+            const size_t nf = n * dim;
+            const float* src_ptr = nullptr;
+#if defined(MATRIX_USE_CUDA)
+            if (vc.tier() == MemorySpace::DEVICE) {
+                if (vc.dtype() == VectorColumn::DType::FP32) {
+                    if (cudaMemcpy(hbuf.data(),
+                                   static_cast<const float*>(vc.device_ptr()) + done * dim,
+                                   nf * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) { ok = false; break; }
+                    src_ptr = hbuf.data();
+                } else {
+                    const int tpb = 256;
+                    const int blocks = (int)((nf + tpb - 1) / tpb);
+                    m18_dequant_rows_to_fp32<<<blocks, tpb>>>(
+                        static_cast<const float*>(vc.device_ptr()),
+                        static_cast<const __half*>(vc.device_fp16()),
+                        static_cast<const int8_t*>(vc.device_int8()),
+                        vc.scale(), (int)vc.dtype(), d_scratch, (int)dim, (int)n, (int)done);
+                    if (cudaGetLastError() != cudaSuccess ||
+                        cudaMemcpy(hbuf.data(), d_scratch, nf * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) { ok = false; break; }
+                    src_ptr = hbuf.data();
+                }
+            } else
+#endif
+            {
+                src_ptr = vc.host_ptr() + done * dim; // HOST tier: FP32
+            }
+            const char* p = reinterpret_cast<const char*>(src_ptr);
+            size_t bytes = nf * sizeof(float);
+            size_t off = 0;
+            while (off < bytes) {
+                ssize_t w = ::write(fd, p + off, bytes - off);
+                if (w <= 0) { ok = false; break; }
+                off += (size_t)w;
+            }
+            if (!ok) break;
+            done += n;
+        }
+#if defined(MATRIX_USE_CUDA)
+        if (d_scratch) cudaFree(d_scratch);
+#endif
+        return ok;
+    }
+
     // M15 Step-1a: snapshot one table (caller holds t.mu and tables_mu_ as needed).
     // Fold dirty deltas first, then write every column + meta.json under data_dir_/<name>/.
     bool persist_table_locked(M12Table& t, const std::string& name) {
@@ -2946,7 +3734,7 @@ private:
         }
 #endif
 
-        // meta columns: bytes -> meta_<name>.bin
+        // meta columns: bytes -> meta_<name>.bin (whole-download; bounded: u32 <= ~80MB at 10M rows)
         for (auto& kv : t.meta) {
             TieredColumn& c = *kv.second;
             const MemorySpace orig = c.tier();
@@ -2955,7 +3743,7 @@ private:
             if (orig != MemorySpace::HOST) c.migrate_to(orig);
             if (!ok) return false;
         }
-        // dict columns: code bytes -> dict_<name>.u32
+        // dict columns: code bytes -> dict_<name>.u32 (whole-download; bounded: u32 <= ~80MB at 10M rows)
         for (auto& kv : t.dicts) {
             TieredColumn& c = kv.second->codes;
             const MemorySpace orig = c.tier();
@@ -2964,15 +3752,19 @@ private:
             if (orig != MemorySpace::HOST) c.migrate_to(orig);
             if (!ok) return false;
         }
-        // vector columns: fp32 bytes -> vec_<name>.f32
+        // vector columns: fp32 bytes -> vec_<name>.f32 (streamed; no migrate_to, vecs stay on DEVICE)
         for (auto& kv : t.vecs) {
-            VectorColumn& vc = *kv.second;
-            const MemorySpace orig = vc.tier();
-            if (orig != MemorySpace::HOST) vc.migrate_to(MemorySpace::HOST);
-            const bool ok = write_atomic(root + "/vec_" + kv.first + ".f32",
-                                         vc.host_ptr(), vc.rows() * vc.dim() * sizeof(float));
-            if (orig != MemorySpace::HOST) vc.migrate_to(orig);
-            if (!ok) return false;
+            const std::string path = root + "/vec_" + kv.first + ".f32";
+            const std::string tmp  = path + ".tmp";
+            int fd = ::open(tmp.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0644);
+            if (fd < 0) return false;
+            bool ok = persist_vec_streaming(*kv.second, fd);
+            if (ok && ::fsync(fd) != 0) ok = false;
+            ::close(fd);
+            if (!ok) { ::unlink(tmp.c_str()); return false; }
+            if (::rename(tmp.c_str(), path.c_str()) != 0) { ::unlink(tmp.c_str()); return false; }
+            std::string dir = path.substr(0, path.find_last_of('/'));
+            if (!dir.empty()) { int dfd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY); if (dfd >= 0) { ::fsync(dfd); ::close(dfd); } }
         }
 
         // M15B: tombstone bitmap (written only when non-empty).
@@ -3063,18 +3855,22 @@ private:
     }
 
     // M15B: build device mask (1=alive, 0=deleted). Caller cudaFree()s *d_mask.
-    void sync_tombstone_mask_locked(M12Table& t, int** d_mask) {
+    bool sync_tombstone_mask_locked(M12Table& t, int** d_mask) {
 #if defined(MATRIX_USE_CUDA)
         *d_mask = nullptr;
-        if (t.rows == 0) return;
+        if (t.rows == 0) return true;
         std::vector<int> mask((size_t)t.rows, 1);
         for (size_t i = 0; i < t.tombstones.size() && i < (size_t)t.rows; ++i)
             if (t.tombstones[i]) mask[i] = 0;
-        cudaMalloc((void**)d_mask, (size_t)t.rows * sizeof(int));
-        cudaMemcpy(*d_mask, mask.data(), (size_t)t.rows * sizeof(int), cudaMemcpyHostToDevice);
+        cudaError_t ce = cudaMalloc((void**)d_mask, (size_t)t.rows * sizeof(int));
+        if (ce != cudaSuccess) { *d_mask = nullptr; return false; }
+        ce = cudaMemcpy(*d_mask, mask.data(), (size_t)t.rows * sizeof(int), cudaMemcpyHostToDevice);
+        if (ce != cudaSuccess) { cudaFree(*d_mask); *d_mask = nullptr; return false; }
+        return true;
 #else
         (void)t;
         *d_mask = nullptr;
+        return true;
 #endif
     }
 

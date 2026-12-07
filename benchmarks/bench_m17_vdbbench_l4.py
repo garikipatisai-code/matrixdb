@@ -60,7 +60,7 @@ def find_bin():
     if env:
         return env
     for c in DEFAULT_BIN_CANDIDATES:
-        if os.path.exists(c) and os.access(os.X_OK):
+        if os.path.exists(c) and os.access(c, os.X_OK):
             return c
     return DEFAULT_BIN_CANDIDATES[-1]
 
