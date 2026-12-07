@@ -474,3 +474,15 @@ b1c7dd7, 387853d, 52cdfd7, 3bcb057, 690da12, 004a18d, f25abde, 0d0ff2a, ed600ae,
 - Regs: tght, tvht, tm10, tm11, M15 prod — all exit 0.
 - Critics: code CLOSE (fix batch verified); security PASS-with-debt (x2).
 - Debts: EXACT malloc; AGG u32; WAL per-row; tght NOT FOUND; flakes; small-delta memory-only; /metrics 404.
+
+## §M21-P2200 — M21 Core verified
+
+- Commits: e35fe9f (Wave1) + M21 Core (this); BUILD 0 NO_SPILL (sm_61, nvcc 12.4).
+- M21: Tensor GEMM B32/64 parity FP16+INT8, mult 11-18x, batch QPS ~10874-14778 vs serial ~772-839, INT8 exact GPU.
+- qps_conc_single verified; smoke qps_batch 259.19; DELTA_REPLAY_OK; spill 0.
+- Critics: code PASS-with-debt, security PASS-with-debt (x2).
+- Debts: col_order unordered vs sorted claim (restart+append wrong-answer risk).
+- Debts: corrupt-delta serve-inflated (fail-loud TODO); bench batch no assert/sample (conc has it).
+- Debts: CPU-merge vs GPU kernel; cache call-site passing partial (GEMM direct map used).
+## §M21-P2200
+M21 0 N5000 B32/64 FP16/INT8 mult 11-18x batch ~10874-14778 vs serial ~772-839, smoke qps_batch 259.19 qps_conc_single, DELTA_REPLAY_OK, spill 0, debts: col_order unordered, corrupt-delta inflate, bench-batch assert, CPU-merge, int-length size_t.

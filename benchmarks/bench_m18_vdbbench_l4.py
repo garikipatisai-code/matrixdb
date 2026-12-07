@@ -464,6 +464,58 @@ def run_qps_batch(base, ing, queries, k, quant, nprobe, tenant_eq=None, price_lo
             "errors": len(errs), "error_sample": errs[:1]}
 
 
+def run_qps_conc_single(base, ing, queries, k, quant, nprobe, tenant_eq=None, price_lo=None,
+                        threads=32, iters=None):
+    """QPS via 32 threads of single vector_search (exercises micro-batcher)."""
+    if iters is None:
+        iters = len(queries) if queries else 1
+    if iters < 1:
+        iters = 1
+    nq = len(queries) if queries else 1
+    errs = []
+    lock = threading.Lock()
+    sample = {"q": None, "ids": None}
+
+    def worker(tid):
+        for i in range(iters):
+            q = queries[(tid * iters + i) % nq]
+            try:
+                ret = search_one(base, ing["table"], q, k, quant, nprobe,
+                                 tenant_eq=tenant_eq, price_lo=price_lo)
+                ids = ret[0] if isinstance(ret, (tuple, list)) else ret
+                with lock:
+                    if sample["ids"] is None:
+                        sample["q"] = q
+                        sample["ids"] = ids
+            except Exception as e:
+                with lock:
+                    errs.append(str(e))
+
+    t0 = time.perf_counter()
+    ts = [threading.Thread(target=worker, args=(t,)) for t in range(threads)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
+    wall = time.perf_counter() - t0
+    total = threads * iters
+    errors = len(errs)
+    ok = total - errors
+    qps = (ok / wall) if wall > 0 else None
+    assert errors == 0, errs[:1]
+    # validate one sample ids vs a fresh single search
+    if sample["ids"] is not None:
+        ref = search_one(base, ing["table"], sample["q"], k, quant, nprobe,
+                         tenant_eq=tenant_eq, price_lo=price_lo)
+        ref_ids = ref[0] if isinstance(ref, (tuple, list)) else ref
+        assert sample["ids"] == ref_ids, (sample["ids"], ref_ids)
+    return {"threads": threads, "iters": iters, "total_queries": total,
+            "ok_queries": ok, "wall_s": round(wall, 4),
+            "qps_conc_single": round(qps, 4) if qps is not None else None,
+            "errors": errors, "error_sample": errs[:1],
+            "sample_ids": sample["ids"]}
+
+
 def recall_lists(got_list, gt_lists, k):
     rs = []
     for got, ref in zip(got_list, gt_lists):
@@ -496,12 +548,17 @@ def run_group(ing, queries, gt, quant, nprobe, tenant_eq, price_lo, truth_label,
     rec100 = recall_lists([g[:100] for g in got100], gt, 100)
     burst = run_qps_batch(base_G, ing, queries, 100, quant, nprobe, tenant_eq=tenant_eq,
                           price_lo=price_lo, threads=qps_threads_G, repeats=1, batch_size=batch_size_G)
+    conc = run_qps_conc_single(base_G, ing, queries, 100, quant, nprobe, tenant_eq=tenant_eq,
+                               price_lo=price_lo, threads=32)
+    burst["qps_conc_single"] = conc.get("qps_conc_single")
+    log("VDB_QPS_CONC_SINGLE=%s" % conc.get("qps_conc_single"))
     # also provide serial-implied qps for convenience
     p50 = serial.get("p50_ms")
     serial_qps_implied = (1000.0 / p50) if p50 and p50 > 0 else None
     vram_peak = nvidia_smi_mb()
     return {"serial": serial, "serial_qps_implied": round(serial_qps_implied, 4) if serial_qps_implied else None,
-            "recall10": rec10, "recall100": rec100, "qps_burst": burst, "vram_peak_mb": vram_peak,
+            "recall10": rec10, "recall100": rec100, "qps_burst": burst, "qps_conc_single": conc,
+            "vram_peak_mb": vram_peak,
             "nprobe": nprobe, "truth": truth_label, "source": source, "case_name": case_name}
 
 

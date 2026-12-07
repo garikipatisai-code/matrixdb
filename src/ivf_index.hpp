@@ -24,6 +24,33 @@ struct GpuScratchPool {
 
 struct M12Table;
 
+#include <unordered_map>
+#include <mutex>
+
+struct ClusterCache {
+    void* fp16 = nullptr;
+    void* int8 = nullptr;
+    void* scales = nullptr;
+    void release() {
+        if (fp16) { cudaFree(fp16); fp16 = nullptr; }
+        if (int8) { cudaFree(int8); int8 = nullptr; }
+        if (scales) { cudaFree(scales); scales = nullptr; }
+    }
+};
+
+static std::unordered_map<M12Table*, ClusterCache> g_cluster_cache;
+static std::mutex g_cluster_cache_mu;
+
+inline void release_cluster_cache(M12Table* t) {
+    if (!t) return;
+    std::lock_guard<std::mutex> _lg(g_cluster_cache_mu);
+    auto it = g_cluster_cache.find(t);
+    if (it != g_cluster_cache.end()) {
+        it->second.release();
+        g_cluster_cache.erase(it);
+    }
+}
+
 // ---- M18 IVF (k-means + inverted lists) ----
 __global__ void ivf_argmin_kernel(const float* scores, const float* xnrm, const float* cnrm,
                                   int S, int N, uint32_t* assign) {
@@ -124,12 +151,33 @@ __global__ void m18_dequant_rows_to_fp32(const float* src_fp32, const __half* sr
     }
 }
 
+__global__ void ivf_gather_fp16(const __half* src, const uint32_t* ids, __half* dst, int rows, int D) {
+    int pos = blockIdx.x * blockDim.x + threadIdx.x;
+    if (pos >= rows) return;
+    uint32_t row = ids[pos];
+    const __half* s = src + (size_t)row * D;
+    __half* d = dst + (size_t)pos * D;
+    for (int i = 0; i < D; ++i) d[i] = s[i];
+}
+
+__global__ void ivf_gather_int8(const int8_t* src, const float* scales_src, const uint32_t* ids,
+                                int8_t* dst, float* scales_dst, int rows, int D) {
+    int pos = blockIdx.x * blockDim.x + threadIdx.x;
+    if (pos >= rows) return;
+    uint32_t row = ids[pos];
+    const int8_t* s = src + (size_t)row * D;
+    int8_t* d = dst + (size_t)pos * D;
+    for (int i = 0; i < D; ++i) d[i] = s[i];
+    scales_dst[pos] = scales_src ? scales_src[row] : 1.0f;
+}
+
 bool m18_build_ivf(M12Table& t, int nlist, std::string& err, cublasHandle_t handle, std::mutex* cublas_mu) {
     // free existing IVF bufs first
     if (t.ivf_centroids_d) { cudaFree(t.ivf_centroids_d); t.ivf_centroids_d = nullptr; }
     if (t.ivf_ids_d)       { cudaFree(t.ivf_ids_d);       t.ivf_ids_d = nullptr; }
     if (t.ivf_off_d)       { cudaFree(t.ivf_off_d);       t.ivf_off_d = nullptr; }
     t.ivf_built = false;
+    release_cluster_cache(&t);
     t.ivf_nlist = 0;
     t.ivf_dim = 0;
     if (!handle) { err = "m18_build_ivf: cublas handle null"; return false; }
@@ -360,6 +408,52 @@ bool m18_build_ivf(M12Table& t, int nlist, std::string& err, cublasHandle_t hand
     M18_CKCUDA(cudaMalloc(&off_d, ((size_t)N + 1) * sizeof(uint32_t)));
     M18_CKCUDA(cudaMemcpy(ids_d, h_ids.data(), (size_t)rows * sizeof(uint32_t), cudaMemcpyHostToDevice));
     M18_CKCUDA(cudaMemcpy(off_d, h_off.data(), ((size_t)N + 1) * sizeof(uint32_t), cudaMemcpyHostToDevice));
+
+    // A1a: cluster-ordered vector cache (optional, VRAM permitting); fallback nullptr.
+    {
+        size_t vec_bytes = 0;
+        if (dt == VectorColumn::DType::FP16) {
+            vec_bytes = (size_t)rows * (size_t)D * 2;
+        } else if (dt == VectorColumn::DType::INT8) {
+            vec_bytes = (size_t)rows * (size_t)D * 1 + (size_t)rows * sizeof(float);
+        }
+        ClusterCache cc{};
+        if (vec_bytes > 0) {
+            size_t free_b = 0, total_b = 0;
+            cudaMemGetInfo(&free_b, &total_b);
+            const size_t threshold = vec_bytes + (512ULL * 1024 * 1024);
+            if (free_b >= threshold) {
+                cudaError_t e = cudaSuccess;
+                if (dt == VectorColumn::DType::FP16) {
+                    e = cudaMalloc(&cc.fp16, (size_t)rows * (size_t)D * sizeof(__half));
+                    if (e == cudaSuccess) {
+                        int tpb = 256;
+                        int blocks = (rows + tpb - 1) / tpb;
+                        ivf_gather_fp16<<<blocks, tpb>>>(src_fp16, ids_d, static_cast<__half*>(cc.fp16), rows, D);
+                        e = cudaGetLastError();
+                        if (e == cudaSuccess) e = cudaDeviceSynchronize();
+                    }
+                } else {
+                    e = cudaMalloc(&cc.int8, (size_t)rows * (size_t)D * sizeof(int8_t));
+                    if (e == cudaSuccess) e = cudaMalloc(&cc.scales, (size_t)rows * sizeof(float));
+                    if (e == cudaSuccess) {
+                        int tpb = 256;
+                        int blocks = (rows + tpb - 1) / tpb;
+                        ivf_gather_int8<<<blocks, tpb>>>(src_i8, src_sc, ids_d,
+                                                          static_cast<int8_t*>(cc.int8), static_cast<float*>(cc.scales), rows, D);
+                        e = cudaGetLastError();
+                        if (e == cudaSuccess) e = cudaDeviceSynchronize();
+                    }
+                }
+                if (e != cudaSuccess) {
+                    cc.release();
+                    cc = ClusterCache{};
+                }
+            }
+        }
+        std::lock_guard<std::mutex> _lg(g_cluster_cache_mu);
+        g_cluster_cache[&t] = cc;
+    }
 
     // commit to table
     t.ivf_centroids_d = cent_d; cent_d = nullptr;
