@@ -1451,7 +1451,7 @@ private:
         uint64_t total = 0;
 
         // Legacy full-rebuild append: row_offset>0, no total_rows (verify_m18_chunk.py path).
-        // Atomic by construction: replacements built off to the side, swapped only on full success.
+        // M18.5b: D2H-free append path (grow-as-needed + append_device_chunk), no HOST materialization.
         if (row_offset > 0 && !has_total_rows) {
             if (!table->load_has_total_rows && table->rows == 0) return fail(400, "bad row_offset");
             if (table->load_has_total_rows) return fail(400, "total_rows required for appends");
@@ -1505,49 +1505,65 @@ private:
                     if (!col->grow_device_bytes(need_bytes)) return fail(400, "cuda reserve failed");
                 }
             }
-            std::unordered_map<std::string, std::unique_ptr<VectorColumn>> new_vecs;
+            // Record entry state for rollback safety net (mirrors has_total_rows streaming path).
+            struct _LEntryState { std::string kind; std::string name; size_t rows_or_bytes = 0; };
+            std::vector<_LEntryState> _lentry;
+            _lentry.reserve(infos.size());
             for (const auto& cii : infos) {
-                if (cii.kind != "vec") continue;
-                VectorColumn* old = table->vecs.find(cii.name)->second.get();
-                old->migrate_to(MemorySpace::HOST);
-                if (old->oom()) return fail(400, "cuda append failed");
-                const float* oldp = old->host_ptr();
-                const size_t oldn = old->rows() * old->dim();
-                const size_t addn = (size_t)chunk_rows * cii.dim;
-                const float* cdata = reinterpret_cast<const float*>(raw + cii.off);
-                std::vector<float> buf;
-                buf.reserve(oldn + addn);
-                if (oldp && oldn) buf.insert(buf.end(), oldp, oldp + oldn);
-                if (cii.metric == "cosine") {
-                    for (size_t r = 0; r < (size_t)chunk_rows; ++r) {
-                        const float* srow = cdata + r * cii.dim;
-                        double nrm = 0.0;
-                        for (size_t d = 0; d < cii.dim; ++d) nrm += (double)srow[d] * srow[d];
-                        nrm = std::sqrt(nrm);
-                        if (nrm > 0.0) { for (size_t d = 0; d < cii.dim; ++d) buf.push_back((float)(srow[d] / nrm)); }
-                        else { for (size_t d = 0; d < cii.dim; ++d) buf.push_back(srow[d]); }
-                    }
+                if (cii.kind == "vec") {
+                    auto itv = table->vecs.find(cii.name);
+                    if (itv == table->vecs.end()) return fail(400, "column mismatch");
+                    _lentry.push_back({"vec", cii.name, itv->second->rows()});
+                } else if (cii.kind == "dict") {
+                    auto it = table->dicts.find(cii.name);
+                    if (it == table->dicts.end()) return fail(400, "column mismatch");
+                    _lentry.push_back({"dict", cii.name, it->second->codes.size_bytes()});
                 } else {
-                    buf.insert(buf.end(), cdata, cdata + addn);
+                    auto it = table->meta.find(cii.name);
+                    if (it == table->meta.end()) return fail(400, "column mismatch");
+                    _lentry.push_back({"meta", cii.name, it->second->size_bytes()});
                 }
-                auto nv = std::make_unique<VectorColumn>(old->id(), buf.data(), (size_t)total2, cii.dim);
-                nv->set_dtype(old->dtype());
-                nv->migrate_to(MemorySpace::DEVICE);
-                if (nv->oom()) return fail(400, "cudaMalloc failed");
-                new_vecs[cii.name] = std::move(nv);
             }
+            auto rollback_legacy = [&]() {
+                for (const auto& e : _lentry) {
+                    if (e.kind == "vec") {
+                        auto itv = table->vecs.find(e.name);
+                        if (itv != table->vecs.end() && itv->second) itv->second->truncate_rows(e.rows_or_bytes);
+                    } else if (e.kind == "dict") {
+                        auto it = table->dicts.find(e.name);
+                        if (it != table->dicts.end() && it->second) it->second->codes.truncate_bytes(e.rows_or_bytes);
+                    } else {
+                        auto it = table->meta.find(e.name);
+                        if (it != table->meta.end() && it->second) it->second->truncate_bytes(e.rows_or_bytes);
+                    }
+                }
+            };
             for (const auto& cii : infos) {
                 const unsigned char* pp = raw + cii.off;
-                if (cii.kind == "dict") {
-                    auto& dc = table->dicts.find(cii.name)->second->codes;
-                    if (!dc.append_device_bytes(pp, (size_t)cii.byts)) return fail(400, "cuda append failed");
-                } else if (cii.kind != "vec") {
+                if (cii.kind == "vec") {
+                    auto itv = table->vecs.find(cii.name);
+                    if (itv == table->vecs.end()) { rollback_legacy(); return fail(400, "column mismatch"); }
+                    const float* cdata = reinterpret_cast<const float*>(pp);
+                    if (!itv->second->append_device_chunk(cdata, (size_t)chunk_rows, cii.metric == "cosine")) {
+                        rollback_legacy();
+                        return fail(400, "cuda append failed");
+                    }
+                } else if (cii.kind == "dict") {
+                    auto it = table->dicts.find(cii.name);
+                    if (it == table->dicts.end()) { rollback_legacy(); return fail(400, "column mismatch"); }
+                    if (!it->second->codes.append_device_bytes(pp, (size_t)cii.byts)) {
+                        rollback_legacy();
+                        return fail(400, "cuda append failed");
+                    }
+                } else {
                     auto itm = table->meta.find(cii.name);
-                    if (itm == table->meta.end()) return fail(400, "column mismatch");
-                    if (!itm->second->append_device_bytes(pp, (size_t)cii.byts)) return fail(400, "cuda append failed");
+                    if (itm == table->meta.end()) { rollback_legacy(); return fail(400, "column mismatch"); }
+                    if (!itm->second->append_device_bytes(pp, (size_t)cii.byts)) {
+                        rollback_legacy();
+                        return fail(400, "cuda append failed");
+                    }
                 }
             }
-            for (auto& kv : new_vecs) table->vecs[kv.first] = std::move(kv.second);
             table->rows = total2;
             #if defined(MATRIX_USE_CUDA)
             if (table->ivf_centroids_d) { cudaFree(table->ivf_centroids_d); table->ivf_centroids_d = nullptr; }

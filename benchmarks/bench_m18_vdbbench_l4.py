@@ -249,7 +249,7 @@ def official_prepare(size, k_need=100, label_pct=None, int_rate=None, with_label
 
 def ingest_single(base, prefix, mgr_or_vecs, dtype, chunk_rows=CHUNK_ROWS, tenant_of=None, is_synthetic=False):
     """Stream train batches (or synthetic vecs) into ONE table.
-    First chunk: load_raw. Subsequent: load_chunk append with row_offset=running.
+    All chunks (incl off==0) POST /tables/{t}/load_chunk with append/row_offset/total_rows/finalize.
     Returns {"table","total","load_s","cold_borrows","ids_all" (original ids in order)}.
     No memmap (server returns global ids — no merge needed).
     """
@@ -267,12 +267,10 @@ def ingest_single(base, prefix, mgr_or_vecs, dtype, chunk_rows=CHUNK_ROWS, tenan
         price = ids_chunk.astype(np.uint32)
         tenant = tenant_of(ids_chunk) if tenant_of is not None else (ids_chunk % 2).astype(np.uint32)
         acl = np.zeros((n,), dtype=np.uint32)
-        extra = {"append": True, "row_offset": int(off)} if off != 0 else None
+        finalize = bool(off + n >= size)
+        extra = {"append": True, "row_offset": int(off), "total_rows": int(size), "finalize": finalize}
         env = envelope(V, price, tenant, acl, dtype=dtype, dim=DIM, extra=extra)
-        if off == 0:
-            url = base + "/tables/%s/load_raw" % table
-        else:
-            url = base + "/tables/%s/load_chunk" % table
+        url = base + "/tables/%s/load_chunk" % table
         t0 = time.perf_counter()
         st, j = http_raw("POST", url, env, timeout=1200)
         dt = time.perf_counter() - t0
@@ -282,7 +280,7 @@ def ingest_single(base, prefix, mgr_or_vecs, dtype, chunk_rows=CHUNK_ROWS, tenan
         borrows.append(j.get("cold_borrows"))
         ids_all.extend([int(x) for x in ids_chunk.tolist()])
         off += n
-        log("VDB_CHUNK table=%s off=%d n=%d load_s=%.3f endpoint=%s" % (table, off - n, n, dt, "load_raw" if off == n else "load_chunk"))
+        log("VDB_CHUNK table=%s off=%d n=%d load_s=%.3f endpoint=load_chunk total_rows=%d finalize=%s" % (table, off - n, n, dt, int(size), str(finalize).lower()))
 
     if is_synthetic:
         vecs = mgr_or_vecs
@@ -814,7 +812,7 @@ def main():
            "results": results,
            "notes": ["Measured values only; no fabrication.",
                      "Official source: vectordb-bench S3 assets.zilliz.com/benchmark (cohere_medium_1m / cohere_large_10m), test.parquet + official neighbors gt.",
-                     "Single-table chunked ingest (load_raw first chunk, load_chunk append row_offset=running); no shard merge.",
+                     "Single-table chunked ingest (load_chunk row_offset=running with total_rows+finalize); no shard merge.",
                      "IVF: build_ivf after ingest (nlist default 256 smoke / 1024 1M / 4096 10M; --nlist 0 skip). nprobe passed per search; per-nprobe results recorded.",
                      "QPS: search_batch B=32 (threads=8) + serial p50/p99 concurrency=1; both qps_batch and qps_serial_implied reported.",
                      "C_1p: label_1p tenant filter (official LabelFilter(0.01) gt); C_99sel: price>=size*0.01 (official IntFilter(0.01) head gt, 99% pass). No 99% label exists in official package (max label_50p) — disclosed.",
