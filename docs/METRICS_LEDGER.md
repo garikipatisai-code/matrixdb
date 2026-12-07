@@ -444,3 +444,23 @@ b1c7dd7, 387853d, 52cdfd7, 3bcb057, 690da12, 004a18d, f25abde, 0d0ff2a, ed600ae,
 2. venv ensurepip error but run continued.
 3. Official S3 gt; single-table chunked; label exact nprobe0 vs 99pass IVF64.
 4. JSON merge (no_existing write new).
+
+## M18.7 — L4 verified 1M/10M (grid fix 5-12x QPS, INT8 n96, 7/7 OK) (L4 23034 MiB sm_89, 2026-12-07) — VERIFIED
+- **Commit:** 1d22e26 (prior). **Runtime:** stays allocated (no unassign).
+- **Config:** batch128/t4, 7/7 OK. Official S3 gt; single-table chunked; JSON merged 7/7.
+- **Fix:** grid helper `g=(1024+B-1)/B` 8..64 (B=1→64 cand6400 16x smaller, B=128→8 cand800 800KB vs 105MB 131x); bulk D2H (2 calls); partial_sort.
+
+| Case | Quant | Rows | Load (s) | Build (s) | p50 (ms) | p99 (ms) | QPS | R@10 | R@100 | VRAM (MB) | cold |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| A | fp16 n64 | 1,000,000 | 28.83224 | 1.30989 | 5.146 | 5.598 | 1004.2895 | 0.9773 | 0.95937 | 1764 | 4x0 |
+| A | int8 n96 | 1,000,000 | 28.17054 | 1.69478 | 6.396 | 7.067 | 760.4897 | 0.9587 | 0.95085 | 1036 | — |
+| B | int8 n96 | 10,000,000 | 274.05757 | 16.70667 | 10.619 | 12.78 | 330.587 | 0.9515 | 0.94508 | 7816 | 40x0 |
+| C_1M label_1p | int8 n0 | 1,000,000 | 27.71 | 1.69502 | 3.669 | 4.134 | 493.4996 | 0.9584 | 0.97113 | 1038 | — |
+| C_1M 99pass | int8 n96 | 1,000,000 | — | — | 6.601 | 7.288 | 734.0415 | 0.9588 | 0.95109 | — | — |
+| C_10M label_1p | int8 n0 | 10,000,000 | 277.38463 | 16.75168 | 6.657 | 7.426 | 187.0391 | 0.9492 | 0.96476 | 7818 | — |
+| C_10M 99pass | int8 n96 | 10,000,000 | — | — | 11.33 | 13.662 | 316.4649 | 0.9508 | 0.94515 | — | — |
+
+**Caveats:**
+1. Grid helper `g=(1024+B-1)/B` 8..64 (B=1→64 cand6400 16x smaller, B=128→8 cand800 800KB vs 105MB 131x); bulk D2H (2 calls); partial_sort.
+2. INT8 n96 lifts R@100 ≥0.95 except B 0.94508 / C_10M 99pass 0.94515 (disclosed, +0.012 vs M18.6).
+3. Official S3 gt; single-table chunked; JSON merged 7/7. Runtime stays allocated (no unassign).
