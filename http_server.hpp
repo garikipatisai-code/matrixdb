@@ -2185,8 +2185,7 @@ private:
                 return std::string("batched_core: cudaMemcpy d_probe_all failed err=") + std::to_string((int)_ep2);
             }
 
-            const int grid0 = (int)(((size_t)rows + 127) / 128);
-            int g = grid0 < 1024 ? grid0 : 1024; if (g < 1) g = 1;
+            const int g = m18_clist_grid((size_t)rows, B);
             const size_t cand = (size_t)g * (size_t)k;
             std::vector<VectorTopKHit> out((size_t)B * cand);
             std::vector<int> out_n((size_t)B, 0);
@@ -2226,11 +2225,12 @@ private:
                     if (h.row_id == 0xFFFFFFFFu) continue;
                     hv.emplace_back(h.score, h.row_id);
                 }
-                std::sort(hv.begin(), hv.end(), [](const auto& a, const auto& b) {
+                const size_t keep = std::min(hv.size(), (size_t)k);
+                std::partial_sort(hv.begin(), hv.begin() + keep, hv.end(), [](const auto& a, const auto& b) {
                     if (a.first != b.first) return a.first > b.first;
                     return a.second < b.second;
                 });
-                if ((int)hv.size() > k) hv.resize((size_t)k);
+                hv.resize(keep);
             }
             const auto t1 = std::chrono::high_resolution_clock::now();
             total_gpu_ms_out = std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -2543,11 +2543,12 @@ private:
         if (_sy2 != cudaSuccess) { cleanup_all(); return std::string("vector_search: cudaDeviceSynchronize tail failed err=") + std::to_string((int)_sy2); }
         const auto t1 = std::chrono::high_resolution_clock::now();
         // d_query is per-request (freed by cleanup_all); no thread_local state.
-        std::sort(hits.begin(), hits.end(), [](const auto& a, const auto& b) {
+        const size_t keep = std::min(hits.size(), (size_t)k);
+        std::partial_sort(hits.begin(), hits.begin() + keep, hits.end(), [](const auto& a, const auto& b) {
             if (a.first != b.first) return a.first > b.first;   // score desc
             return a.second < b.second;                          // row asc
         });
-        if ((int)hits.size() > k) hits.resize((size_t)k);
+        hits.resize(keep);
         gpu_ms_out = std::chrono::duration<double, std::milli>(t1 - t0).count();
         cleanup_all();
         return "";

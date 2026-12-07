@@ -2462,6 +2462,8 @@ __global__ void matrix_vector_topk_kernel_int8_fused_clist(
     }
 }
 
+__host__ inline int m18_clist_grid(size_t N,int B){if(B<1)B=1;int g_max=(N+127)/128; if(g_max<1)g_max=1;int g=(1024+B-1)/B;if(g<8)g=8;if(g>64)g=64;if(g>g_max)g=g_max;return g;}
+
 __host__ inline bool matrix_gpu_vector_topk_dev_fp16_clist(const __half* d_vecs, const float* d_query, const int* d_mask_or_null, const uint32_t* const* d_fcols, const M10Filter* d_fs, int fM, size_t N, size_t D, int K, VectorTopKHit* out, int* out_n, uint32_t* d_out_ids_pre=nullptr, float* d_out_scores_pre=nullptr, unsigned* d_out_n_pre=nullptr, bool download=true, size_t cap_out=0, const uint32_t* d_probe_clusters=nullptr, int nprobe=0, const uint32_t* d_ivf_off=nullptr, const uint32_t* d_ivf_ids=nullptr) {
     if (N <= 0 || D <= 0 || K <= 0) { if (out_n) *out_n = 0; return true; }
     if (K > 128) K = 128;
@@ -2469,7 +2471,7 @@ __host__ inline bool matrix_gpu_vector_topk_dev_fp16_clist(const __half* d_vecs,
     if (fM < 0) fM = 0;
     if (!d_probe_clusters || !d_ivf_off || !d_ivf_ids || nprobe <= 0) { if (out_n) *out_n = 0; return true; }
 
-    const int grid0 = (int)(((size_t)N + 127) / 128); int g = grid0 < 1024 ? grid0 : 1024; if (g < 1) g = 1;
+    const int g = m18_clist_grid(N, 1);
     const size_t cand = (size_t)g * (size_t)K;
     const bool use_pre = (d_out_ids_pre && d_out_scores_pre && d_out_n_pre);
     uint32_t* d_ids = nullptr; float* d_scores = nullptr; unsigned int* d_n = nullptr;
@@ -2531,7 +2533,7 @@ __host__ inline bool matrix_gpu_vector_topk_dev_int8_clist(const int8_t* d_vecs,
     if (fM < 0) fM = 0;
     if (!d_probe_clusters || !d_ivf_off || !d_ivf_ids || nprobe <= 0) { if (out_n) *out_n = 0; return true; }
 
-    const int grid0 = (int)(((size_t)N + 127) / 128); int g = grid0 < 1024 ? grid0 : 1024; if (g < 1) g = 1;
+    const int g = m18_clist_grid(N, 1);
     const size_t cand = (size_t)g * (size_t)K;
     const bool use_pre = (d_out_ids_pre && d_out_scores_pre && d_out_n_pre);
     uint32_t* d_ids = nullptr; float* d_scores = nullptr; unsigned int* d_n = nullptr;
@@ -3455,7 +3457,7 @@ __host__ inline bool matrix_gpu_vector_topk_dev_fp16_clist_batched(
     if (fM < 0) fM = 0;
     if (!d_probe_all || !d_ivf_off || !d_ivf_ids || nprobe <= 0 || nprobe_pad <= 0) return true;
 
-    const int grid0 = (int)(((size_t)N + 127) / 128); int g = grid0 < 1024 ? grid0 : 1024; if (g < 1) g = 1;
+    const int g = m18_clist_grid(N, B);
     const size_t cand = (size_t)g * (size_t)K;
     const bool use_pre = (d_out_ids_pre && d_out_scores_pre && d_out_n_pre);
     uint32_t* d_ids = nullptr; float* d_scores = nullptr; unsigned int* d_n = nullptr;
@@ -3488,26 +3490,27 @@ __host__ inline bool matrix_gpu_vector_topk_dev_fp16_clist_batched(
             if (!use_pre) { cudaFree(d_n); cudaFree(d_scores); cudaFree(d_ids); }
             return false;
         }
+        std::vector<uint32_t> h_ids((size_t)B * cand);
+        std::vector<float> h_scores((size_t)B * cand);
+        if (cudaMemcpy(h_ids.data(), d_ids, (size_t)B * cand * sizeof(uint32_t), cudaMemcpyDeviceToHost) != cudaSuccess) {
+            if (!use_pre) { cudaFree(d_n); cudaFree(d_scores); cudaFree(d_ids); }
+            return false;
+        }
+        if (cudaMemcpy(h_scores.data(), d_scores, (size_t)B * cand * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
+            if (!use_pre) { cudaFree(d_n); cudaFree(d_scores); cudaFree(d_ids); }
+            return false;
+        }
         for (int q = 0; q < B; ++q) {
             unsigned int c = hn[(size_t)q];
             if (c > (unsigned)cand) c = (unsigned)cand;
             const size_t out_stride = (cap_out > 0) ? (size_t)cap_out : cand;
             if (c > (unsigned int)out_stride) c = (unsigned int)out_stride;
-            std::vector<uint32_t> h_ids(c); std::vector<float> h_scores(c);
-            if (c > 0) {
-                if (cudaMemcpy(h_ids.data(), d_ids + (size_t)q * cand, c * sizeof(uint32_t), cudaMemcpyDeviceToHost) != cudaSuccess) {
-                    if (!use_pre) { cudaFree(d_n); cudaFree(d_scores); cudaFree(d_ids); }
-                    return false;
-                }
-                if (cudaMemcpy(h_scores.data(), d_scores + (size_t)q * cand, c * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
-                    if (!use_pre) { cudaFree(d_n); cudaFree(d_scores); cudaFree(d_ids); }
-                    return false;
-                }
-            }
             if (out) {
+                const uint32_t* src_ids = h_ids.data() + (size_t)q * cand;
+                const float* src_scores = h_scores.data() + (size_t)q * cand;
                 for (unsigned int i = 0; i < c; ++i) {
-                    out[(size_t)q * out_stride + (size_t)i].row_id = h_ids[i];
-                    out[(size_t)q * out_stride + (size_t)i].score = h_scores[i];
+                    out[(size_t)q * out_stride + (size_t)i].row_id = src_ids[i];
+                    out[(size_t)q * out_stride + (size_t)i].score = src_scores[i];
                 }
                 for (size_t i = c; i < out_stride; ++i) {
                     out[(size_t)q * out_stride + i].row_id = 0xFFFFFFFFu;
@@ -3539,7 +3542,7 @@ __host__ inline bool matrix_gpu_vector_topk_dev_int8_clist_batched(
     if (fM < 0) fM = 0;
     if (!d_probe_all || !d_ivf_off || !d_ivf_ids || nprobe <= 0 || nprobe_pad <= 0) return true;
 
-    const int grid0 = (int)(((size_t)N + 127) / 128); int g = grid0 < 1024 ? grid0 : 1024; if (g < 1) g = 1;
+    const int g = m18_clist_grid(N, B);
     const size_t cand = (size_t)g * (size_t)K;
     const bool use_pre = (d_out_ids_pre && d_out_scores_pre && d_out_n_pre);
     uint32_t* d_ids = nullptr; float* d_scores = nullptr; unsigned int* d_n = nullptr;
@@ -3572,26 +3575,27 @@ __host__ inline bool matrix_gpu_vector_topk_dev_int8_clist_batched(
             if (!use_pre) { cudaFree(d_n); cudaFree(d_scores); cudaFree(d_ids); }
             return false;
         }
+        std::vector<uint32_t> h_ids((size_t)B * cand);
+        std::vector<float> h_scores((size_t)B * cand);
+        if (cudaMemcpy(h_ids.data(), d_ids, (size_t)B * cand * sizeof(uint32_t), cudaMemcpyDeviceToHost) != cudaSuccess) {
+            if (!use_pre) { cudaFree(d_n); cudaFree(d_scores); cudaFree(d_ids); }
+            return false;
+        }
+        if (cudaMemcpy(h_scores.data(), d_scores, (size_t)B * cand * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
+            if (!use_pre) { cudaFree(d_n); cudaFree(d_scores); cudaFree(d_ids); }
+            return false;
+        }
         for (int q = 0; q < B; ++q) {
             unsigned int c = hn[(size_t)q];
             if (c > (unsigned)cand) c = (unsigned)cand;
             const size_t out_stride = (cap_out > 0) ? (size_t)cap_out : cand;
             if (c > (unsigned int)out_stride) c = (unsigned int)out_stride;
-            std::vector<uint32_t> h_ids(c); std::vector<float> h_scores(c);
-            if (c > 0) {
-                if (cudaMemcpy(h_ids.data(), d_ids + (size_t)q * cand, c * sizeof(uint32_t), cudaMemcpyDeviceToHost) != cudaSuccess) {
-                    if (!use_pre) { cudaFree(d_n); cudaFree(d_scores); cudaFree(d_ids); }
-                    return false;
-                }
-                if (cudaMemcpy(h_scores.data(), d_scores + (size_t)q * cand, c * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
-                    if (!use_pre) { cudaFree(d_n); cudaFree(d_scores); cudaFree(d_ids); }
-                    return false;
-                }
-            }
             if (out) {
+                const uint32_t* src_ids = h_ids.data() + (size_t)q * cand;
+                const float* src_scores = h_scores.data() + (size_t)q * cand;
                 for (unsigned int i = 0; i < c; ++i) {
-                    out[(size_t)q * out_stride + (size_t)i].row_id = h_ids[i];
-                    out[(size_t)q * out_stride + (size_t)i].score = h_scores[i];
+                    out[(size_t)q * out_stride + (size_t)i].row_id = src_ids[i];
+                    out[(size_t)q * out_stride + (size_t)i].score = src_scores[i];
                 }
                 for (size_t i = c; i < out_stride; ++i) {
                     out[(size_t)q * out_stride + i].row_id = 0xFFFFFFFFu;

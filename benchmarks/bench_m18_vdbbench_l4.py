@@ -531,6 +531,18 @@ def parse_nprobes(s):
     return out or [32, 64]
 
 
+def nprobes_for_quant(quant, mode, explicit_nprobes=None):
+    """Resolve nprobe list per quant. Explicit --nprobe overrides all.
+    Full defaults: fp16=[32,64], int8=[64,96]. Smoke: [16,32]."""
+    if explicit_nprobes is not None:
+        return list(explicit_nprobes)
+    if mode == "smoke":
+        return [16, 32]
+    if str(quant).lower() == "fp16":
+        return [32, 64]
+    return [64, 96]  # int8 full default
+
+
 def default_nlist(rows, mode):
     if mode == "smoke":
         return 64
@@ -549,7 +561,7 @@ def main():
     ap.add_argument("--quant", default="fp16,int8")
     ap.add_argument("--chunk-rows", type=int, default=CHUNK_ROWS)
     ap.add_argument("--nlist", type=int, default=None, help="IVF nlist; 0=skip IVF exact-only. Default: 64 smoke / 1024 1M / 4096 10M")
-    ap.add_argument("--nprobe", default=None, help="comma-separated nprobe list (default: full 32,64; smoke 16,32)")
+    ap.add_argument("--nprobe", default=None, help="comma-separated nprobe list override (default: smoke 16,32; full fp16 32,64 / int8 64,96)")
     ap.add_argument("--batch-size", type=int, default=128, help="search_batch batch size (default 128)")
     ap.add_argument("--threads", type=int, default=4, help="QPS burst threads (default 4)")
     ap.add_argument("--cache-dir", default="/tmp/vdb_cache")
@@ -562,11 +574,17 @@ def main():
     cases = [c.strip().upper() for c in args.case.split(",") if c.strip()]
     if "ALL" in cases:
         cases = ["A", "B", "C"]
+    nprobe_explicit = parse_nprobes(args.nprobe) if args.nprobe is not None else None
     if args.nprobe is None:
-        nprobe_arg = "16,32" if args.mode == "smoke" else "32,64"
+        nprobe_arg = "16,32" if args.mode == "smoke" else "fp16:32,64;int8:64,96"
     else:
         nprobe_arg = args.nprobe
-    nprobes = parse_nprobes(nprobe_arg)
+    # Global list kept for logging/JSON; per-quant resolution happens at each case.
+    nprobes = nprobe_explicit if nprobe_explicit is not None else ([16, 32] if args.mode == "smoke" else [64, 96])
+    nprobes_by_quant = {
+        "fp16": nprobes_for_quant("fp16", args.mode, nprobe_explicit),
+        "int8": nprobes_for_quant("int8", args.mode, nprobe_explicit),
+    }
     batch_size = max(1, int(args.batch_size))
     qps_threads = max(1, int(args.threads))
     batch_size_G = batch_size
@@ -609,8 +627,9 @@ def main():
         queries = make_queries(SMOKE_NQ, DIM, SEED + 1)
         for quant in quants:
             dtype = "FP16" if quant == "fp16" else "INT8"
+            nprobes_q = nprobes_for_quant(quant, args.mode, nprobe_explicit)
 
-            def fn(dtype=dtype, quant=quant):
+            def fn(dtype=dtype, quant=quant, nprobes_q=nprobes_q):
                 ing = ingest_single(base_G, "smoke_%s" % quant, vecs, dtype,
                                     chunk_rows=min(args.chunk_rows, SMOKE_CHUNK), is_synthetic=True)
                 nlist = nlist_for(SMOKE_ROWS)
@@ -618,13 +637,13 @@ def main():
                 gt = [np.array(exact_topk(vecs, q, 10), dtype=np.int64) for q in queries]
                 per_nprobe = {}
                 last = None
-                for npb in nprobes:
+                for npb in nprobes_q:
                     r = run_group(ing, queries, gt, quant, npb, None, None,
                                   "SYNTHETIC_TRUTH_NUMPY_EXACT", "synthetic_seed7", "SMOKE")
                     per_nprobe[str(npb)] = r
                     last = r
                 # primary = highest nprobe (or last)
-                primary_npb = max(nprobes)
+                primary_npb = max(nprobes_q)
                 r = dict(per_nprobe[str(primary_npb)])
                 r["per_nprobe"] = per_nprobe
                 r["build_ivf_s"] = binfo.get("build_s")
@@ -634,6 +653,7 @@ def main():
                 r["chunk_rows"] = min(args.chunk_rows, SMOKE_CHUNK)
                 r["single_table"] = True
                 r["nprobe_primary"] = primary_npb
+                r["nprobe_list"] = list(nprobes_q)
                 return r
             try:
                 r = do_daemon("smoke_%s" % quant, fn)
@@ -672,17 +692,18 @@ def main():
             log("VDB_DS case=A source=%s gt_min_width=%d nq=%d" % (prep["source"], prep["gt_width_min"], len(prep["tests"])))
             for quant in quants:
                 dtype = "FP16" if quant == "fp16" else "INT8"
+                nprobes_q = nprobes_for_quant(quant, args.mode, nprobe_explicit)
 
-                def fn(dtype=dtype, quant=quant):
+                def fn(dtype=dtype, quant=quant, nprobes_q=nprobes_q):
                     ing = ingest_single(base_G, "a_%s" % quant, prep["mgr"], dtype,
                                         chunk_rows=args.chunk_rows, is_synthetic=False)
                     nlist = nlist_for(1_000_000)
                     binfo = build_ivf_index(base_G, ing["table"], nlist)
                     per_nprobe = {}
-                    for npb in nprobes:
+                    for npb in nprobes_q:
                         per_nprobe[str(npb)] = run_group(ing, prep["tests"], prep["gt"], quant, npb,
                                                          None, None, "OFFICIAL_GROUND_TRUTH", prep["source"], "A")
-                    primary_npb = max(nprobes)
+                    primary_npb = max(nprobes_q)
                     r = dict(per_nprobe[str(primary_npb)])
                     r["per_nprobe"] = per_nprobe
                     r["build_ivf_s"] = binfo.get("build_s")
@@ -693,6 +714,7 @@ def main():
                     r["chunk_rows"] = args.chunk_rows
                     r["single_table"] = True
                     r["nprobe_primary"] = primary_npb
+                    r["nprobe_list"] = list(nprobes_q)
                     # assert cold borrows == 0
                     cb = ing["cold_borrows"]
                     if any(x != 0 for x in cb if x is not None):
@@ -721,16 +743,18 @@ def main():
                     prep = official_prepare(10_000_000, k_need=100, cache_dir=args.cache_dir)
                     log("VDB_DS case=B source=%s gt_min_width=%d nq=%d" % (prep["source"], prep["gt_width_min"], len(prep["tests"])))
 
-                    def fnB():
+                    nprobes_q = nprobes_for_quant("int8", args.mode, nprobe_explicit)
+
+                    def fnB(nprobes_q=nprobes_q):
                         ing = ingest_single(base_G, "b_int8", prep["mgr"], "INT8",
                                             chunk_rows=args.chunk_rows, is_synthetic=False)
                         nlist = nlist_for(10_000_000)
                         binfo = build_ivf_index(base_G, ing["table"], nlist)
                         per_nprobe = {}
-                        for npb in nprobes:
+                        for npb in nprobes_q:
                             per_nprobe[str(npb)] = run_group(ing, prep["tests"], prep["gt"], "int8", npb,
                                                              None, None, "OFFICIAL_GROUND_TRUTH", prep["source"], "B")
-                        primary_npb = max(nprobes)
+                        primary_npb = max(nprobes_q)
                         r = dict(per_nprobe[str(primary_npb)])
                         r["per_nprobe"] = per_nprobe
                         r["build_ivf_s"] = binfo.get("build_s")
@@ -741,6 +765,7 @@ def main():
                         r["chunk_rows"] = args.chunk_rows
                         r["single_table"] = True
                         r["nprobe_primary"] = primary_npb
+                        r["nprobe_list"] = list(nprobes_q)
                         cb = ing["cold_borrows"]
                         if any(x != 0 for x in cb if x is not None):
                             raise AssertionError("cold_borrows!=0: %s" % (cb,))
@@ -771,7 +796,9 @@ def main():
                 lab1 = set(i for i, L in prepL["label_map"].items() if L == "label_1p")
                 assert prepL["mgr"].train_files == prepI["mgr"].train_files, "C train stream mismatch"
 
-                def fnC(size=size, tag=tag, prepL=prepL, prepI=prepI, lab1=lab1):
+                nprobes_q_int8 = nprobes_for_quant("int8", args.mode, nprobe_explicit)
+
+                def fnC(size=size, tag=tag, prepL=prepL, prepI=prepI, lab1=lab1, nprobes_q_int8=nprobes_q_int8):
                     ing = ingest_single(base_G, "c%s" % tag.lower(), prepL["mgr"], "INT8",
                                         chunk_rows=args.chunk_rows, is_synthetic=False,
                                         tenant_of=(lambda ids, _lab1=lab1: np.array([0 if int(x) in _lab1 else 1 for x in ids], dtype=np.uint32)))
@@ -787,7 +814,7 @@ def main():
                          "C_%s_1p" % tag, [0]),
                         ("int99sel", None, int(size * 0.01), prepI["gt"], prepI["tests"],
                          "price>=%d (id>=size*0.01, 99%% pass, official IntFilter(0.01) head gt)" % int(size * 0.01),
-                         "C_%s_99sel" % tag, list(nprobes)),
+                         "C_%s_99sel" % tag, list(nprobes_q_int8)),
                     ]:
                         per_nprobe = {}
                         for npb in key_nprobes:
@@ -806,7 +833,7 @@ def main():
                         "load_s": ing["load_s"], "cold_borrows": ing["cold_borrows"],
                         "vram_est": vram_note(ing["total"], DIM, "INT8"),
                         "chunk_rows": args.chunk_rows, "single_table": True,
-                        "nprobe_primary": max(nprobes),
+                        "nprobe_primary": max(nprobes_q_int8),
                     }
                     return out
                 try:
@@ -827,13 +854,15 @@ def main():
     out = {"benchmark": "m18_vdbbench", "mode": args.mode, "hw": hw, "hw_label": hw_label,
            "bin": bin_path, "seed": SEED, "dim": DIM, "cases_requested": args.case,
            "quant_requested": args.quant, "chunk_rows": args.chunk_rows, "nlist_arg": args.nlist,
-           "nprobe_list": nprobes, "batch_size": batch_size, "qps_threads": qps_threads,
+           "nprobe_list": nprobes, "nprobe_by_quant": nprobes_by_quant,
+           "nprobe_explicit": nprobe_explicit, "batch_size": batch_size, "qps_threads": qps_threads,
            "cache_dir": args.cache_dir,
            "results": results,
            "notes": ["Measured values only; no fabrication.",
                      "Official source: vectordb-bench S3 assets.zilliz.com/benchmark (cohere_medium_1m / cohere_large_10m), test.parquet + official neighbors gt.",
                      "Single-table chunked ingest (load_chunk row_offset=running with total_rows+finalize); no shard merge.",
                      "IVF: build_ivf after ingest (nlist default 256 smoke / 1024 1M / 4096 10M; --nlist 0 skip). nprobe passed per search; per-nprobe results recorded.",
+                     "nprobe defaults (when --nprobe not set): smoke 16,32; full fp16 32,64; full int8 64,96. Explicit --nprobe overrides. C label_1p fixed nprobe=0; C 99sel uses int8 nprobe list.",
                      "QPS: search_batch B=%d (threads=%d) + serial p50/p99 concurrency=1; both qps_batch and qps_serial_implied reported." % (batch_size, qps_threads),
                      "C_1p: label_1p tenant filter (official LabelFilter(0.01) gt) uses nprobe=0 exact fallback; C_99sel: price>=size*0.01 (official IntFilter(0.01) head gt, 99%% pass) uses normal nprobe list. No 99%% label exists in official package (max label_50p) — disclosed.",
                      "VRAM gates for 10M: total_mb>=14500 allows INT8, total_mb>=22000 allows FP16; L4 runs all. SKIP with reason when gate not met.",
