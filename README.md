@@ -22,6 +22,22 @@ Prod: `matrixdbd 8080 --http --data-dir ./data --wal ./wal --api-key SECRET`
 
 Full repro + caveats: [docs/METRICS_LEDGER.md](docs/METRICS_LEDGER.md) (§M16-V1-FINAL). Caveats: O(N) insert/delete rebuild (v1, slow — 710.919s/200 inserts, 149.939s/100 deletes); Qdrant GROUP BY is count-per-group analogue (not SUM parity); DuckDB baseline loaded pre-mutation (net +100 delta = 200 inserts − 100 deletes); DuckDB is not a vector engine (ground truth = brute-force numpy cosine).
 
+## v1.1 — M18 VectorDBBench (L4 24GB, 2026-12-07)
+
+M18.7 (single L4 24GB, official Cohere S3 ground truth):
+
+| Case | Config | QPS (B=128) | p50 (ms) | R@10 | R@100 | Notes |
+|---|---|---:|---:|---:|---:|---|
+| A 1M | fp16 | 1004.3 | 5.15 | 0.977 | 0.959 | |
+| A 1M | int8, nprobe=96 | 760.5 | 6.40 | 0.959 | 0.95085 | |
+| B 10M | int8, nprobe=96 | 330.6 | 10.62 | 0.952 | 0.945 | streaming IVF |
+| C 1M | int8, nprobe=0 | 493.5 | 3.67 | 0.9584 | 0.97113 | 1% filter |
+| C 10M | int8, nprobe=0 | 187.0 | 6.66 | 0.9492 | 0.96476 | 1% filter |
+
+- Endpoints: `load_chunk`, `build_ivf`, `search_batch`, `nprobe`, micro-batch.
+- Cold start: 0 (resident).
+- Caveats: single L4; QPS is B=128 batched (not single-query). INT8 10M R@100 0.945. Official Cohere S3 ground truth. Exhaustive (nprobe=0) over int8 vectors — still quantized, R@<1 per ledger on 1% filter cases (C_1M/C_10M).
+
 One ingestion pipeline (lock-free SPSC ring → dual-trigger batching) feeds two
 interchangeable compute backends, selected at compile time:
 
