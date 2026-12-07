@@ -2,6 +2,7 @@
 // M20 B1a: DeltaBuffer for O(1) append-only inserts (no rebuild).
 #include <cstddef>
 #include <cstdint>
+#include <string>
 #include <vector>
 
 struct DeltaBuffer {
@@ -11,6 +12,9 @@ struct DeltaBuffer {
     std::vector<int64_t> i64meta;
     std::vector<double> f64meta;
     size_t nrows_ = 0;
+    // Deterministic meta+dict column order for u32meta stride/off (meta then dict).
+    std::vector<std::string> col_order;
+    size_t col_meta_n = 0;
 
     size_t rows() const { return nrows_; }
     void clearOnCompact(size_t new_base_rows = 0) {
@@ -20,6 +24,8 @@ struct DeltaBuffer {
         f64meta.clear();
         nrows_ = 0;
         base_rows = new_base_rows;
+        col_order.clear();
+        col_meta_n = 0;
     }
 };
 

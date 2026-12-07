@@ -748,40 +748,67 @@ if (true) { if (mw->comp && colp->size_bytes()/rows==4) mw->comp->compact_once((
             const std::string& cname = kv.first;
             TieredColumn* col = kv.second.get();
             if (!col) { meta_idx++; continue; }
-            std::vector<uint32_t> host;
-            host.reserve(new_rows);
-            // base
-            if (base_n > 0) {
-                std::vector<uint32_t> base_host(base_n, 0);
-                // download base bytes
-                if (col->device_ptr() && col->size_bytes() >= base_n * sizeof(uint32_t)) {
-                    cudaMemcpy(base_host.data(), col->device_ptr(), base_n * sizeof(uint32_t), cudaMemcpyDeviceToHost);
-                } else {
-                    // try host tier
-                    // TieredColumn stores in host_ maybe; but device_ptr() may be null if HOST tier.
-                    // fallback: if host tier, read from host memory via a hacky cast not available here.
-                    // safest: if no device_ptr, assume zeros (shouldn't happen in CUDA build)
+            const bool width8 = (base_n > 0 && col->size_bytes() == base_n * 8);
+            if (width8) {
+                std::vector<uint64_t> host;
+                host.reserve(new_rows);
+                if (base_n > 0) {
+                    std::vector<uint64_t> base_host(base_n, 0);
+                    if (col->device_ptr() && col->size_bytes() >= base_n * sizeof(uint64_t)) {
+                        cudaMemcpy(base_host.data(), col->device_ptr(), base_n * sizeof(uint64_t), cudaMemcpyDeviceToHost);
+                    }
+                    for (uint32_t r : keep_base) if (r < base_host.size()) host.push_back(base_host[r]);
                 }
-                for (uint32_t r : keep_base) if (r < base_host.size()) host.push_back(base_host[r]);
-            }
-            // delta
-            for (uint32_t di : keep_delta) {
-                size_t off = (size_t)di * stride + meta_idx;
-                if (off < table->delta_.u32meta.size()) host.push_back(table->delta_.u32meta[off]);
-                else host.push_back(0);
-            }
-            // rebuild column
-            auto nc = std::make_unique<TieredColumn>((uint64_t)std::hash<std::string>{}(cname), host.empty()?nullptr:(const unsigned char*)host.data(), host.size() * sizeof(uint32_t));
-            // move to device like load_raw does
-            if (!host.empty()) {
-                // TieredColumn constructed with host data; ensure device backing exists for append paths
-                // reserve_device_bytes + append_device_bytes pattern
-                auto nc2 = std::make_unique<TieredColumn>((uint64_t)std::hash<std::string>{}(cname), (const unsigned char*)nullptr, (size_t)0);
-                nc2->reserve_device_bytes(host.size() * sizeof(uint32_t));
-                nc2->append_device_bytes((const unsigned char*)host.data(), host.size() * sizeof(uint32_t));
-                kv.second = std::move(nc2);
+                for (uint32_t di : keep_delta) {
+                    size_t off = (size_t)di * stride + meta_idx;
+                    if (off < table->delta_.u32meta.size()) host.push_back((uint64_t)table->delta_.u32meta[off]);
+                    else host.push_back(0);
+                }
+                auto nc = std::make_unique<TieredColumn>((uint64_t)std::hash<std::string>{}(cname), host.empty()?nullptr:(const unsigned char*)host.data(), host.size() * sizeof(uint64_t));
+                if (!host.empty()) {
+                    auto nc2 = std::make_unique<TieredColumn>((uint64_t)std::hash<std::string>{}(cname), (const unsigned char*)nullptr, (size_t)0);
+                    nc2->reserve_device_bytes(host.size() * sizeof(uint64_t));
+                    nc2->append_device_bytes((const unsigned char*)host.data(), host.size() * sizeof(uint64_t));
+                    kv.second = std::move(nc2);
+                } else {
+                    kv.second = std::move(nc);
+                }
             } else {
-                kv.second = std::move(nc);
+                std::vector<uint32_t> host;
+                host.reserve(new_rows);
+                // base
+                if (base_n > 0) {
+                    std::vector<uint32_t> base_host(base_n, 0);
+                    // download base bytes
+                    if (col->device_ptr() && col->size_bytes() >= base_n * sizeof(uint32_t)) {
+                        cudaMemcpy(base_host.data(), col->device_ptr(), base_n * sizeof(uint32_t), cudaMemcpyDeviceToHost);
+                    } else {
+                        // try host tier
+                        // TieredColumn stores in host_ maybe; but device_ptr() may be null if HOST tier.
+                        // fallback: if host tier, read from host memory via a hacky cast not available here.
+                        // safest: if no device_ptr, assume zeros (shouldn't happen in CUDA build)
+                    }
+                    for (uint32_t r : keep_base) if (r < base_host.size()) host.push_back(base_host[r]);
+                }
+                // delta
+                for (uint32_t di : keep_delta) {
+                    size_t off = (size_t)di * stride + meta_idx;
+                    if (off < table->delta_.u32meta.size()) host.push_back(table->delta_.u32meta[off]);
+                    else host.push_back(0);
+                }
+                // rebuild column
+                auto nc = std::make_unique<TieredColumn>((uint64_t)std::hash<std::string>{}(cname), host.empty()?nullptr:(const unsigned char*)host.data(), host.size() * sizeof(uint32_t));
+                // move to device like load_raw does
+                if (!host.empty()) {
+                    // TieredColumn constructed with host data; ensure device backing exists for append paths
+                    // reserve_device_bytes + append_device_bytes pattern
+                    auto nc2 = std::make_unique<TieredColumn>((uint64_t)std::hash<std::string>{}(cname), (const unsigned char*)nullptr, (size_t)0);
+                    nc2->reserve_device_bytes(host.size() * sizeof(uint32_t));
+                    nc2->append_device_bytes((const unsigned char*)host.data(), host.size() * sizeof(uint32_t));
+                    kv.second = std::move(nc2);
+                } else {
+                    kv.second = std::move(nc);
+                }
             }
             meta_idx++;
         }
@@ -1507,6 +1534,12 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
         auto colit = table->meta.find(colname);
         if (colit == table->meta.end()) return fail(400, "no such meta column");
         TieredColumn* col = colit->second.get();
+        {
+            const size_t delta_n_w = table->delta_.nrows_;
+            const size_t base_rows_w = (delta_n_w > 0) ? (size_t)table->delta_.base_rows : (size_t)table->rows;
+            if (base_rows_w > 0 && col->size_bytes() == base_rows_w * 8)
+                return fail(400, "aggregate: i64/f64 unsupported (u32 only)");
+        }
         // op: sum -> AGG_SUM, count -> AGG_COUNT
         const std::string opname = jstr(jget(root, "op"));
         MatrixAggOp op;
@@ -1597,8 +1630,16 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
         // M20: fold delta_ rows (u32 meta/dict lanes only) into aggregate; excludes tomb_. i64/f64 AGG_DEBT.
         const size_t delta_n = delta_n_agg;
         const size_t delta_base = delta_base_agg;
-        const size_t meta_stride = table->meta.size() + table->dicts.size();
+        const size_t meta_stride = table->delta_.col_order.empty() ? (table->meta.size() + table->dicts.size()) : table->delta_.col_order.size();
+        const size_t col_meta_n_agg = table->delta_.col_meta_n ? table->delta_.col_meta_n : table->meta.size();
         auto delta_u32_off = [&](const std::string& cname, bool is_dict) -> size_t {
+            // Deterministic: use delta_.col_order index when available.
+            if (!table->delta_.col_order.empty()) {
+                for (size_t i = 0; i < table->delta_.col_order.size(); ++i) {
+                    if (table->delta_.col_order[i] == cname) return i;
+                }
+            }
+            // Fallback: sorted meta then sorted dict (matches col_order construction).
             size_t k = 0;
             if (is_dict) {
                 for (auto& kv : table->dicts) { if (kv.first == cname) return table->meta.size() + k; ++k; }
@@ -1709,6 +1750,7 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
                                  const std::string& quant, bool cosine, int nprobe_req,
                                  const std::vector<const uint32_t*>& fptrs,
                                  const std::vector<M10Filter>& fs,
+                                 const std::vector<std::string>& fnames,
                                  const uint32_t* const* d_fptrs, const M10Filter* d_fs, int fM,
                                  int* d_mask,
                                  std::vector<std::vector<std::pair<float,uint32_t>>>& out_hits,
@@ -1744,7 +1786,7 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
             for (int qi = 0; qi < B; ++qi) {
                 double gpu_ms = 0.0;
                 std::string serr = run_one_search(table, vec, dim, rows, queries[qi], k, quant, cosine, nprobe_req,
-                                                  fptrs, fs, d_fptrs, d_fs, fM, d_mask, out_hits[(size_t)qi], gpu_ms);
+                                                  fptrs, fs, fnames, d_fptrs, d_fs, fM, d_mask, out_hits[(size_t)qi], gpu_ms);
                 if (!serr.empty()) return serr;
                 total_gpu_ms_out += gpu_ms;
             }
@@ -1884,10 +1926,34 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
                     const size_t dn = table.delta_.nrows_;
                     const size_t dbase = table.delta_.base_rows;
                     const size_t ddim = dim;
+                    const size_t dstride = table.delta_.col_order.size();
                     const auto& qv = queries[(size_t)qi];
                     for (size_t di = 0; di < dn; ++di) {
                         const size_t tix = dbase + di;
                         if (tix < table.tomb_.size() && table.tomb_[tix]) continue;
+                        // M20: CPU filter on delta lane (EQ/LE/BETWEEN) via col_order offset.
+                        bool df_ok = true;
+                        if (fM > 0 && dstride > 0) {
+                            for (size_t fi = 0; fi < (size_t)fM; ++fi) {
+                                const auto& f = fs[fi];
+                                const std::string& fname = (fi < fnames.size() ? fnames[fi] : std::string());
+                                size_t coff = (size_t)-1;
+                                for (size_t ci = 0; ci < table.delta_.col_order.size(); ++ci) {
+                                    if (table.delta_.col_order[ci] == fname) { coff = ci; break; }
+                                }
+                                if (coff == (size_t)-1) { df_ok = false; break; } // unknown col in delta -> skip
+                                const size_t uidx = di * dstride + coff;
+                                if (uidx >= table.delta_.u32meta.size()) { df_ok = false; break; }
+                                const uint32_t v = table.delta_.u32meta[uidx];
+                                if (f.kind == M10Filter::EQ) { if (!(v == f.lo)) { df_ok = false; break; } }
+                                else if (f.kind == M10Filter::LE) { if (!(v <= f.hi)) { df_ok = false; break; } }
+                                else if (f.kind == M10Filter::BETWEEN) { if (!(v >= f.lo && v <= f.hi)) { df_ok = false; break; } }
+                                else { df_ok = false; break; }
+                            }
+                        } else if (fM > 0 && dstride == 0) {
+                            df_ok = false; // FILTER_DEBT: skip delta rows when filter active but no col_order
+                        }
+                        if (!df_ok) continue;
                         const float* dv = table.delta_.vecs.data() + di * ddim;
                         double dot = 0.0;
                         for (size_t j = 0; j < ddim; ++j) dot += (double)qv[j] * (double)dv[j];
@@ -2040,12 +2106,36 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
                 const size_t dn = table.delta_.nrows_;
                 const size_t dbase = table.delta_.base_rows;
                 const size_t ddim = dim;
+                const size_t dstride = table.delta_.col_order.size();
                 for (int qi = 0; qi < B; ++qi) {
                     const auto& qv = queries[(size_t)qi];
                     auto& a = acc[(size_t)qi];
                     for (size_t di = 0; di < dn; ++di) {
                         const size_t tix = dbase + di;
                         if (tix < table.tomb_.size() && table.tomb_[tix]) continue;
+                        // M20: CPU filter on delta lane (EQ/LE/BETWEEN) via col_order offset.
+                        bool df_ok = true;
+                        if (fM > 0 && dstride > 0) {
+                            for (size_t fi = 0; fi < (size_t)fM; ++fi) {
+                                const auto& f = fs[fi];
+                                const std::string& fname = (fi < fnames.size() ? fnames[fi] : std::string());
+                                size_t coff = (size_t)-1;
+                                for (size_t ci = 0; ci < table.delta_.col_order.size(); ++ci) {
+                                    if (table.delta_.col_order[ci] == fname) { coff = ci; break; }
+                                }
+                                if (coff == (size_t)-1) { df_ok = false; break; } // unknown col in delta -> skip
+                                const size_t uidx = di * dstride + coff;
+                                if (uidx >= table.delta_.u32meta.size()) { df_ok = false; break; }
+                                const uint32_t v = table.delta_.u32meta[uidx];
+                                if (f.kind == M10Filter::EQ) { if (!(v == f.lo)) { df_ok = false; break; } }
+                                else if (f.kind == M10Filter::LE) { if (!(v <= f.hi)) { df_ok = false; break; } }
+                                else if (f.kind == M10Filter::BETWEEN) { if (!(v >= f.lo && v <= f.hi)) { df_ok = false; break; } }
+                                else { df_ok = false; break; }
+                            }
+                        } else if (fM > 0 && dstride == 0) {
+                            df_ok = false; // FILTER_DEBT: skip delta rows when filter active but no col_order
+                        }
+                        if (!df_ok) continue;
                         const float* dv = table.delta_.vecs.data() + di * ddim;
                         double dot = 0.0;
                         for (size_t j = 0; j < ddim; ++j) dot += (double)qv[j] * (double)dv[j];
@@ -2088,6 +2178,7 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
                                bool cosine, int nprobe_req,
                                const std::vector<const uint32_t*>& fptrs,
                                const std::vector<M10Filter>& fs,
+                               const std::vector<std::string>& fnames,
                                const uint32_t* const* d_fptrs, const M10Filter* d_fs, int fM,
                                int* d_mask,
                                std::vector<std::pair<float,uint32_t>>& hits,
@@ -2249,9 +2340,33 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
             const size_t dn = table.delta_.nrows_;
             const size_t dbase = table.delta_.base_rows;
             const size_t ddim = dim;
+            const size_t dstride = table.delta_.col_order.size();
             for (size_t di = 0; di < dn; ++di) {
                 const size_t tix = dbase + di;
                 if (tix < table.tomb_.size() && table.tomb_[tix]) continue;
+                // M20: CPU filter on delta lane (EQ/LE/BETWEEN) via col_order offset.
+                bool df_ok = true;
+                if (fM > 0 && dstride > 0) {
+                    for (size_t fi = 0; fi < (size_t)fM; ++fi) {
+                        const auto& f = fs[fi];
+                        const std::string& fname = (fi < fnames.size() ? fnames[fi] : std::string());
+                        size_t coff = (size_t)-1;
+                        for (size_t ci = 0; ci < table.delta_.col_order.size(); ++ci) {
+                            if (table.delta_.col_order[ci] == fname) { coff = ci; break; }
+                        }
+                        if (coff == (size_t)-1) { df_ok = false; break; } // unknown col in delta -> skip
+                        const size_t uidx = di * dstride + coff;
+                        if (uidx >= table.delta_.u32meta.size()) { df_ok = false; break; }
+                        const uint32_t v = table.delta_.u32meta[uidx];
+                        if (f.kind == M10Filter::EQ) { if (!(v == f.lo)) { df_ok = false; break; } }
+                        else if (f.kind == M10Filter::LE) { if (!(v <= f.hi)) { df_ok = false; break; } }
+                        else if (f.kind == M10Filter::BETWEEN) { if (!(v >= f.lo && v <= f.hi)) { df_ok = false; break; } }
+                        else { df_ok = false; break; }
+                    }
+                } else if (fM > 0 && dstride == 0) {
+                    df_ok = false; // FILTER_DEBT: skip delta rows when filter active but no col_order
+                }
+                if (!df_ok) continue;
                 const float* dv = table.delta_.vecs.data() + di * ddim;
                 double dot = 0.0;
                 for (size_t j = 0; j < ddim; ++j) dot += (double)query[j] * (double)dv[j];
@@ -2467,6 +2582,7 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
                     // filters
                     std::vector<const uint32_t*> fptrs;
                     std::vector<M10Filter> fs;
+                    std::vector<std::string> fnames;
                     if (fv0 && fv0->t != JVal::NUL && fv0->t != JVal::ARR) { MBResult e = make_err(400, "bad filters"); for (auto& r : results) r = e; return; }
                     if (fv0 && fv0->t == JVal::ARR) {
                         if (fv0->a.size() > 4) { MBResult e = make_err(400, "too many filters"); for (auto& r : results) r = e; return; }
@@ -2501,6 +2617,7 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
                             } else { MBResult e = make_err(400, "unknown filter column"); for (auto& r : results) r = e; return; }
                             fptrs.push_back(colptr);
                             fs.push_back(mf);
+                            fnames.push_back(col);
                         }
                     }
                     const size_t rows = table->rows;
@@ -2525,7 +2642,7 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
                     int nprobe_out = 0; bool use_ivf_out = false;
                     // qnorms already cosine-normalized; pass cosine=false to avoid double-normalize.
                     std::string serr = run_batched_core(*table, vec, dim, rows, qnorms, k0, quant, false, nprobe_req,
-                                                        fptrs, fs, (const uint32_t* const*)d_fptrs, d_fs, fM, d_mask,
+                                                        fptrs, fs, fnames, (const uint32_t* const*)d_fptrs, d_fs, fM, d_mask,
                                                         batched_hits, total_gpu_ms, nprobe_out, use_ivf_out);
                     if (!serr.empty()) {
                         MBResult e = make_err(400, serr.c_str());
@@ -2677,6 +2794,7 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
         // filters (<=4): each resolves to a device u32 column pointer + M10Filter
         std::vector<const uint32_t*> fptrs;
         std::vector<M10Filter> fs;
+        std::vector<std::string> fnames;
         const JVal* fv = jget(root, "filters");
         if (fv && fv->t != JVal::NUL && fv->t != JVal::ARR) return fail(400, "bad filters");
         if (fv && fv->t == JVal::ARR) {
@@ -2712,6 +2830,7 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
                 } else return fail(400, "unknown filter column");
                 fptrs.push_back(colptr);
                 fs.push_back(mf);
+                fnames.push_back(col);
             }
         }
         const size_t rows = table->rows;
@@ -2734,7 +2853,7 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
         std::vector<std::pair<float, uint32_t>> hits;
         double gpu_ms = 0.0;
         std::string serr = run_one_search(*table, vec, dim, rows, query, k, quant, cosine, nprobe_req,
-                                          fptrs, fs, (const uint32_t* const*)d_fptrs, d_fs, fM, d_mask, hits, gpu_ms);
+                                          fptrs, fs, fnames, (const uint32_t* const*)d_fptrs, d_fs, fM, d_mask, hits, gpu_ms);
         if (d_mask) cudaFree(d_mask);
         if (fM > 0) { cudaFree(d_fptrs); cudaFree(d_fs); }
         if (!serr.empty()) return fail(400, serr.c_str());
@@ -2840,6 +2959,7 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
         }
         std::vector<const uint32_t*> fptrs;
         std::vector<M10Filter> fs;
+        std::vector<std::string> fnames;
         const JVal* fv = jget(root, "filters");
         if (fv && fv->t != JVal::NUL && fv->t != JVal::ARR) return fail(400, "bad filters");
         if (fv && fv->t == JVal::ARR) {
@@ -2875,6 +2995,7 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
                 } else return fail(400, "unknown filter column");
                 fptrs.push_back(colptr);
                 fs.push_back(mf);
+                fnames.push_back(col);
             }
         }
         // parse all queries up front (validate dims)
@@ -2909,7 +3030,7 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
         double total_gpu_ms = 0.0;
         int nprobe_out = 0; bool use_ivf_out = false;
         std::string serr = run_batched_core(*table, vec, dim, rows, queries, k, quant, cosine, nprobe_req,
-                                            fptrs, fs, (const uint32_t* const*)d_fptrs, d_fs, fM, d_mask,
+                                            fptrs, fs, fnames, (const uint32_t* const*)d_fptrs, d_fs, fM, d_mask,
                                             batched_hits, total_gpu_ms, nprobe_out, use_ivf_out);
         if (!serr.empty()) {
             if (d_mask) cudaFree(d_mask);
@@ -3044,12 +3165,17 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
             if (vecv->a.size() != dim_sz) return fail(400, "vec dim mismatch");
             for (const JVal& x : vecv->a) table->delta_.vecs.push_back((float)x.num);
         }
-        // META: push values into delta buffer (u32 lane; existing insert path is u32-only).
+        // META/DICT: deterministic col_order (sorted meta names + sorted dict names).
+        if (table->delta_.col_order.empty()) {
+            for (auto& kv : table->meta) table->delta_.col_order.push_back(kv.first);
+            for (auto& kv : table->dicts) table->delta_.col_order.push_back(kv.first);
+            table->delta_.col_meta_n = table->meta.size();
+        }
+        // Push u32meta in col_order: meta then dict.
         for (auto& kv : table->meta) {
             (void)kv.second;
             table->delta_.u32meta.push_back((uint32_t)meta_vals[kv.first]);
         }
-        // DICT: codes stored as u32 in delta (same as meta u32 lane).
         for (auto& kv : table->dicts) {
             table->delta_.u32meta.push_back((uint32_t)dict_vals[kv.first]);
         }
@@ -3473,7 +3599,19 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
                                 const float* cent_src = reinterpret_cast<const float*>(ib.data() + sizeof(hdr));
                                 const uint32_t* off_src = reinterpret_cast<const uint32_t*>(ib.data() + sizeof(hdr) + cent_n*sizeof(float));
                                 const uint32_t* ids_src = reinterpret_cast<const uint32_t*>(ib.data() + sizeof(hdr) + cent_n*sizeof(float) + off_n*sizeof(uint32_t));
+                                // F2: validate off monotonic/bounds and ids in-range, else skip stale/corrupt ivf.bin.
+                                bool off_ok = (off_n > 0 && off_src[0] == 0);
+                                for (size_t i = 0; off_ok && i + 1 < off_n; ++i) {
+                                    if (off_src[i] > off_src[i + 1] || off_src[i + 1] > (uint32_t)hdr.rows) off_ok = false;
+                                }
+                                if (off_ok) {
+                                    for (size_t i = 0; i < ids_n; ++i) {
+                                        if (ids_src[i] >= (uint32_t)hdr.rows) { off_ok = false; break; }
+                                    }
+                                }
                                 void* d_cent = nullptr; uint32_t* d_off = nullptr; uint32_t* d_ids = nullptr;
+                                if (!off_ok) { /* skip */ }
+                                else {
                                 cudaError_t ce1 = cudaMalloc(&d_cent, cent_n*sizeof(float));
                                 cudaError_t ce2 = cudaMalloc((void**)&d_off, off_n*sizeof(uint32_t));
                                 cudaError_t ce3 = cudaMalloc((void**)&d_ids, ids_n*sizeof(uint32_t));
@@ -3495,6 +3633,7 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
                                 if (d_cent) cudaFree(d_cent);
                                 if (d_off) cudaFree(d_off);
                                 if (d_ids) cudaFree(d_ids);
+                                }
 #endif
                             }
                         }
@@ -3573,6 +3712,11 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
     // Fold dirty deltas first, then write every column + meta.json under data_dir_/<name>/.
     bool persist_table_locked(M12Table& t, const std::string& name) {
         if (data_dir_.empty()) return true;
+        // M20/F2: only compact large delta before persist (keep small delta live; IVF stays built).
+        if (t.delta_.nrows_ >= 65536) {
+            std::string cerr;
+            compact_table_locked(std::shared_ptr<M12Table>(&t, [](M12Table*){}), name, cerr);
+        }
         const std::string root = data_dir_ + "/" + name;
         if (::mkdir(root.c_str(), 0755) != 0 && errno != EEXIST) return false;
 
@@ -3682,7 +3826,7 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
 
         // M20: persist IVF index (atomic temp+fsync+rename). Format:
         // header{magic,u32 version,u32 nlist,u32 dim,u64 rows} + centroids[nlist*dim]f32 + off[nlist+1]u32 + ids[rows]u32
-        if (t.ivf_built && t.ivf_centroids_d && t.ivf_ids_d && t.ivf_off_d && t.ivf_nlist > 0 && t.ivf_dim > 0) {
+        if (t.ivf_built && t.ivf_centroids_d && t.ivf_ids_d && t.ivf_off_d && t.ivf_nlist > 0 && t.ivf_dim > 0 && t.delta_.nrows_ == 0) {
             struct IvfBinHeader { uint32_t magic; uint32_t version; uint32_t nlist; uint32_t dim; uint64_t rows; } hdr;
             hdr.magic = 0x4D313849u;
             hdr.version = 1u;
@@ -3691,7 +3835,7 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
             hdr.rows = (uint64_t)t.rows;
             const size_t cent_n = (size_t)hdr.nlist * (size_t)hdr.dim;
             const size_t off_n = (size_t)hdr.nlist + 1;
-            const size_t ids_n = (size_t)t.rows;
+            const size_t ids_n = (size_t)t.rows; // base rows after compact
             std::vector<float> h_cent(cent_n);
             std::vector<uint32_t> h_off(off_n);
             std::vector<uint32_t> h_ids(ids_n);
@@ -3699,6 +3843,8 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
 #if defined(MATRIX_USE_CUDA)
             if (cudaMemcpy(h_cent.data(), t.ivf_centroids_d, cent_n * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) ok_ivf = false;
             if (ok_ivf && cudaMemcpy(h_off.data(), t.ivf_off_d, off_n * sizeof(uint32_t), cudaMemcpyDeviceToHost) != cudaSuccess) ok_ivf = false;
+            // F2: ensure off/ids sized for rows (off[nlist] must equal rows)
+            if (ok_ivf && (h_off.size() != off_n || h_off.back() != (uint32_t)t.rows)) ok_ivf = false;
             if (ok_ivf && cudaMemcpy(h_ids.data(), t.ivf_ids_d, ids_n * sizeof(uint32_t), cudaMemcpyDeviceToHost) != cudaSuccess) ok_ivf = false;
 #else
             ok_ivf = false;
@@ -3736,6 +3882,11 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
                     }
                 }
             }
+        }
+
+        // M20/F2: stale ivf.bin is invalid when no IVF is built for this snapshot.
+        if (!t.ivf_built) {
+            ::unlink((root + "/ivf.bin").c_str());
         }
 
         // WAL checkpoint: durable base now covers every record up to next_lsn()-1.
