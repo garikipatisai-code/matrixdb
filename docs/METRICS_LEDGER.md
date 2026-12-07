@@ -424,3 +424,23 @@ b1c7dd7, 387853d, 52cdfd7, 3bcb057, 690da12, 004a18d, f25abde, 0d0ff2a, ed600ae,
 2. No T4 fallback used.
 3. Stray 400 flaky observed; rerun clean.
 4. Build-local cublas exception noted (local env).
+
+## M18.6-L4 — L4 verified 1M/10M (A/B/C, 7/7 OK) (L4 23034 MiB sm_89, 2026-12-07) — VERIFIED
+- **Commit:** 3b85a32 (HEAD==origin/main at run). **Bin:** `/tmp/m18_matrixdbd`. **VDB_SUMMARY:** ok=7 total=7.
+- **Config:** batch128/t4, nprobe 32,64 + label nprobe0. Official S3 gt; single-table chunked; JSON merge (no_existing write new).
+
+| Case | Quant | Rows | Load (s) | Build (s) | p50 (ms) | p99 (ms) | QPS | R@10 | R@100 | VRAM (MB) | cold |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| A | fp16 | 1,000,000 | 28.9589 | 1.3304 | 13.305 | 14.542 | 85.3427 | 0.9773 | 0.95937 | 1764 | 4x0 |
+| A | int8 | 1,000,000 | 28.1987 | 1.6925 | 13.239 | 14.641 | 84.9331 | 0.9501 | 0.93817 | 1036 | — |
+| B | int8 | 10,000,000 | 276.7418 | 16.8297 | 16.713 | 18.660 | 65.4299 | 0.9419 | 0.93269 | 7816 | 40x0 |
+| C_1M label_1p | int8 nprobe0 | 1,000,000 | 27.8700 | 1.6968 | 4.473 | 4.849 | 348.3181 | 0.9584 | 0.97113 | 1038 | — |
+| C_1M 99pass | int8 nprobe64 | 1,000,000 | — | — | 13.180 | 14.653 | 86.3007 | 0.9501 | 0.93838 | — | — |
+| C_10M label_1p | int8 nprobe0 | 10,000,000 | 274.9056 | 16.7900 | 16.201 | 16.708 | 68.3028 | 0.9492 | 0.96476 | 7818 | — |
+| C_10M 99pass | int8 nprobe64 | 10,000,000 | — | — | 16.796 | 18.843 | 64.9755 | 0.9410 | 0.93258 | — | — |
+
+**Caveats:**
+1. fp16 R@100 ≥0.95 met (0.95937); int8 R@100 0.932–0.938 below 0.95 (disclosed).
+2. venv ensurepip error but run continued.
+3. Official S3 gt; single-table chunked; label exact nprobe0 vs 99pass IVF64.
+4. JSON merge (no_existing write new).
