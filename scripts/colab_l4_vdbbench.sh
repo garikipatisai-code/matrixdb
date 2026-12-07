@@ -4,12 +4,15 @@ set -euo pipefail
 
 usage() {
   cat <<'USAGE'
-Usage: colab_l4_vdbbench.sh [--case A|B|C|ALL] [--quant fp16|int8|both] [--rev REV] [--help]
+Usage: colab_l4_vdbbench.sh [--case A|B|C|ALL] [--quant fp16|int8|both] [--rev REV] [--nprobe LIST] [--batch-size N] [--threads N] [--help]
 Run M18 VectorDBBench-protocol benchmark on a Colab L4 GPU.
-  --case   A|B|C|ALL   (default: ALL)
-  --quant  fp16|int8|both (default: both)
-  --rev    git rev to checkout (default: origin/main HEAD)
-  --help   show this help and exit 0
+  --case       A|B|C|ALL   (default: ALL)
+  --quant      fp16|int8|both (default: both)
+  --rev        git rev to checkout (default: origin/main HEAD)
+  --nprobe     comma-separated nprobe list (forwarded to bench; default: bench decides)
+  --batch-size search_batch batch size (forwarded; default: bench decides)
+  --threads    QPS burst threads (forwarded; default: bench decides)
+  --help       show this help and exit 0
 Notes: requires nvidia-smi+nvcc. Clones to /content/matrixdb if missing.
   Results: /tmp/opencode/m18/results_m18_vdbbench_l4.json
 USAGE
@@ -18,12 +21,18 @@ USAGE
 CASE="ALL"
 QUANT="both"
 REV=""
+NPROBE=""
+BATCH_SIZE=""
+THREADS=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --help|-h) usage; exit 0 ;;
     --case)  CASE="${2:?--case requires a value}"; shift 2 ;;
     --quant) QUANT="${2:?--quant requires a value}"; shift 2 ;;
     --rev)   REV="${2:?--rev requires a value}"; shift 2 ;;
+    --nprobe) NPROBE="${2:?--nprobe requires a value}"; shift 2 ;;
+    --batch-size) BATCH_SIZE="${2:?--batch-size requires a value}"; shift 2 ;;
+    --threads) THREADS="${2:?--threads requires a value}"; shift 2 ;;
     *) echo "Unknown arg: $1" >&2; usage >&2; exit 2 ;;
   esac
 done
@@ -34,7 +43,7 @@ CASE_ARG="$CASE"; [[ "$CASE" == "ALL" ]] && CASE_ARG="A,B,C"
 QUANT_ARG="$QUANT"; [[ "$QUANT" == "both" ]] && QUANT_ARG="fp16,int8"
 
 echo "== M18 VectorDBBench L4 runner =="
-echo "case=${CASE} quant=${QUANT} rev=${REV:-<origin/main HEAD>}"
+echo "case=${CASE} quant=${QUANT} rev=${REV:-<origin/main HEAD>} nprobe=${NPROBE:-<default>} batch_size=${BATCH_SIZE:-<default>} threads=${THREADS:-<default>}"
 
 command -v nvidia-smi >/dev/null 2>&1 || { echo "ERROR: nvidia-smi not found (need NVIDIA GPU)." >&2; exit 1; }
 command -v nvcc >/dev/null 2>&1 || { echo "ERROR: nvcc not found (need CUDA toolkit)." >&2; exit 1; }
@@ -80,9 +89,13 @@ fi
 "${PYBIN}" -m pip install -q --upgrade pip
 "${PYBIN}" -m pip install -q numpy vectordb-bench datasets huggingface_hub
 
-echo "Running M18 VectorDBBench (mode=full case=${CASE_ARG} quant=${QUANT_ARG})..."
+echo "Running M18 VectorDBBench (mode=full case=${CASE_ARG} quant=${QUANT_ARG} nprobe=${NPROBE:-<default>} batch_size=${BATCH_SIZE:-<default>} threads=${THREADS:-<default>})..."
+EXTRA_ARGS=()
+if [[ -n "${NPROBE}" ]]; then EXTRA_ARGS+=(--nprobe "${NPROBE}"); fi
+if [[ -n "${BATCH_SIZE}" ]]; then EXTRA_ARGS+=(--batch-size "${BATCH_SIZE}"); fi
+if [[ -n "${THREADS}" ]]; then EXTRA_ARGS+=(--threads "${THREADS}"); fi
 MATRIXDBD_BIN=/tmp/m18_matrixdbd "${PYBIN}" benchmarks/bench_m18_vdbbench_l4.py \
-  --mode full --case "${CASE_ARG}" --quant "${QUANT_ARG}"
+  --mode full --case "${CASE_ARG}" --quant "${QUANT_ARG}" ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
 
 cp -f benchmarks/results_m18_vdbbench_l4.json /tmp/opencode/m18/results_m18_vdbbench_l4.json
 echo "== RESULT (tail) =="

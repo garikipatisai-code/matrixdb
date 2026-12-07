@@ -411,3 +411,16 @@ b1c7dd7, 387853d, 52cdfd7, 3bcb057, 690da12, 004a18d, f25abde, 0d0ff2a, ed600ae,
 2. C INT8-only by design (bench ~L798). Cache 1M only; 10M not downloaded.
 3. Results JSON overwritten per run (final file only shows B SKIP). Prior hashes 3f92802, 5b11675, dcd90cd, 67f3578.
 4. 10M INT8 vec est ~7.68GB (fits T4) but NOT RUN — needs 10M S3 download + guard bypass + long runtime; honest SKIP.
+
+## M18.6 — Zero-spill clist + persistent cublas + bench VRAM/merge (P2200 5GB sm_61, 2026-12-07) — VERIFIED
+- **Code:** Fix1 `clustered_topk_kernel` launches 128 + shared topK/query/prefix + `uint4` loads (clist 16B/0 spill). Fix2 persistent `cublas_h_`/`mu_` + `iters15`. Fix3 `nprobe 32,64` added, label0 `batch128`/`t4` VRAM 14500/22000, JSON merge.
+- **Build/smoke:** P2200 sm_61 build exit 0; 4 clist kernels 16B stack / 0 spill; smoke 2/2 OK (P2200).
+- **Regressions:** `test_gpu_harness_thorough` (tght), `test_vdb_harness_thorough` (tvht), `test_m10_harness` (tm10), `test_m11_harness` (tm11), M15 prod — all exit 0.
+- **Proofs (4/4 exit 0):** chunk OK; recall 1.0/0.99 @ 40x/10x; batch 1424 QPS (+10.5%) parity OK; microbatch 1131 QPS.
+- **Critics:** PASS-with-debt (7 debts): serial grid 2412, tie skip, dup `cap_out`, stale docstring, shutdown UAF, on-disk `cn` check, L4 pending.
+
+**Caveats:**
+1. Colab MCP unavailable; L4 manual run needed.
+2. No T4 fallback used.
+3. Stray 400 flaky observed; rerun clean.
+4. Build-local cublas exception noted (local env).

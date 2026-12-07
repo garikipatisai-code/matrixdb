@@ -408,8 +408,8 @@ def run_serial(base, ing, queries, k, quant, nprobe, tenant_eq=None, price_lo=No
 
 
 def run_qps_batch(base, ing, queries, k, quant, nprobe, tenant_eq=None, price_lo=None,
-                  threads=8, repeats=1, batch_size=32):
-    """QPS burst via search_batch B=32 split into batches of 32; threads=8."""
+                  threads=4, repeats=1, batch_size=128):
+    """QPS burst via search_batch B=128 split into batches of 128; threads=4."""
     total_queries = len(queries) * repeats
     # build batches of query indices
     batches = []
@@ -482,6 +482,8 @@ def vram_note(rows, dim, dtype):
 
 
 base_G = None
+batch_size_G = 128
+qps_threads_G = 4
 
 
 def run_group(ing, queries, gt, quant, nprobe, tenant_eq, price_lo, truth_label, source, case_name):
@@ -493,7 +495,7 @@ def run_group(ing, queries, gt, quant, nprobe, tenant_eq, price_lo, truth_label,
     rec10 = recall_lists([g[:10] for g in got100], gt, 10)
     rec100 = recall_lists([g[:100] for g in got100], gt, 100)
     burst = run_qps_batch(base_G, ing, queries, 100, quant, nprobe, tenant_eq=tenant_eq,
-                          price_lo=price_lo, threads=8, repeats=1, batch_size=32)
+                          price_lo=price_lo, threads=qps_threads_G, repeats=1, batch_size=batch_size_G)
     # also provide serial-implied qps for convenience
     p50 = serial.get("p50_ms")
     serial_qps_implied = (1000.0 / p50) if p50 and p50 > 0 else None
@@ -526,7 +528,7 @@ def parse_nprobes(s):
         if not p:
             continue
         out.append(int(p))
-    return out or [0, 16]
+    return out or [32, 64]
 
 
 def default_nlist(rows, mode):
@@ -540,14 +542,16 @@ def default_nlist(rows, mode):
 
 
 def main():
-    global base_G
+    global base_G, batch_size_G, qps_threads_G
     ap = argparse.ArgumentParser(description="M18 VectorDBBench-protocol (MatrixDB) single-table + IVF + batch")
     ap.add_argument("--mode", choices=["smoke", "full"], default="smoke")
     ap.add_argument("--case", default="A,B,C")
     ap.add_argument("--quant", default="fp16,int8")
     ap.add_argument("--chunk-rows", type=int, default=CHUNK_ROWS)
     ap.add_argument("--nlist", type=int, default=None, help="IVF nlist; 0=skip IVF exact-only. Default: 64 smoke / 1024 1M / 4096 10M")
-    ap.add_argument("--nprobe", default="0,16", help="comma-separated nprobe list (default 0,16)")
+    ap.add_argument("--nprobe", default=None, help="comma-separated nprobe list (default: full 32,64; smoke 16,32)")
+    ap.add_argument("--batch-size", type=int, default=128, help="search_batch batch size (default 128)")
+    ap.add_argument("--threads", type=int, default=4, help="QPS burst threads (default 4)")
     ap.add_argument("--cache-dir", default="/tmp/vdb_cache")
     ap.add_argument("--bin", default=None)
     ap.add_argument("--out", default="benchmarks/results_m18_vdbbench_l4.json")
@@ -558,13 +562,21 @@ def main():
     cases = [c.strip().upper() for c in args.case.split(",") if c.strip()]
     if "ALL" in cases:
         cases = ["A", "B", "C"]
-    nprobes = parse_nprobes(args.nprobe)
+    if args.nprobe is None:
+        nprobe_arg = "16,32" if args.mode == "smoke" else "32,64"
+    else:
+        nprobe_arg = args.nprobe
+    nprobes = parse_nprobes(nprobe_arg)
+    batch_size = max(1, int(args.batch_size))
+    qps_threads = max(1, int(args.threads))
+    batch_size_G = batch_size
+    qps_threads_G = qps_threads
     bin_path = args.bin or find_bin()
     hw = nvidia_smi_mb()
     nm = str(hw.get("name", ""))
     hw_label = "L4" if isinstance(hw.get("total_mb"), int) and hw["total_mb"] >= 20000 else ("T4" if "T4" in nm else ("P2200" if "P2200" in nm else "unknown"))
-    log("VDB_START mode=%s case=%s quant=%s nprobe=%s nlist=%s chunk_rows=%s cache_dir=%s" % (
-        args.mode, args.case, args.quant, args.nprobe, args.nlist, args.chunk_rows, args.cache_dir))
+    log("VDB_START mode=%s case=%s quant=%s nprobe=%s nlist=%s chunk_rows=%s cache_dir=%s batch_size=%s threads=%s" % (
+        args.mode, args.case, args.quant, nprobe_arg, args.nlist, args.chunk_rows, args.cache_dir, batch_size, qps_threads))
     log("VDB_BIN=%s" % bin_path)
     log("VDB_HW=%s" % json.dumps(hw))
     log("VDB_HW_LABEL=%s" % hw_label)
@@ -641,13 +653,19 @@ def main():
                  rec.get("mean"), r.get("cold_borrows"), r.get("status")))
             log("VDB_SMOKE_%s" % ("OK" if ok else "FAIL"))
     else:
-        # L4-only guard for 10M stays
-        def l4_guard(size, case_name):
-            if size >= 10_000_000 and hw_label != "L4":
-                msg = "L4-only guard: %s %d rows requires L4 hw_label=%s" % (case_name, size, hw_label)
-                log("VDB_GUARD %s" % msg)
-                return msg
-            return None
+        # VRAM gates for 10M: INT8 needs >=14500MB, FP16 needs >=22000MB; L4 runs all.
+        def vram_guard_10m(size, case_name, dtype="INT8"):
+            if size < 10_000_000:
+                return None
+            total = hw.get("total_mb")
+            is_l4 = hw_label == "L4"
+            need = 22000 if str(dtype).upper() == "FP16" else 14500
+            if is_l4 or (isinstance(total, int) and total >= need):
+                return None
+            msg = ("VRAM gate: %s %d rows dtype=%s requires total_mb>=%d (L4 runs all); "
+                   "hw_label=%s total_mb=%s" % (case_name, size, dtype, need, hw_label, total))
+            log("VDB_GUARD %s" % msg)
+            return msg
 
         if "A" in cases:
             prep = official_prepare(1_000_000, k_need=100, cache_dir=args.cache_dir)
@@ -693,9 +711,9 @@ def main():
             if "int8" not in quants:
                 log("VDB_SKIP case=B quant filter excludes int8")
             else:
-                guard = l4_guard(10_000_000, "B")
+                guard = vram_guard_10m(10_000_000, "B", "INT8")
                 if guard:
-                    r = {"case": "B", "quant": "int8", "status": "SKIP_L4_ONLY", "error": guard,
+                    r = {"case": "B", "quant": "int8", "status": "SKIP_VRAM_GATE", "error": guard,
                          "rows": 10_000_000, "single_table": True}
                     results.append(r)
                     log_vdb_result(r)
@@ -740,11 +758,11 @@ def main():
             for size, tag in ((1_000_000, "1M"), (10_000_000, "10M")):
                 if size == 10_000_000 and "int8" not in quants:
                     continue
-                guard = l4_guard(size, "C_%s" % tag)
+                guard = vram_guard_10m(size, "C_%s" % tag, "INT8")
                 if guard:
-                    results.append({"case": "C_%s" % tag, "status": "SKIP_L4_ONLY", "error": guard,
+                    results.append({"case": "C_%s" % tag, "status": "SKIP_VRAM_GATE", "error": guard,
                                     "rows": size, "single_table": True})
-                    log("VDB_RESULT case=C_%s status=SKIP_L4_ONLY reason=%s" % (tag, guard))
+                    log("VDB_RESULT case=C_%s status=SKIP_VRAM_GATE reason=%s" % (tag, guard))
                     continue
                 prepL = official_prepare(size, k_need=100, label_pct=0.01, with_labels=True, cache_dir=args.cache_dir)
                 log("VDB_DS case=C%s-label source=%s gt_min_width=%d nq=%d" % (tag, prepL["source"], prepL["gt_width_min"], len(prepL["tests"])))
@@ -763,24 +781,25 @@ def main():
                     if any(x != 0 for x in cb if x is not None):
                         raise AssertionError("cold_borrows!=0: %s" % (cb,))
                     out = {}
-                    for key, tenant_eq, price_lo, gt, qset, filt_desc, case_name in [
+                    for key, tenant_eq, price_lo, gt, qset, filt_desc, case_name, key_nprobes in [
                         ("label1p", "acme", None, prepL["gt"], prepL["tests"],
                          "tenant==acme (label_1p, 1% selectivity, official LabelFilter(0.01) gt)",
-                         "C_%s_1p" % tag),
+                         "C_%s_1p" % tag, [0]),
                         ("int99sel", None, int(size * 0.01), prepI["gt"], prepI["tests"],
                          "price>=%d (id>=size*0.01, 99%% pass, official IntFilter(0.01) head gt)" % int(size * 0.01),
-                         "C_%s_99sel" % tag),
+                         "C_%s_99sel" % tag, list(nprobes)),
                     ]:
                         per_nprobe = {}
-                        for npb in nprobes:
+                        for npb in key_nprobes:
                             rr = run_group(ing, qset, gt, "int8", npb, tenant_eq, price_lo,
                                            "OFFICIAL_GROUND_TRUTH", prepL["source"], case_name)
                             rr["filter"] = filt_desc
                             per_nprobe[str(npb)] = rr
-                        primary_npb = max(nprobes)
+                        primary_npb = max(key_nprobes)
                         r = dict(per_nprobe[str(primary_npb)])
                         r["per_nprobe"] = per_nprobe
                         r["filter"] = filt_desc
+                        r["nprobe_list_case"] = list(key_nprobes)
                         out[key] = r
                     out["_meta"] = {
                         "build_ivf_s": binfo.get("build_s"), "build_ivf": binfo,
@@ -808,19 +827,49 @@ def main():
     out = {"benchmark": "m18_vdbbench", "mode": args.mode, "hw": hw, "hw_label": hw_label,
            "bin": bin_path, "seed": SEED, "dim": DIM, "cases_requested": args.case,
            "quant_requested": args.quant, "chunk_rows": args.chunk_rows, "nlist_arg": args.nlist,
-           "nprobe_list": nprobes, "cache_dir": args.cache_dir,
+           "nprobe_list": nprobes, "batch_size": batch_size, "qps_threads": qps_threads,
+           "cache_dir": args.cache_dir,
            "results": results,
            "notes": ["Measured values only; no fabrication.",
                      "Official source: vectordb-bench S3 assets.zilliz.com/benchmark (cohere_medium_1m / cohere_large_10m), test.parquet + official neighbors gt.",
                      "Single-table chunked ingest (load_chunk row_offset=running with total_rows+finalize); no shard merge.",
                      "IVF: build_ivf after ingest (nlist default 256 smoke / 1024 1M / 4096 10M; --nlist 0 skip). nprobe passed per search; per-nprobe results recorded.",
-                     "QPS: search_batch B=32 (threads=8) + serial p50/p99 concurrency=1; both qps_batch and qps_serial_implied reported.",
-                     "C_1p: label_1p tenant filter (official LabelFilter(0.01) gt); C_99sel: price>=size*0.01 (official IntFilter(0.01) head gt, 99% pass). No 99% label exists in official package (max label_50p) — disclosed.",
-                     "L4-only guard for 10M stays (SKIP_L4_ONLY when hw_label!=L4).",
+                     "QPS: search_batch B=%d (threads=%d) + serial p50/p99 concurrency=1; both qps_batch and qps_serial_implied reported." % (batch_size, qps_threads),
+                     "C_1p: label_1p tenant filter (official LabelFilter(0.01) gt) uses nprobe=0 exact fallback; C_99sel: price>=size*0.01 (official IntFilter(0.01) head gt, 99%% pass) uses normal nprobe list. No 99%% label exists in official package (max label_50p) — disclosed.",
+                     "VRAM gates for 10M: total_mb>=14500 allows INT8, total_mb>=22000 allows FP16; L4 runs all. SKIP with reason when gate not met.",
                      "Parquet/S3 cache: --cache-dir (default /tmp/vdb_cache); vectordb-bench cache reused when present; never deleted/fabricated. VDB_CACHE logged.",
+                     "JSON merge by (case,quant) key: existing result entries preserved when rerunning subsets.",
                      "HW this run: %s %s." % (hw_label, nm)]}
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    merged = list(results)
+    if out_path.exists():
+        try:
+            prev = json.loads(out_path.read_text())
+            prev_results = prev.get("results", []) if isinstance(prev, dict) else []
+            if not isinstance(prev_results, list):
+                prev_results = []
+            by_key = {}
+            order = []
+            for r in prev_results:
+                if isinstance(r, dict):
+                    k = (r.get("case"), r.get("quant"))
+                    if k not in by_key:
+                        order.append(k)
+                    by_key[k] = r
+            for r in results:
+                if isinstance(r, dict):
+                    k = (r.get("case"), r.get("quant"))
+                    if k not in by_key:
+                        order.append(k)
+                    by_key[k] = r
+            merged = [by_key[k] for k in order]
+            log("VDB_MERGE merged existing=%d new=%d total=%d path=%s" % (len(prev_results), len(results), len(merged), out_path))
+        except Exception as e:
+            log("VDB_MERGE_WARN corrupt_or_unreadable path=%s err=%s (using new results only)" % (out_path, str(e)[:200]))
+    else:
+        log("VDB_MERGE no_existing path=%s (writing new results)" % out_path)
+    out["results"] = merged
     out_path.write_text(json.dumps(out, indent=1))
     log("VDB_SAVED=%s" % out_path)
     ok = sum(1 for r in results if r.get("status") == "OK")

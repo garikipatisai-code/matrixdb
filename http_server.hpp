@@ -511,7 +511,7 @@ __global__ void m18_dequant_rows_to_fp32(const float* src_fp32, const __half* sr
     }
 }
 
-bool m18_build_ivf(M12Table& t, int nlist, std::string& err) {
+bool m18_build_ivf(M12Table& t, int nlist, std::string& err, cublasHandle_t handle, std::mutex* cublas_mu) {
     // free existing IVF bufs first
     if (t.ivf_centroids_d) { cudaFree(t.ivf_centroids_d); t.ivf_centroids_d = nullptr; }
     if (t.ivf_ids_d)       { cudaFree(t.ivf_ids_d);       t.ivf_ids_d = nullptr; }
@@ -519,6 +519,7 @@ bool m18_build_ivf(M12Table& t, int nlist, std::string& err) {
     t.ivf_built = false;
     t.ivf_nlist = 0;
     t.ivf_dim = 0;
+    if (!handle) { err = "m18_build_ivf: cublas handle null"; return false; }
 
     auto it = t.vecs.find("v");
     if (it == t.vecs.end() || !it->second) { err = "m18_build_ivf: missing vecs[\"v\"]"; return false; }
@@ -552,8 +553,6 @@ bool m18_build_ivf(M12Table& t, int nlist, std::string& err) {
     float *sums_d = nullptr;
     uint32_t *assign_d = nullptr, *counts_d = nullptr;
     uint32_t *ids_d = nullptr, *off_d = nullptr;
-    cublasHandle_t handle = nullptr;
-    bool cublas_ok = false;
     std::vector<uint32_t> h_assign;
 
     auto cleanup = [&]() {
@@ -567,7 +566,6 @@ bool m18_build_ivf(M12Table& t, int nlist, std::string& err) {
         if (counts_d) cudaFree(counts_d);
         if (ids_d) cudaFree(ids_d);
         if (off_d) cudaFree(off_d);
-        if (cublas_ok) cublasDestroy(handle);
     };
 
 #define M18_CKCUDA(call) do { cudaError_t _e = (call); if (_e != cudaSuccess) { err = std::string("cuda: ") + cudaGetErrorString(_e); cleanup(); return false; } } while(0)
@@ -642,13 +640,10 @@ bool m18_build_ivf(M12Table& t, int nlist, std::string& err) {
         M18_CKCUDA(cudaGetLastError());
     }
 
-    M18_CKBLAS(cublasCreate(&handle));
-    cublas_ok = true;
-
     const float alpha = 1.0f;
     const float beta0 = 0.0f;
 
-    for (int iter = 0; iter < 10; ++iter) {
+    for (int iter = 0; iter < 15; ++iter) {
         // centroid norms on GPU
         {
             int tpb = 256;
@@ -658,13 +653,16 @@ bool m18_build_ivf(M12Table& t, int nlist, std::string& err) {
         }
 
         // scores = sample (SxD) * cent^T (DxN) => SxN row-major
-        M18_CKBLAS(cublasSgemm(handle, CUBLAS_OP_T, CUBLAS_OP_N,
-                               N, S, D,
-                               &alpha,
-                               cent_d, D,
-                               batch_d, D,
-                               &beta0,
-                               scores_d, N));
+        {
+            std::lock_guard<std::mutex> _lg(*cublas_mu);
+            M18_CKBLAS(cublasSgemm(handle, CUBLAS_OP_T, CUBLAS_OP_N,
+                                   N, S, D,
+                                   &alpha,
+                                   cent_d, D,
+                                   batch_d, D,
+                                   &beta0,
+                                   scores_d, N));
+        }
 
         int tpb = 256;
         int blocks = (S + tpb - 1) / tpb;
@@ -704,13 +702,16 @@ bool m18_build_ivf(M12Table& t, int nlist, std::string& err) {
         m18_rownorm_kernel<<<blocks_rows, tpb>>>(batch_d, B, D, xnrm_d);
         M18_CKCUDA(cudaGetLastError());
 
-        M18_CKBLAS(cublasSgemm(handle, CUBLAS_OP_T, CUBLAS_OP_N,
-                               N, B, D,
-                               &alpha,
-                               cent_d, D,
-                               batch_d, D,
-                               &beta0,
-                               scores_d, N));
+        {
+            std::lock_guard<std::mutex> _lg(*cublas_mu);
+            M18_CKBLAS(cublasSgemm(handle, CUBLAS_OP_T, CUBLAS_OP_N,
+                                   N, B, D,
+                                   &alpha,
+                                   cent_d, D,
+                                   batch_d, D,
+                                   &beta0,
+                                   scores_d, N));
+        }
         ivf_argmin_kernel<<<blocks_rows, tpb>>>(scores_d, xnrm_d, cnrm_d, B, N, assign_d);
         M18_CKCUDA(cudaGetLastError());
         M18_CKCUDA(cudaMemcpy(h_assign.data() + base, assign_d, (size_t)B * sizeof(uint32_t), cudaMemcpyDeviceToHost));
@@ -724,7 +725,6 @@ bool m18_build_ivf(M12Table& t, int nlist, std::string& err) {
     if (sums_d) { cudaFree(sums_d); sums_d = nullptr; }
     if (assign_d) { cudaFree(assign_d); assign_d = nullptr; }
     if (counts_d) { cudaFree(counts_d); counts_d = nullptr; }
-    if (cublas_ok) { cublasDestroy(handle); cublas_ok = false; }
 
     // host counting sort -> offsets (N+1), ids (rows)
     std::vector<uint32_t> h_off((size_t)N + 1, 0);
@@ -760,7 +760,6 @@ bool m18_build_ivf(M12Table& t, int nlist, std::string& err) {
     cleanup();
     batch_d = nullptr; cent_d = nullptr; scores_d = nullptr; xnrm_d = nullptr; cnrm_d = nullptr;
     sums_d = nullptr; assign_d = nullptr; counts_d = nullptr; ids_d = nullptr; off_d = nullptr;
-    cublas_ok = false;
 
 #undef M18_CKCUDA
 #undef M18_CKBLAS
@@ -773,7 +772,21 @@ bool m18_build_ivf(M12Table& t, int nlist, std::string& err) {
 
 class HttpServer {
 public:
-    explicit HttpServer(CPUMockEngine& eng) : eng_(eng) {}
+    explicit HttpServer(CPUMockEngine& eng) : eng_(eng) {
+#if defined(MATRIX_USE_CUDA)
+        cublasStatus_t _cs = cublasCreate(&cublas_h_);
+        if (_cs != CUBLAS_STATUS_SUCCESS) cublas_h_ = nullptr;
+#endif
+    }
+    ~HttpServer() {
+#if defined(MATRIX_USE_CUDA)
+        if (cublas_h_) { cublasDestroy(cublas_h_); cublas_h_ = nullptr; }
+#endif
+    }
+#if defined(MATRIX_USE_CUDA)
+    cublasHandle_t cublas_h_ = nullptr;
+    std::mutex cublas_mu_;
+#endif
 
     // M12 T1b: directory the per-table WALs live in (empty -> no WAL, compactor still on-demand).
     void set_wal_dir(std::string dir) { wal_dir_ = std::move(dir); }
@@ -1324,7 +1337,8 @@ private:
         if (vit == table->vecs.end() || !vit->second) return fail(400, "missing vec v");
         if ((int64_t)table->rows < (int64_t)nlist) return fail(400, "rows < nlist");
         std::string err;
-        if (!m18_build_ivf(*table, nlist, err)) return fail(400, err.empty() ? "build_ivf failed" : err.c_str());
+        if (!cublas_h_) return fail(400, "cublas handle null");
+        if (!m18_build_ivf(*table, nlist, err, cublas_h_, &cublas_mu_)) return fail(400, err.empty() ? "build_ivf failed" : err.c_str());
         // M18.5: defensive OOM check on involved vec column
         {
             auto vit2 = table->vecs.find("v");
@@ -1332,7 +1346,7 @@ private:
                 return fail(400, "cudaMalloc failed");
         }
         status = 200;
-        return std::string("{\"ok\":true,\"nlist\":") + std::to_string(nlist) + ",\"iters\":10}";
+        return std::string("{\"ok\":true,\"nlist\":") + std::to_string(nlist) + ",\"iters\":15}";
     }
 
     std::string load_chunk(const std::string& name, const std::string& body, int& status) {
@@ -2103,15 +2117,10 @@ private:
             return std::string("batched_core: cudaMemcpy d_queries failed err=") + std::to_string((int)_cq2);
         }
 
-        cublasHandle_t tl_h = nullptr;
-        cublasStatus_t _cb = cublasCreate(&tl_h);
-        if (_cb != CUBLAS_STATUS_SUCCESS || tl_h == nullptr) {
-            if (tl_h) cublasDestroy(tl_h);
+        if (!cublas_h_) {
             cudaFree(d_queries);
-            return std::string("batched_core: cublasCreate failed st=") + std::to_string((int)_cb);
+            return "batched_core: cublas handle null";
         }
-        cublasSetMathMode(tl_h, CUBLAS_DEFAULT_MATH);
-
         const auto t0 = std::chrono::high_resolution_clock::now();
 
         if (use_ivf) {
@@ -2122,7 +2131,6 @@ private:
             cudaError_t _ec = cudaMalloc(&d_cscores, (size_t)nlist * (size_t)B * sizeof(float));
             if (_ec != cudaSuccess || d_cscores == nullptr) {
                 if (d_cscores) cudaFree(d_cscores);
-                cublasDestroy(tl_h);
                 cudaFree(d_queries);
                 return std::string("batched_core: cudaMalloc d_cscores failed err=") + std::to_string((int)_ec);
             }
@@ -2131,7 +2139,8 @@ private:
             // centroids stored as (nlist x ivfD) row-major on device = (ivfD x nlist) col-major, lda=ivfD
             // queries (B x ivfD) row-major = (ivfD x B) col-major, ldb=ivfD
             // result (nlist x B) col-major ldc=nlist => row-major (B x nlist)
-            cublasStatus_t _sg = cublasSgemm(tl_h, CUBLAS_OP_T, CUBLAS_OP_N,
+            std::lock_guard<std::mutex> _lg(cublas_mu_);
+            cublasStatus_t _sg = cublasSgemm(cublas_h_, CUBLAS_OP_T, CUBLAS_OP_N,
                         nlist, B, ivfD,
                         &alpha,
                         (const float*)table.ivf_centroids_d, ivfD,
@@ -2140,7 +2149,6 @@ private:
                         d_cscores, nlist);
             if (_sg != CUBLAS_STATUS_SUCCESS) {
                 cudaFree(d_cscores);
-                cublasDestroy(tl_h);
                 cudaFree(d_queries);
                 return std::string("batched_core: cublasSgemm centroids failed st=") + std::to_string((int)_sg);
             }
@@ -2148,7 +2156,6 @@ private:
             cudaError_t _ec2 = cudaMemcpy(h_cs.data(), d_cscores, h_cs.size() * sizeof(float), cudaMemcpyDeviceToHost);
             cudaFree(d_cscores);
             if (_ec2 != cudaSuccess) {
-                cublasDestroy(tl_h);
                 cudaFree(d_queries);
                 return std::string("batched_core: cudaMemcpy d_cscores D2H failed err=") + std::to_string((int)_ec2);
             }
@@ -2168,19 +2175,17 @@ private:
             cudaError_t _ep = cudaMalloc(&d_probe_all, h_probe.size() * sizeof(uint32_t));
             if (_ep != cudaSuccess || d_probe_all == nullptr) {
                 if (d_probe_all) cudaFree(d_probe_all);
-                cublasDestroy(tl_h);
                 cudaFree(d_queries);
                 return std::string("batched_core: cudaMalloc d_probe_all failed err=") + std::to_string((int)_ep);
             }
             cudaError_t _ep2 = cudaMemcpy(d_probe_all, h_probe.data(), h_probe.size() * sizeof(uint32_t), cudaMemcpyHostToDevice);
             if (_ep2 != cudaSuccess) {
                 cudaFree(d_probe_all);
-                cublasDestroy(tl_h);
                 cudaFree(d_queries);
                 return std::string("batched_core: cudaMemcpy d_probe_all failed err=") + std::to_string((int)_ep2);
             }
 
-            const int grid0 = (int)(((size_t)rows + 255) / 256);
+            const int grid0 = (int)(((size_t)rows + 127) / 128);
             int g = grid0 < 1024 ? grid0 : 1024; if (g < 1) g = 1;
             const size_t cand = (size_t)g * (size_t)k;
             std::vector<VectorTopKHit> out((size_t)B * cand);
@@ -2193,7 +2198,7 @@ private:
                     rows, dim, k, out.data(), out_n.data(),
                     nullptr, nullptr, nullptr, true, cand,
                     d_probe_all, np, table.ivf_off_d, table.ivf_ids_d)) {
-                    cudaFree(d_probe_all); cudaFree(d_queries); cublasDestroy(tl_h);
+                    cudaFree(d_probe_all); cudaFree(d_queries);
                     return "batched_core: fp16_clist_batched cudaMalloc/cudaMemcpy failed";
                 }
             } else {
@@ -2204,7 +2209,7 @@ private:
                     rows, dim, k, out.data(), out_n.data(),
                     nullptr, nullptr, nullptr, true, cand,
                     d_probe_all, np, table.ivf_off_d, table.ivf_ids_d)) {
-                    cudaFree(d_probe_all); cudaFree(d_queries); cublasDestroy(tl_h);
+                    cudaFree(d_probe_all); cudaFree(d_queries);
                     return "batched_core: int8_clist_batched cudaMalloc/cudaMemcpy failed";
                 }
             }
@@ -2229,7 +2234,6 @@ private:
             }
             const auto t1 = std::chrono::high_resolution_clock::now();
             total_gpu_ms_out = std::chrono::duration<double, std::milli>(t1 - t0).count();
-            cublasDestroy(tl_h);
             return "";
         }
 
@@ -2241,13 +2245,13 @@ private:
             size_t _fr_vram = 0, _tot_vram = 0;
             cudaError_t _mi_vram = cudaMemGetInfo(&_fr_vram, &_tot_vram);
             if (_mi_vram != cudaSuccess) {
-                cudaFree(d_queries); cublasDestroy(tl_h);
+                cudaFree(d_queries);
                 return std::string("batched_exact_topk: cudaMemGetInfo failed err=") + std::to_string((int)_mi_vram);
             }
             const size_t floor_rows = 16384;
             const size_t floor_bytes = floor_rows * (size_t)dim * 4 * 4; // floor: free_bytes/4/dim/4 >= floor_rows
             if (_fr_vram < floor_bytes) {
-                cudaFree(d_queries); cublasDestroy(tl_h);
+                cudaFree(d_queries);
                 return "insufficient GPU memory";
             }
             size_t vram_tile_rows = _fr_vram / 4 / (size_t)dim / 4; // tile bytes <= free/4
@@ -2267,13 +2271,13 @@ private:
             VectorTopKHit* d_out = nullptr;
             int* d_out_n = nullptr;
             cudaError_t _ce = cudaMalloc(&d_vec_fp32, tile_rows * dim * sizeof(float));
-            if (_ce != cudaSuccess) { cudaFree(d_queries); cublasDestroy(tl_h); return std::string("batched_exact_topk: cudaMalloc d_vec_fp32 failed err=") + std::to_string((int)_ce); }
+            if (_ce != cudaSuccess) { cudaFree(d_queries); return std::string("batched_exact_topk: cudaMalloc d_vec_fp32 failed err=") + std::to_string((int)_ce); }
             _ce = cudaMalloc(&d_scores, (size_t)B * tile_rows * sizeof(float));
-            if (_ce != cudaSuccess) { cudaFree(d_vec_fp32); cudaFree(d_queries); cublasDestroy(tl_h); return std::string("batched_exact_topk: cudaMalloc d_scores failed err=") + std::to_string((int)_ce); }
+            if (_ce != cudaSuccess) { cudaFree(d_vec_fp32); cudaFree(d_queries); return std::string("batched_exact_topk: cudaMalloc d_scores failed err=") + std::to_string((int)_ce); }
             _ce = cudaMalloc(&d_out, (size_t)B * (size_t)k * sizeof(VectorTopKHit));
-            if (_ce != cudaSuccess) { cudaFree(d_scores); cudaFree(d_vec_fp32); cudaFree(d_queries); cublasDestroy(tl_h); return std::string("batched_exact_topk: cudaMalloc d_out failed err=") + std::to_string((int)_ce); }
+            if (_ce != cudaSuccess) { cudaFree(d_scores); cudaFree(d_vec_fp32); cudaFree(d_queries); return std::string("batched_exact_topk: cudaMalloc d_out failed err=") + std::to_string((int)_ce); }
             _ce = cudaMalloc(&d_out_n, (size_t)B * sizeof(int));
-            if (_ce != cudaSuccess) { cudaFree(d_out); cudaFree(d_scores); cudaFree(d_vec_fp32); cudaFree(d_queries); cublasDestroy(tl_h); return std::string("batched_exact_topk: cudaMalloc d_out_n failed err=") + std::to_string((int)_ce); }
+            if (_ce != cudaSuccess) { cudaFree(d_out); cudaFree(d_scores); cudaFree(d_vec_fp32); cudaFree(d_queries); return std::string("batched_exact_topk: cudaMalloc d_out_n failed err=") + std::to_string((int)_ce); }
 
             std::vector<VectorTopKHit> h_out((size_t)B * (size_t)k);
             std::vector<int> h_n((size_t)B, 0);
@@ -2294,13 +2298,14 @@ private:
                 if (deq_err != cudaSuccess) {
                     size_t _fr=0,_tot=0; cudaError_t _mi = cudaMemGetInfo(&_fr,&_tot);
                     std::string _ms = (_mi==cudaSuccess)?(" freeMb="+std::to_string((unsigned long long)(_fr/(1024*1024)))+" totalMb="+std::to_string((unsigned long long)(_tot/(1024*1024)))):(" memInfoErr="+std::to_string((int)_mi));
-                    cudaFree(d_out_n); cudaFree(d_out); cudaFree(d_scores); cudaFree(d_vec_fp32); cudaFree(d_queries); cublasDestroy(tl_h);
+                    cudaFree(d_out_n); cudaFree(d_out); cudaFree(d_scores); cudaFree(d_vec_fp32); cudaFree(d_queries);
                     return std::string("batched_exact_topk: dequant failed err=") + std::to_string((int)deq_err) + _ms;
                 }
 
                 const float alpha = 1.0f, beta0 = 0.0f;
                 // scores(cur x B) col-major = row-major (B x cur)
-                cublasStatus_t st = cublasSgemm(tl_h, CUBLAS_OP_T, CUBLAS_OP_N,
+                std::lock_guard<std::mutex> _lg(cublas_mu_);
+                cublasStatus_t st = cublasSgemm(cublas_h_, CUBLAS_OP_T, CUBLAS_OP_N,
                                                 /*m=*/cur, /*n=*/B, /*k=*/(int)dim,
                                                 &alpha,
                                                 d_vec_fp32, (int)dim,
@@ -2310,34 +2315,34 @@ private:
                 if (st != CUBLAS_STATUS_SUCCESS) {
                     size_t _fr=0,_tot=0; cudaError_t _mi = cudaMemGetInfo(&_fr,&_tot);
                     std::string _ms = (_mi==cudaSuccess)?(" freeMb="+std::to_string((unsigned long long)(_fr/(1024*1024)))+" totalMb="+std::to_string((unsigned long long)(_tot/(1024*1024)))):(" memInfoErr="+std::to_string((int)_mi));
-                    cudaFree(d_out_n); cudaFree(d_out); cudaFree(d_scores); cudaFree(d_vec_fp32); cudaFree(d_queries); cublasDestroy(tl_h);
+                    cudaFree(d_out_n); cudaFree(d_out); cudaFree(d_scores); cudaFree(d_vec_fp32); cudaFree(d_queries);
                     return std::string("batched_exact_topk: cublasSgemm failed st=") + std::to_string((int)st) + _ms;
                 }
                 cudaError_t _me = cudaMemset(d_out_n, 0, (size_t)B * sizeof(int));
                 if (_me != cudaSuccess) {
-                    cudaFree(d_out_n); cudaFree(d_out); cudaFree(d_scores); cudaFree(d_vec_fp32); cudaFree(d_queries); cublasDestroy(tl_h);
+                    cudaFree(d_out_n); cudaFree(d_out); cudaFree(d_scores); cudaFree(d_vec_fp32); cudaFree(d_queries);
                     return std::string("batched_exact_topk: cudaMemset d_out_n failed err=") + std::to_string((int)_me);
                 }
                 const int TPB = 256;
                 batched_row_topk_kernel<<<B, TPB>>>(d_scores, cur, B, k, d_out, d_out_n);
                 cudaError_t _ke = cudaGetLastError();
                 if (_ke != cudaSuccess) {
-                    cudaFree(d_out_n); cudaFree(d_out); cudaFree(d_scores); cudaFree(d_vec_fp32); cudaFree(d_queries); cublasDestroy(tl_h);
+                    cudaFree(d_out_n); cudaFree(d_out); cudaFree(d_scores); cudaFree(d_vec_fp32); cudaFree(d_queries);
                     return std::string("batched_exact_topk: batched_row_topk_kernel failed err=") + std::to_string((int)_ke);
                 }
                 cudaError_t _sy = cudaDeviceSynchronize();
                 if (_sy != cudaSuccess) {
-                    cudaFree(d_out_n); cudaFree(d_out); cudaFree(d_scores); cudaFree(d_vec_fp32); cudaFree(d_queries); cublasDestroy(tl_h);
+                    cudaFree(d_out_n); cudaFree(d_out); cudaFree(d_scores); cudaFree(d_vec_fp32); cudaFree(d_queries);
                     return std::string("batched_exact_topk: cudaDeviceSynchronize failed err=") + std::to_string((int)_sy);
                 }
                 cudaError_t _cp1 = cudaMemcpy(h_out.data(), d_out, (size_t)B * (size_t)k * sizeof(VectorTopKHit), cudaMemcpyDeviceToHost);
                 if (_cp1 != cudaSuccess) {
-                    cudaFree(d_out_n); cudaFree(d_out); cudaFree(d_scores); cudaFree(d_vec_fp32); cudaFree(d_queries); cublasDestroy(tl_h);
+                    cudaFree(d_out_n); cudaFree(d_out); cudaFree(d_scores); cudaFree(d_vec_fp32); cudaFree(d_queries);
                     return std::string("batched_exact_topk: cudaMemcpy d_out failed err=") + std::to_string((int)_cp1);
                 }
                 cudaError_t _cp2 = cudaMemcpy(h_n.data(), d_out_n, (size_t)B * sizeof(int), cudaMemcpyDeviceToHost);
                 if (_cp2 != cudaSuccess) {
-                    cudaFree(d_out_n); cudaFree(d_out); cudaFree(d_scores); cudaFree(d_vec_fp32); cudaFree(d_queries); cublasDestroy(tl_h);
+                    cudaFree(d_out_n); cudaFree(d_out); cudaFree(d_scores); cudaFree(d_vec_fp32); cudaFree(d_queries);
                     return std::string("batched_exact_topk: cudaMemcpy d_out_n failed err=") + std::to_string((int)_cp2);
                 }
                 for (int qi = 0; qi < B; ++qi) {
@@ -2365,7 +2370,6 @@ private:
             }
 
             cudaFree(d_out_n); cudaFree(d_out); cudaFree(d_scores); cudaFree(d_vec_fp32); cudaFree(d_queries);
-            cublasDestroy(tl_h);
             const auto t1 = std::chrono::high_resolution_clock::now();
             total_gpu_ms_out = std::chrono::duration<double, std::milli>(t1 - t0).count();
             return "";
@@ -2419,13 +2423,11 @@ private:
             cudaFree(d_query);
             return std::string("vector_search: cudaMemcpy d_query failed err=") + std::to_string((int)_dqe2);
         }
-        cublasHandle_t tl_h = nullptr;
         float* d_cscores = nullptr;
         uint32_t* d_probe = nullptr;
         auto cleanup_all = [&]() {
             if (d_probe) cudaFree(d_probe);
             if (d_cscores) cudaFree(d_cscores);
-            if (tl_h) cublasDestroy(tl_h);
             if (d_query) cudaFree(d_query);
         };
         hits.clear();
@@ -2437,13 +2439,6 @@ private:
             if (use_ivf) {
                 const int nlist = table.ivf_nlist;
                 const int ivfD = table.ivf_dim;
-                // Per-request cuBLAS handle (no thread_local state).
-                cublasStatus_t _cb = cublasCreate(&tl_h);
-                if (_cb != CUBLAS_STATUS_SUCCESS || tl_h == nullptr) {
-                    if (tl_h) { cublasDestroy(tl_h); tl_h = nullptr; }
-                    cleanup_all();
-                    return std::string("vector_search: cublasCreate failed st=") + std::to_string((int)_cb);
-                }
                 // Per-request centroid-score buffer.
                 cudaError_t _ce = cudaMalloc(&d_cscores, (size_t)nlist * sizeof(float));
                 if (_ce != cudaSuccess || d_cscores == nullptr) {
@@ -2453,7 +2448,8 @@ private:
                 }
                 const float alpha = 1.0f, beta0 = 0.0f;
                 // ONE cublasSgemm: scores(1xnlist) = query(1xD) x centroids(Dxnlist)
-                cublasStatus_t _sg = cublasSgemm(tl_h, CUBLAS_OP_T, CUBLAS_OP_N,
+                std::lock_guard<std::mutex> _lg(cublas_mu_);
+                cublasStatus_t _sg = cublasSgemm(cublas_h_, CUBLAS_OP_T, CUBLAS_OP_N,
                             nlist, 1, ivfD,
                             &alpha,
                             (const float*)table.ivf_centroids_d, ivfD,

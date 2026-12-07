@@ -2055,39 +2055,90 @@ __global__ void matrix_vector_topk_kernel_fp16_fused_clist(
     if (!d_probe_clusters || !d_ivf_off || !d_ivf_ids || nprobe <= 0) return;
 
     const int lane = threadIdx.x & 31;
-    const int warp_in_block = threadIdx.x >> 5;
+    const int warp = threadIdx.x >> 5;
     const int warps_per_block = blockDim.x >> 5;
     if (warps_per_block <= 0) return;
-    const size_t global_warp = (size_t)blockIdx.x * (size_t)warps_per_block + (size_t)warp_in_block;
+    const size_t global_warp = (size_t)blockIdx.x * (size_t)warps_per_block + (size_t)warp;
     const size_t total_warps = (size_t)gridDim.x * (size_t)warps_per_block;
     if (total_warps == 0) return;
 
-    float tk_s[KMAX];
-    uint32_t tk_i[KMAX];
-    int tk_n = 0;
-    for (int t = 0; t < KMAX; ++t) { tk_s[t] = -INFINITY; tk_i[t] = 0xFFFFFFFFu; }
+    __shared__ float s_tk_s[4 * 128];
+    __shared__ uint32_t s_tk_i[4 * 128];
+    __shared__ int s_tk_n[4];
+    __shared__ float s_tk_min[4];
+    __shared__ int s_tk_minp[4];
+    __shared__ float s_query[2048];
+    __shared__ uint32_t s_cstart[256];
+    __shared__ uint32_t s_cprefix[256];
+
+    for (int i = threadIdx.x; i < 4 * 128; i += blockDim.x) {
+        s_tk_s[i] = -INFINITY;
+        s_tk_i[i] = 0xFFFFFFFFu;
+    }
+    if (threadIdx.x < 4) {
+        s_tk_n[threadIdx.x] = 0;
+        s_tk_min[threadIdx.x] = -INFINITY;
+        s_tk_minp[threadIdx.x] = 0;
+    }
+
+    const float* qptr = d_query;
+    if (dim <= 2048) {
+        for (size_t d = (size_t)threadIdx.x; d < dim; d += (size_t)blockDim.x) s_query[d] = d_query[d];
+        qptr = s_query;
+    }
+
+    const bool use_shared_c = (nprobe <= 256);
+    if (use_shared_c) {
+        if (threadIdx.x == 0) {
+            for (int pi = 0; pi < nprobe; ++pi) {
+                const uint32_t cluster = d_probe_clusters[pi];
+                const uint32_t start = d_ivf_off[cluster];
+                const uint32_t end = d_ivf_off[cluster + 1];
+                s_cstart[pi] = start;
+                s_cprefix[pi] = end - start; /* count */
+            }
+        }
+    }
+    __syncthreads();
+
+    const bool use_u4 = ((dim & 7u) == 0) && ((((uintptr_t)d_vecs) & 15u) == 0);
+    const int slice = warp * 128;
 
     for (size_t cid = global_warp; ; cid += total_warps) {
-        // map cid -> (probe cluster, local offset)
-        size_t acc = 0;
-        int pi_found = -1;
-        uint32_t cluster = 0;
-        uint32_t local = 0;
-        for (int pi = 0; pi < nprobe; ++pi) {
-            cluster = d_probe_clusters[pi];
+        uint32_t row = 0xFFFFFFFFu;
+        if (use_shared_c) {
+            size_t acc = 0;
+            int pi_found = -1;
+            for (int pi = 0; pi < nprobe; ++pi) {
+                const uint32_t cntp = s_cprefix[pi];
+                if (cid < acc + (size_t)cntp) {
+                    const uint32_t local = (uint32_t)(cid - acc);
+                    row = d_ivf_ids[s_cstart[pi] + local];
+                    pi_found = pi;
+                    break;
+                }
+                acc += (size_t)cntp;
+            }
+            if (pi_found < 0) break;
+        } else {
+            size_t acc = 0;
+            int pi_found = -1;
+            uint32_t cluster = 0;
+            uint32_t local = 0;
+            for (int pi = 0; pi < nprobe; ++pi) {
+                cluster = d_probe_clusters[pi];
+                const uint32_t start = d_ivf_off[cluster];
+                const uint32_t end = d_ivf_off[cluster + 1];
+                const size_t cnt = (size_t)(end - start);
+                if (cid < acc + cnt) { pi_found = pi; local = (uint32_t)(cid - acc); break; }
+                acc += cnt;
+            }
+            if (pi_found < 0) break;
             const uint32_t start = d_ivf_off[cluster];
-            const uint32_t end = d_ivf_off[cluster + 1];
-            const size_t cnt = (size_t)(end - start);
-            if (cid < acc + cnt) { pi_found = pi; local = (uint32_t)(cid - acc); break; }
-            acc += cnt;
+            row = d_ivf_ids[start + local];
         }
-        if (pi_found < 0) break;
-
-        const uint32_t start = d_ivf_off[cluster];
-        const uint32_t row = d_ivf_ids[start + local];
         if (row >= (uint32_t)nrows) continue;
 
-        // tombstone/mask + filters FIRST (same as fused)
         bool pass = true;
         if (d_mask_or_null && !d_mask_or_null[row]) pass = false;
         if (pass && d_fs_or_null && fM > 0) {
@@ -2100,11 +2151,28 @@ __global__ void matrix_vector_topk_kernel_fp16_fused_clist(
 
         const __half* hrow = d_vecs + (size_t)row * dim;
         float dot = 0.0f, nr = 0.0f, nq = 0.0f;
-        for (size_t d = (size_t)lane; d < dim; d += 32) {
-            const float hv = __half2float(hrow[d]);
-            const float qv = d_query[d];
-            dot += hv * qv;
-            if (cosine) { nr += hv * hv; nq += qv * qv; }
+        if (use_u4) {
+            const size_t step = 32u * 8u;
+            for (size_t d = (size_t)lane * 8u; d < dim; d += step) {
+                const uint4 v4 = *reinterpret_cast<const uint4*>(hrow + d);
+                const __half2* h2 = reinterpret_cast<const __half2*>(&v4);
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const float2 fv = __half22float2(h2[j]);
+                    const size_t qd = d + (size_t)j * 2u;
+                    const float q0 = qptr[qd];
+                    const float q1 = qptr[qd + 1];
+                    dot += fv.x * q0 + fv.y * q1;
+                    if (cosine) { nr += fv.x * fv.x + fv.y * fv.y; nq += q0 * q0 + q1 * q1; }
+                }
+            }
+        } else {
+            for (size_t d = (size_t)lane; d < dim; d += 32) {
+                const float hv = __half2float(hrow[d]);
+                const float qv = qptr[d];
+                dot += hv * qv;
+                if (cosine) { nr += hv * hv; nq += qv * qv; }
+            }
         }
         for (int off = 16; off > 0; off >>= 1) {
             dot += __shfl_down_sync(0xffffffffu, dot, off);
@@ -2123,44 +2191,43 @@ __global__ void matrix_vector_topk_kernel_fp16_fused_clist(
             } else {
                 score = dot / (sqrtf(nr) * sqrtf(nq));
             }
-            int pos = -1;
-            if (tk_n < k) {
-                pos = tk_n++;
-            } else {
-                int minp = 0;
-                for (int t = 1; t < k; ++t) {
-                    if (matrix_vec_hit_better_dev(tk_s[minp], tk_i[minp], tk_s[t], tk_i[t])) minp = t;
+            if (!(s_tk_n[warp] == k && score <= s_tk_min[warp])) {
+                int pos;
+                if (s_tk_n[warp] < k) {
+                    pos = s_tk_n[warp]++;
+                } else {
+                    pos = s_tk_minp[warp];
                 }
-                if (matrix_vec_hit_better_dev(score, row, tk_s[minp], tk_i[minp])) pos = minp;
+                s_tk_s[slice + pos] = score;
+                s_tk_i[slice + pos] = row;
+                const int nn = s_tk_n[warp];
+                int mp = 0;
+                for (int t = 1; t < nn; ++t) {
+                    if (matrix_vec_hit_better_dev(s_tk_s[slice + mp], s_tk_i[slice + mp], s_tk_s[slice + t], s_tk_i[slice + t])) mp = t;
+                }
+                s_tk_minp[warp] = mp;
+                s_tk_min[warp] = s_tk_s[slice + mp];
             }
-            if (pos >= 0) { tk_s[pos] = score; tk_i[pos] = row; }
         }
     }
 
     __shared__ float bk_s[128];
     __shared__ uint32_t bk_i[128];
     __shared__ int bk_n;
-    __shared__ float tmp_s[128];
-    __shared__ uint32_t tmp_i[128];
-    __shared__ int tmp_n;
     if (threadIdx.x == 0) {
         bk_n = 0;
         for (int t = 0; t < KMAX; ++t) { bk_s[t] = -INFINITY; bk_i[t] = 0xFFFFFFFFu; }
     }
     __syncthreads();
 
-    const int nwarps = warps_per_block;
-    for (int src = 0; src < nwarps; ++src) {
-        const bool is_src_leader = (warp_in_block == src && lane == 0);
-        if (is_src_leader) {
-            tmp_n = tk_n;
-            for (int j = 0; j < tk_n; ++j) { tmp_s[j] = tk_s[j]; tmp_i[j] = tk_i[j]; }
-        }
-        __syncthreads();
-        if (threadIdx.x == 0) {
-            for (int j = 0; j < tmp_n; ++j) {
-                const float score2 = tmp_s[j];
-                const uint32_t rid = tmp_i[j];
+    if (threadIdx.x == 0) {
+        const int nwarps = warps_per_block;
+        for (int src = 0; src < nwarps; ++src) {
+            const int sn = s_tk_n[src];
+            const int base = src * 128;
+            for (int j = 0; j < sn; ++j) {
+                const float score2 = s_tk_s[base + j];
+                const uint32_t rid = s_tk_i[base + j];
                 int pos = -1;
                 if (bk_n < k) {
                     pos = bk_n++;
@@ -2174,10 +2241,6 @@ __global__ void matrix_vector_topk_kernel_fp16_fused_clist(
                 if (pos >= 0) { bk_s[pos] = score2; bk_i[pos] = rid; }
             }
         }
-        __syncthreads();
-    }
-
-    if (threadIdx.x == 0) {
         for (int j = 0; j < bk_n; ++j) {
             const unsigned int dst = atomicAdd(out_n, 1u);
             if (dst < cand_cap) {
@@ -2202,38 +2265,90 @@ __global__ void matrix_vector_topk_kernel_int8_fused_clist(
     if (!d_probe_clusters || !d_ivf_off || !d_ivf_ids || nprobe <= 0) return;
 
     const int lane = threadIdx.x & 31;
-    const int warp_in_block = threadIdx.x >> 5;
+    const int warp = threadIdx.x >> 5;
     const int warps_per_block = blockDim.x >> 5;
     if (warps_per_block <= 0) return;
-    const size_t global_warp = (size_t)blockIdx.x * (size_t)warps_per_block + (size_t)warp_in_block;
+    const size_t global_warp = (size_t)blockIdx.x * (size_t)warps_per_block + (size_t)warp;
     const size_t total_warps = (size_t)gridDim.x * (size_t)warps_per_block;
     if (total_warps == 0) return;
 
-    float tk_s[KMAX];
-    uint32_t tk_i[KMAX];
-    int tk_n = 0;
-    for (int t = 0; t < KMAX; ++t) { tk_s[t] = -INFINITY; tk_i[t] = 0xFFFFFFFFu; }
+    __shared__ float s_tk_s[4 * 128];
+    __shared__ uint32_t s_tk_i[4 * 128];
+    __shared__ int s_tk_n[4];
+    __shared__ float s_tk_min[4];
+    __shared__ int s_tk_minp[4];
+    __shared__ float s_query[2048];
+    __shared__ uint32_t s_cstart[256];
+    __shared__ uint32_t s_cprefix[256];
+
+    for (int i = threadIdx.x; i < 4 * 128; i += blockDim.x) {
+        s_tk_s[i] = -INFINITY;
+        s_tk_i[i] = 0xFFFFFFFFu;
+    }
+    if (threadIdx.x < 4) {
+        s_tk_n[threadIdx.x] = 0;
+        s_tk_min[threadIdx.x] = -INFINITY;
+        s_tk_minp[threadIdx.x] = 0;
+    }
+
+    const float* qptr = d_query;
+    if (dim <= 2048) {
+        for (size_t d = (size_t)threadIdx.x; d < dim; d += (size_t)blockDim.x) s_query[d] = d_query[d];
+        qptr = s_query;
+    }
+
+    const bool use_shared_c = (nprobe <= 256);
+    if (use_shared_c) {
+        if (threadIdx.x == 0) {
+            for (int pi = 0; pi < nprobe; ++pi) {
+                const uint32_t cluster = d_probe_clusters[pi];
+                const uint32_t start = d_ivf_off[cluster];
+                const uint32_t end = d_ivf_off[cluster + 1];
+                s_cstart[pi] = start;
+                s_cprefix[pi] = end - start; /* count */
+            }
+        }
+    }
+    __syncthreads();
+
+    const bool use_u4 = ((dim & 15u) == 0) && ((((uintptr_t)d_vecs) & 15u) == 0);
+    const int slice = warp * 128;
 
     for (size_t cid = global_warp; ; cid += total_warps) {
-        size_t acc = 0;
-        int pi_found = -1;
-        uint32_t cluster = 0;
-        uint32_t local = 0;
-        for (int pi = 0; pi < nprobe; ++pi) {
-            cluster = d_probe_clusters[pi];
+        uint32_t row = 0xFFFFFFFFu;
+        if (use_shared_c) {
+            size_t acc = 0;
+            int pi_found = -1;
+            for (int pi = 0; pi < nprobe; ++pi) {
+                const uint32_t cntp = s_cprefix[pi];
+                if (cid < acc + (size_t)cntp) {
+                    const uint32_t local = (uint32_t)(cid - acc);
+                    row = d_ivf_ids[s_cstart[pi] + local];
+                    pi_found = pi;
+                    break;
+                }
+                acc += (size_t)cntp;
+            }
+            if (pi_found < 0) break;
+        } else {
+            size_t acc = 0;
+            int pi_found = -1;
+            uint32_t cluster = 0;
+            uint32_t local = 0;
+            for (int pi = 0; pi < nprobe; ++pi) {
+                cluster = d_probe_clusters[pi];
+                const uint32_t start = d_ivf_off[cluster];
+                const uint32_t end = d_ivf_off[cluster + 1];
+                const size_t cnt = (size_t)(end - start);
+                if (cid < acc + cnt) { pi_found = pi; local = (uint32_t)(cid - acc); break; }
+                acc += cnt;
+            }
+            if (pi_found < 0) break;
             const uint32_t start = d_ivf_off[cluster];
-            const uint32_t end = d_ivf_off[cluster + 1];
-            const size_t cnt = (size_t)(end - start);
-            if (cid < acc + cnt) { pi_found = pi; local = (uint32_t)(cid - acc); break; }
-            acc += cnt;
+            row = d_ivf_ids[start + local];
         }
-        if (pi_found < 0) break;
-
-        const uint32_t start = d_ivf_off[cluster];
-        const uint32_t row = d_ivf_ids[start + local];
         if (row >= (uint32_t)nrows) continue;
 
-        // tombstone/mask + filters FIRST (same as fused)
         bool pass = true;
         if (d_mask_or_null && !d_mask_or_null[row]) pass = false;
         if (pass && d_fs_or_null && fM > 0) {
@@ -2249,11 +2364,26 @@ __global__ void matrix_vector_topk_kernel_int8_fused_clist(
 
         const signed char* irow = d_vecs + (size_t)row * dim;
         float dot = 0.0f, nr = 0.0f, nq = 0.0f;
-        for (size_t d = (size_t)lane; d < dim; d += 32) {
-            const float iv = (float)irow[d] * scale_row;
-            const float qv = d_query[d];
-            dot += iv * qv;
-            if (cosine) { nr += iv * iv; nq += qv * qv; }
+        if (use_u4) {
+            const size_t step = 32u * 16u;
+            for (size_t d = (size_t)lane * 16u; d < dim; d += step) {
+                const uint4 v4 = *reinterpret_cast<const uint4*>(irow + d);
+                const signed char* b = reinterpret_cast<const signed char*>(&v4);
+                #pragma unroll
+                for (int j = 0; j < 16; ++j) {
+                    const float iv = (float)b[j] * scale_row;
+                    const float qv = qptr[d + (size_t)j];
+                    dot += iv * qv;
+                    if (cosine) { nr += iv * iv; nq += qv * qv; }
+                }
+            }
+        } else {
+            for (size_t d = (size_t)lane; d < dim; d += 32) {
+                const float iv = (float)irow[d] * scale_row;
+                const float qv = qptr[d];
+                dot += iv * qv;
+                if (cosine) { nr += iv * iv; nq += qv * qv; }
+            }
         }
         for (int off = 16; off > 0; off >>= 1) {
             dot += __shfl_down_sync(0xffffffffu, dot, off);
@@ -2272,44 +2402,43 @@ __global__ void matrix_vector_topk_kernel_int8_fused_clist(
             } else {
                 score = dot / (sqrtf(nr) * sqrtf(nq));
             }
-            int pos = -1;
-            if (tk_n < k) {
-                pos = tk_n++;
-            } else {
-                int minp = 0;
-                for (int t = 1; t < k; ++t) {
-                    if (matrix_vec_hit_better_dev(tk_s[minp], tk_i[minp], tk_s[t], tk_i[t])) minp = t;
+            if (!(s_tk_n[warp] == k && score <= s_tk_min[warp])) {
+                int pos;
+                if (s_tk_n[warp] < k) {
+                    pos = s_tk_n[warp]++;
+                } else {
+                    pos = s_tk_minp[warp];
                 }
-                if (matrix_vec_hit_better_dev(score, row, tk_s[minp], tk_i[minp])) pos = minp;
+                s_tk_s[slice + pos] = score;
+                s_tk_i[slice + pos] = row;
+                const int nn = s_tk_n[warp];
+                int mp = 0;
+                for (int t = 1; t < nn; ++t) {
+                    if (matrix_vec_hit_better_dev(s_tk_s[slice + mp], s_tk_i[slice + mp], s_tk_s[slice + t], s_tk_i[slice + t])) mp = t;
+                }
+                s_tk_minp[warp] = mp;
+                s_tk_min[warp] = s_tk_s[slice + mp];
             }
-            if (pos >= 0) { tk_s[pos] = score; tk_i[pos] = row; }
         }
     }
 
     __shared__ float bk_s[128];
     __shared__ uint32_t bk_i[128];
     __shared__ int bk_n;
-    __shared__ float tmp_s[128];
-    __shared__ uint32_t tmp_i[128];
-    __shared__ int tmp_n;
     if (threadIdx.x == 0) {
         bk_n = 0;
         for (int t = 0; t < KMAX; ++t) { bk_s[t] = -INFINITY; bk_i[t] = 0xFFFFFFFFu; }
     }
     __syncthreads();
 
-    const int nwarps = warps_per_block;
-    for (int src = 0; src < nwarps; ++src) {
-        const bool is_src_leader = (warp_in_block == src && lane == 0);
-        if (is_src_leader) {
-            tmp_n = tk_n;
-            for (int j = 0; j < tk_n; ++j) { tmp_s[j] = tk_s[j]; tmp_i[j] = tk_i[j]; }
-        }
-        __syncthreads();
-        if (threadIdx.x == 0) {
-            for (int j = 0; j < tmp_n; ++j) {
-                const float score2 = tmp_s[j];
-                const uint32_t rid = tmp_i[j];
+    if (threadIdx.x == 0) {
+        const int nwarps = warps_per_block;
+        for (int src = 0; src < nwarps; ++src) {
+            const int sn = s_tk_n[src];
+            const int base = src * 128;
+            for (int j = 0; j < sn; ++j) {
+                const float score2 = s_tk_s[base + j];
+                const uint32_t rid = s_tk_i[base + j];
                 int pos = -1;
                 if (bk_n < k) {
                     pos = bk_n++;
@@ -2323,10 +2452,6 @@ __global__ void matrix_vector_topk_kernel_int8_fused_clist(
                 if (pos >= 0) { bk_s[pos] = score2; bk_i[pos] = rid; }
             }
         }
-        __syncthreads();
-    }
-
-    if (threadIdx.x == 0) {
         for (int j = 0; j < bk_n; ++j) {
             const unsigned int dst = atomicAdd(out_n, 1u);
             if (dst < cand_cap) {
@@ -2344,7 +2469,7 @@ __host__ inline bool matrix_gpu_vector_topk_dev_fp16_clist(const __half* d_vecs,
     if (fM < 0) fM = 0;
     if (!d_probe_clusters || !d_ivf_off || !d_ivf_ids || nprobe <= 0) { if (out_n) *out_n = 0; return true; }
 
-    const int grid0 = (int)(((size_t)N + 255) / 256); int g = grid0 < 1024 ? grid0 : 1024; if (g < 1) g = 1;
+    const int grid0 = (int)(((size_t)N + 127) / 128); int g = grid0 < 1024 ? grid0 : 1024; if (g < 1) g = 1;
     const size_t cand = (size_t)g * (size_t)K;
     const bool use_pre = (d_out_ids_pre && d_out_scores_pre && d_out_n_pre);
     uint32_t* d_ids = nullptr; float* d_scores = nullptr; unsigned int* d_n = nullptr;
@@ -2361,7 +2486,7 @@ __host__ inline bool matrix_gpu_vector_topk_dev_fp16_clist(const __half* d_vecs,
         return false;
     }
 
-    matrix_vector_topk_kernel_fp16_fused_clist<<<g, 256>>>(d_vecs, d_query, d_mask_or_null,
+    matrix_vector_topk_kernel_fp16_fused_clist<<<g, 128>>>(d_vecs, d_query, d_mask_or_null,
         d_fcols, d_fs, fM, (size_t)N, (size_t)D, K, false,
         d_ids, d_scores, d_n, (unsigned)cand,
         d_probe_clusters, nprobe, d_ivf_off, d_ivf_ids);
@@ -2406,7 +2531,7 @@ __host__ inline bool matrix_gpu_vector_topk_dev_int8_clist(const int8_t* d_vecs,
     if (fM < 0) fM = 0;
     if (!d_probe_clusters || !d_ivf_off || !d_ivf_ids || nprobe <= 0) { if (out_n) *out_n = 0; return true; }
 
-    const int grid0 = (int)(((size_t)N + 255) / 256); int g = grid0 < 1024 ? grid0 : 1024; if (g < 1) g = 1;
+    const int grid0 = (int)(((size_t)N + 127) / 128); int g = grid0 < 1024 ? grid0 : 1024; if (g < 1) g = 1;
     const size_t cand = (size_t)g * (size_t)K;
     const bool use_pre = (d_out_ids_pre && d_out_scores_pre && d_out_n_pre);
     uint32_t* d_ids = nullptr; float* d_scores = nullptr; unsigned int* d_n = nullptr;
@@ -2423,7 +2548,7 @@ __host__ inline bool matrix_gpu_vector_topk_dev_int8_clist(const int8_t* d_vecs,
         return false;
     }
 
-    matrix_vector_topk_kernel_int8_fused_clist<<<g, 256>>>(d_vecs, d_scales, global_scale, d_query, d_mask_or_null,
+    matrix_vector_topk_kernel_int8_fused_clist<<<g, 128>>>(d_vecs, d_scales, global_scale, d_query, d_mask_or_null,
         d_fcols, d_fs, fM, (size_t)N, (size_t)D, K, false,
         d_ids, d_scores, d_n, (unsigned)cand,
         d_probe_clusters, nprobe, d_ivf_off, d_ivf_ids);
@@ -2897,39 +3022,90 @@ __global__ void matrix_vector_topk_kernel_fp16_fused_clist_batched(
     unsigned* out_n_q = out_n + q;
 
     const int lane = threadIdx.x & 31;
-    const int warp_in_block = threadIdx.x >> 5;
+    const int warp = threadIdx.x >> 5;
     const int warps_per_block = blockDim.x >> 5;
     if (warps_per_block <= 0) return;
-    const size_t global_warp = (size_t)blockIdx.x * (size_t)warps_per_block + (size_t)warp_in_block;
+    const size_t global_warp = (size_t)blockIdx.x * (size_t)warps_per_block + (size_t)warp;
     const size_t total_warps = (size_t)gridDim.x * (size_t)warps_per_block;
     if (total_warps == 0) return;
 
-    float tk_s[KMAX];
-    uint32_t tk_i[KMAX];
-    int tk_n = 0;
-    for (int t = 0; t < KMAX; ++t) { tk_s[t] = -INFINITY; tk_i[t] = 0xFFFFFFFFu; }
+    __shared__ float s_tk_s[4 * 128];
+    __shared__ uint32_t s_tk_i[4 * 128];
+    __shared__ int s_tk_n[4];
+    __shared__ float s_tk_min[4];
+    __shared__ int s_tk_minp[4];
+    __shared__ float s_query[2048];
+    __shared__ uint32_t s_cstart[256];
+    __shared__ uint32_t s_cprefix[256];
+
+    for (int i = threadIdx.x; i < 4 * 128; i += blockDim.x) {
+        s_tk_s[i] = -INFINITY;
+        s_tk_i[i] = 0xFFFFFFFFu;
+    }
+    if (threadIdx.x < 4) {
+        s_tk_n[threadIdx.x] = 0;
+        s_tk_min[threadIdx.x] = -INFINITY;
+        s_tk_minp[threadIdx.x] = 0;
+    }
+
+    const float* qptr = d_query;
+    if (dim <= 2048) {
+        for (size_t d = (size_t)threadIdx.x; d < dim; d += (size_t)blockDim.x) s_query[d] = d_query[d];
+        qptr = s_query;
+    }
+
+    const bool use_shared_c = (nprobe <= 256);
+    if (use_shared_c) {
+        if (threadIdx.x == 0) {
+            for (int pi = 0; pi < nprobe; ++pi) {
+                const uint32_t cluster = d_probe_all[(size_t)q * (size_t)nprobe_pad + (size_t)pi];
+                const uint32_t start = d_ivf_off[cluster];
+                const uint32_t end = d_ivf_off[cluster + 1];
+                s_cstart[pi] = start;
+                s_cprefix[pi] = end - start; /* count */
+            }
+        }
+    }
+    __syncthreads();
+
+    const bool use_u4 = ((dim & 7u) == 0) && ((((uintptr_t)d_vecs) & 15u) == 0);
+    const int slice = warp * 128;
 
     for (size_t cid = global_warp; ; cid += total_warps) {
-        // map cid -> (probe cluster, local offset) for query q
-        size_t acc = 0;
-        int pi_found = -1;
-        uint32_t cluster = 0;
-        uint32_t local = 0;
-        for (int pi = 0; pi < nprobe; ++pi) {
-            cluster = d_probe_all[(size_t)q * (size_t)nprobe_pad + (size_t)pi];
+        uint32_t row = 0xFFFFFFFFu;
+        if (use_shared_c) {
+            size_t acc = 0;
+            int pi_found = -1;
+            for (int pi = 0; pi < nprobe; ++pi) {
+                const uint32_t cntp = s_cprefix[pi];
+                if (cid < acc + (size_t)cntp) {
+                    const uint32_t local = (uint32_t)(cid - acc);
+                    row = d_ivf_ids[s_cstart[pi] + local];
+                    pi_found = pi;
+                    break;
+                }
+                acc += (size_t)cntp;
+            }
+            if (pi_found < 0) break;
+        } else {
+            size_t acc = 0;
+            int pi_found = -1;
+            uint32_t cluster = 0;
+            uint32_t local = 0;
+            for (int pi = 0; pi < nprobe; ++pi) {
+                cluster = d_probe_all[(size_t)q * (size_t)nprobe_pad + (size_t)pi];
+                const uint32_t start = d_ivf_off[cluster];
+                const uint32_t end = d_ivf_off[cluster + 1];
+                const size_t cnt = (size_t)(end - start);
+                if (cid < acc + cnt) { pi_found = pi; local = (uint32_t)(cid - acc); break; }
+                acc += cnt;
+            }
+            if (pi_found < 0) break;
             const uint32_t start = d_ivf_off[cluster];
-            const uint32_t end = d_ivf_off[cluster + 1];
-            const size_t cnt = (size_t)(end - start);
-            if (cid < acc + cnt) { pi_found = pi; local = (uint32_t)(cid - acc); break; }
-            acc += cnt;
+            row = d_ivf_ids[start + local];
         }
-        if (pi_found < 0) break;
-
-        const uint32_t start = d_ivf_off[cluster];
-        const uint32_t row = d_ivf_ids[start + local];
         if (row >= (uint32_t)nrows) continue;
 
-        // tombstone/mask + filters FIRST (same as fused)
         bool pass = true;
         if (d_mask_or_null && !d_mask_or_null[row]) pass = false;
         if (pass && d_fs_or_null && fM > 0) {
@@ -2942,11 +3118,28 @@ __global__ void matrix_vector_topk_kernel_fp16_fused_clist_batched(
 
         const __half* hrow = d_vecs + (size_t)row * dim;
         float dot = 0.0f, nr = 0.0f, nq = 0.0f;
-        for (size_t d = (size_t)lane; d < dim; d += 32) {
-            const float hv = __half2float(hrow[d]);
-            const float qv = d_query[d];
-            dot += hv * qv;
-            if (cosine) { nr += hv * hv; nq += qv * qv; }
+        if (use_u4) {
+            const size_t step = 32u * 8u;
+            for (size_t d = (size_t)lane * 8u; d < dim; d += step) {
+                const uint4 v4 = *reinterpret_cast<const uint4*>(hrow + d);
+                const __half2* h2 = reinterpret_cast<const __half2*>(&v4);
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const float2 fv = __half22float2(h2[j]);
+                    const size_t qd = d + (size_t)j * 2u;
+                    const float q0 = qptr[qd];
+                    const float q1 = qptr[qd + 1];
+                    dot += fv.x * q0 + fv.y * q1;
+                    if (cosine) { nr += fv.x * fv.x + fv.y * fv.y; nq += q0 * q0 + q1 * q1; }
+                }
+            }
+        } else {
+            for (size_t d = (size_t)lane; d < dim; d += 32) {
+                const float hv = __half2float(hrow[d]);
+                const float qv = qptr[d];
+                dot += hv * qv;
+                if (cosine) { nr += hv * hv; nq += qv * qv; }
+            }
         }
         for (int off = 16; off > 0; off >>= 1) {
             dot += __shfl_down_sync(0xffffffffu, dot, off);
@@ -2965,44 +3158,43 @@ __global__ void matrix_vector_topk_kernel_fp16_fused_clist_batched(
             } else {
                 score = dot / (sqrtf(nr) * sqrtf(nq));
             }
-            int pos = -1;
-            if (tk_n < k) {
-                pos = tk_n++;
-            } else {
-                int minp = 0;
-                for (int t = 1; t < k; ++t) {
-                    if (matrix_vec_hit_better_dev(tk_s[minp], tk_i[minp], tk_s[t], tk_i[t])) minp = t;
+            if (!(s_tk_n[warp] == k && score <= s_tk_min[warp])) {
+                int pos;
+                if (s_tk_n[warp] < k) {
+                    pos = s_tk_n[warp]++;
+                } else {
+                    pos = s_tk_minp[warp];
                 }
-                if (matrix_vec_hit_better_dev(score, row, tk_s[minp], tk_i[minp])) pos = minp;
+                s_tk_s[slice + pos] = score;
+                s_tk_i[slice + pos] = row;
+                const int nn = s_tk_n[warp];
+                int mp = 0;
+                for (int t = 1; t < nn; ++t) {
+                    if (matrix_vec_hit_better_dev(s_tk_s[slice + mp], s_tk_i[slice + mp], s_tk_s[slice + t], s_tk_i[slice + t])) mp = t;
+                }
+                s_tk_minp[warp] = mp;
+                s_tk_min[warp] = s_tk_s[slice + mp];
             }
-            if (pos >= 0) { tk_s[pos] = score; tk_i[pos] = row; }
         }
     }
 
     __shared__ float bk_s[128];
     __shared__ uint32_t bk_i[128];
     __shared__ int bk_n;
-    __shared__ float tmp_s[128];
-    __shared__ uint32_t tmp_i[128];
-    __shared__ int tmp_n;
     if (threadIdx.x == 0) {
         bk_n = 0;
         for (int t = 0; t < KMAX; ++t) { bk_s[t] = -INFINITY; bk_i[t] = 0xFFFFFFFFu; }
     }
     __syncthreads();
 
-    const int nwarps = warps_per_block;
-    for (int src = 0; src < nwarps; ++src) {
-        const bool is_src_leader = (warp_in_block == src && lane == 0);
-        if (is_src_leader) {
-            tmp_n = tk_n;
-            for (int j = 0; j < tk_n; ++j) { tmp_s[j] = tk_s[j]; tmp_i[j] = tk_i[j]; }
-        }
-        __syncthreads();
-        if (threadIdx.x == 0) {
-            for (int j = 0; j < tmp_n; ++j) {
-                const float score2 = tmp_s[j];
-                const uint32_t rid = tmp_i[j];
+    if (threadIdx.x == 0) {
+        const int nwarps = warps_per_block;
+        for (int src = 0; src < nwarps; ++src) {
+            const int sn = s_tk_n[src];
+            const int base = src * 128;
+            for (int j = 0; j < sn; ++j) {
+                const float score2 = s_tk_s[base + j];
+                const uint32_t rid = s_tk_i[base + j];
                 int pos = -1;
                 if (bk_n < k) {
                     pos = bk_n++;
@@ -3016,10 +3208,6 @@ __global__ void matrix_vector_topk_kernel_fp16_fused_clist_batched(
                 if (pos >= 0) { bk_s[pos] = score2; bk_i[pos] = rid; }
             }
         }
-        __syncthreads();
-    }
-
-    if (threadIdx.x == 0) {
         for (int j = 0; j < bk_n; ++j) {
             const unsigned int dst = atomicAdd(out_n_q, 1u);
             if (dst < cand_cap) {
@@ -3053,35 +3241,88 @@ __global__ void matrix_vector_topk_kernel_int8_fused_clist_batched(
     unsigned* out_n_q = out_n + q;
 
     const int lane = threadIdx.x & 31;
-    const int warp_in_block = threadIdx.x >> 5;
+    const int warp = threadIdx.x >> 5;
     const int warps_per_block = blockDim.x >> 5;
     if (warps_per_block <= 0) return;
-    const size_t global_warp = (size_t)blockIdx.x * (size_t)warps_per_block + (size_t)warp_in_block;
+    const size_t global_warp = (size_t)blockIdx.x * (size_t)warps_per_block + (size_t)warp;
     const size_t total_warps = (size_t)gridDim.x * (size_t)warps_per_block;
     if (total_warps == 0) return;
 
-    float tk_s[KMAX];
-    uint32_t tk_i[KMAX];
-    int tk_n = 0;
-    for (int t = 0; t < KMAX; ++t) { tk_s[t] = -INFINITY; tk_i[t] = 0xFFFFFFFFu; }
+    __shared__ float s_tk_s[4 * 128];
+    __shared__ uint32_t s_tk_i[4 * 128];
+    __shared__ int s_tk_n[4];
+    __shared__ float s_tk_min[4];
+    __shared__ int s_tk_minp[4];
+    __shared__ float s_query[2048];
+    __shared__ uint32_t s_cstart[256];
+    __shared__ uint32_t s_cprefix[256];
+
+    for (int i = threadIdx.x; i < 4 * 128; i += blockDim.x) {
+        s_tk_s[i] = -INFINITY;
+        s_tk_i[i] = 0xFFFFFFFFu;
+    }
+    if (threadIdx.x < 4) {
+        s_tk_n[threadIdx.x] = 0;
+        s_tk_min[threadIdx.x] = -INFINITY;
+        s_tk_minp[threadIdx.x] = 0;
+    }
+
+    const float* qptr = d_query;
+    if (dim <= 2048) {
+        for (size_t d = (size_t)threadIdx.x; d < dim; d += (size_t)blockDim.x) s_query[d] = d_query[d];
+        qptr = s_query;
+    }
+
+    const bool use_shared_c = (nprobe <= 256);
+    if (use_shared_c) {
+        if (threadIdx.x == 0) {
+            for (int pi = 0; pi < nprobe; ++pi) {
+                const uint32_t cluster = d_probe_all[(size_t)q * (size_t)nprobe_pad + (size_t)pi];
+                const uint32_t start = d_ivf_off[cluster];
+                const uint32_t end = d_ivf_off[cluster + 1];
+                s_cstart[pi] = start;
+                s_cprefix[pi] = end - start; /* count */
+            }
+        }
+    }
+    __syncthreads();
+
+    const bool use_u4 = ((dim & 15u) == 0) && ((((uintptr_t)d_vecs) & 15u) == 0);
+    const int slice = warp * 128;
 
     for (size_t cid = global_warp; ; cid += total_warps) {
-        size_t acc = 0;
-        int pi_found = -1;
-        uint32_t cluster = 0;
-        uint32_t local = 0;
-        for (int pi = 0; pi < nprobe; ++pi) {
-            cluster = d_probe_all[(size_t)q * (size_t)nprobe_pad + (size_t)pi];
+        uint32_t row = 0xFFFFFFFFu;
+        if (use_shared_c) {
+            size_t acc = 0;
+            int pi_found = -1;
+            for (int pi = 0; pi < nprobe; ++pi) {
+                const uint32_t cntp = s_cprefix[pi];
+                if (cid < acc + (size_t)cntp) {
+                    const uint32_t local = (uint32_t)(cid - acc);
+                    row = d_ivf_ids[s_cstart[pi] + local];
+                    pi_found = pi;
+                    break;
+                }
+                acc += (size_t)cntp;
+            }
+            if (pi_found < 0) break;
+        } else {
+            size_t acc = 0;
+            int pi_found = -1;
+            uint32_t cluster = 0;
+            uint32_t local = 0;
+            for (int pi = 0; pi < nprobe; ++pi) {
+                cluster = d_probe_all[(size_t)q * (size_t)nprobe_pad + (size_t)pi];
+                const uint32_t start = d_ivf_off[cluster];
+                const uint32_t end = d_ivf_off[cluster + 1];
+                const size_t cnt = (size_t)(end - start);
+                if (cid < acc + cnt) { pi_found = pi; local = (uint32_t)(cid - acc); break; }
+                acc += cnt;
+            }
+            if (pi_found < 0) break;
             const uint32_t start = d_ivf_off[cluster];
-            const uint32_t end = d_ivf_off[cluster + 1];
-            const size_t cnt = (size_t)(end - start);
-            if (cid < acc + cnt) { pi_found = pi; local = (uint32_t)(cid - acc); break; }
-            acc += cnt;
+            row = d_ivf_ids[start + local];
         }
-        if (pi_found < 0) break;
-
-        const uint32_t start = d_ivf_off[cluster];
-        const uint32_t row = d_ivf_ids[start + local];
         if (row >= (uint32_t)nrows) continue;
 
         // tombstone/mask + filters FIRST (same as fused)
@@ -3100,11 +3341,26 @@ __global__ void matrix_vector_topk_kernel_int8_fused_clist_batched(
 
         const signed char* irow = d_vecs + (size_t)row * dim;
         float dot = 0.0f, nr = 0.0f, nq = 0.0f;
-        for (size_t d = (size_t)lane; d < dim; d += 32) {
-            const float iv = (float)irow[d] * scale_row;
-            const float qv = d_query[d];
-            dot += iv * qv;
-            if (cosine) { nr += iv * iv; nq += qv * qv; }
+        if (use_u4) {
+            const size_t step = 32u * 16u;
+            for (size_t d = (size_t)lane * 16u; d < dim; d += step) {
+                const uint4 v4 = *reinterpret_cast<const uint4*>(irow + d);
+                const signed char* b = reinterpret_cast<const signed char*>(&v4);
+                #pragma unroll
+                for (int j = 0; j < 16; ++j) {
+                    const float iv = (float)b[j] * scale_row;
+                    const float qv = qptr[d + (size_t)j];
+                    dot += iv * qv;
+                    if (cosine) { nr += iv * iv; nq += qv * qv; }
+                }
+            }
+        } else {
+            for (size_t d = (size_t)lane; d < dim; d += 32) {
+                const float iv = (float)irow[d] * scale_row;
+                const float qv = qptr[d];
+                dot += iv * qv;
+                if (cosine) { nr += iv * iv; nq += qv * qv; }
+            }
         }
         for (int off = 16; off > 0; off >>= 1) {
             dot += __shfl_down_sync(0xffffffffu, dot, off);
@@ -3123,44 +3379,43 @@ __global__ void matrix_vector_topk_kernel_int8_fused_clist_batched(
             } else {
                 score = dot / (sqrtf(nr) * sqrtf(nq));
             }
-            int pos = -1;
-            if (tk_n < k) {
-                pos = tk_n++;
-            } else {
-                int minp = 0;
-                for (int t = 1; t < k; ++t) {
-                    if (matrix_vec_hit_better_dev(tk_s[minp], tk_i[minp], tk_s[t], tk_i[t])) minp = t;
+            if (!(s_tk_n[warp] == k && score <= s_tk_min[warp])) {
+                int pos;
+                if (s_tk_n[warp] < k) {
+                    pos = s_tk_n[warp]++;
+                } else {
+                    pos = s_tk_minp[warp];
                 }
-                if (matrix_vec_hit_better_dev(score, row, tk_s[minp], tk_i[minp])) pos = minp;
+                s_tk_s[slice + pos] = score;
+                s_tk_i[slice + pos] = row;
+                const int nn = s_tk_n[warp];
+                int mp = 0;
+                for (int t = 1; t < nn; ++t) {
+                    if (matrix_vec_hit_better_dev(s_tk_s[slice + mp], s_tk_i[slice + mp], s_tk_s[slice + t], s_tk_i[slice + t])) mp = t;
+                }
+                s_tk_minp[warp] = mp;
+                s_tk_min[warp] = s_tk_s[slice + mp];
             }
-            if (pos >= 0) { tk_s[pos] = score; tk_i[pos] = row; }
         }
     }
 
     __shared__ float bk_s[128];
     __shared__ uint32_t bk_i[128];
     __shared__ int bk_n;
-    __shared__ float tmp_s[128];
-    __shared__ uint32_t tmp_i[128];
-    __shared__ int tmp_n;
     if (threadIdx.x == 0) {
         bk_n = 0;
         for (int t = 0; t < KMAX; ++t) { bk_s[t] = -INFINITY; bk_i[t] = 0xFFFFFFFFu; }
     }
     __syncthreads();
 
-    const int nwarps = warps_per_block;
-    for (int src = 0; src < nwarps; ++src) {
-        const bool is_src_leader = (warp_in_block == src && lane == 0);
-        if (is_src_leader) {
-            tmp_n = tk_n;
-            for (int j = 0; j < tk_n; ++j) { tmp_s[j] = tk_s[j]; tmp_i[j] = tk_i[j]; }
-        }
-        __syncthreads();
-        if (threadIdx.x == 0) {
-            for (int j = 0; j < tmp_n; ++j) {
-                const float score2 = tmp_s[j];
-                const uint32_t rid = tmp_i[j];
+    if (threadIdx.x == 0) {
+        const int nwarps = warps_per_block;
+        for (int src = 0; src < nwarps; ++src) {
+            const int sn = s_tk_n[src];
+            const int base = src * 128;
+            for (int j = 0; j < sn; ++j) {
+                const float score2 = s_tk_s[base + j];
+                const uint32_t rid = s_tk_i[base + j];
                 int pos = -1;
                 if (bk_n < k) {
                     pos = bk_n++;
@@ -3174,10 +3429,6 @@ __global__ void matrix_vector_topk_kernel_int8_fused_clist_batched(
                 if (pos >= 0) { bk_s[pos] = score2; bk_i[pos] = rid; }
             }
         }
-        __syncthreads();
-    }
-
-    if (threadIdx.x == 0) {
         for (int j = 0; j < bk_n; ++j) {
             const unsigned int dst = atomicAdd(out_n_q, 1u);
             if (dst < cand_cap) {
@@ -3204,7 +3455,7 @@ __host__ inline bool matrix_gpu_vector_topk_dev_fp16_clist_batched(
     if (fM < 0) fM = 0;
     if (!d_probe_all || !d_ivf_off || !d_ivf_ids || nprobe <= 0 || nprobe_pad <= 0) return true;
 
-    const int grid0 = (int)(((size_t)N + 255) / 256); int g = grid0 < 1024 ? grid0 : 1024; if (g < 1) g = 1;
+    const int grid0 = (int)(((size_t)N + 127) / 128); int g = grid0 < 1024 ? grid0 : 1024; if (g < 1) g = 1;
     const size_t cand = (size_t)g * (size_t)K;
     const bool use_pre = (d_out_ids_pre && d_out_scores_pre && d_out_n_pre);
     uint32_t* d_ids = nullptr; float* d_scores = nullptr; unsigned int* d_n = nullptr;
@@ -3221,7 +3472,7 @@ __host__ inline bool matrix_gpu_vector_topk_dev_fp16_clist_batched(
     }
 
     dim3 grid(g, (unsigned)B, 1);
-    matrix_vector_topk_kernel_fp16_fused_clist_batched<<<grid, 256>>>(
+    matrix_vector_topk_kernel_fp16_fused_clist_batched<<<grid, 128>>>(
         d_vecs, d_queries, B, nprobe_pad, d_mask_or_null,
         d_fcols, d_fs, fM, (size_t)N, (size_t)D, K, false,
         d_ids, d_scores, d_n, (unsigned)cand,
@@ -3288,7 +3539,7 @@ __host__ inline bool matrix_gpu_vector_topk_dev_int8_clist_batched(
     if (fM < 0) fM = 0;
     if (!d_probe_all || !d_ivf_off || !d_ivf_ids || nprobe <= 0 || nprobe_pad <= 0) return true;
 
-    const int grid0 = (int)(((size_t)N + 255) / 256); int g = grid0 < 1024 ? grid0 : 1024; if (g < 1) g = 1;
+    const int grid0 = (int)(((size_t)N + 127) / 128); int g = grid0 < 1024 ? grid0 : 1024; if (g < 1) g = 1;
     const size_t cand = (size_t)g * (size_t)K;
     const bool use_pre = (d_out_ids_pre && d_out_scores_pre && d_out_n_pre);
     uint32_t* d_ids = nullptr; float* d_scores = nullptr; unsigned int* d_n = nullptr;
@@ -3305,7 +3556,7 @@ __host__ inline bool matrix_gpu_vector_topk_dev_int8_clist_batched(
     }
 
     dim3 grid(g, (unsigned)B, 1);
-    matrix_vector_topk_kernel_int8_fused_clist_batched<<<grid, 256>>>(
+    matrix_vector_topk_kernel_int8_fused_clist_batched<<<grid, 128>>>(
         d_vecs, d_scales, global_scale, d_queries, B, nprobe_pad, d_mask_or_null,
         d_fcols, d_fs, fM, (size_t)N, (size_t)D, K, false,
         d_ids, d_scores, d_n, (unsigned)cand,
