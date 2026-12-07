@@ -464,3 +464,13 @@ b1c7dd7, 387853d, 52cdfd7, 3bcb057, 690da12, 004a18d, f25abde, 0d0ff2a, ed600ae,
 1. Grid helper `g=(1024+B-1)/B` 8..64 (B=1→64 cand6400 16x smaller, B=128→8 cand800 800KB vs 105MB 131x); bulk D2H (2 calls); partial_sort.
 2. INT8 n96 lifts R@100 ≥0.95 except B 0.94508 / C_10M 99pass 0.94515 (disclosed, +0.012 vs M18.6).
 3. Official S3 gt; single-table chunked; JSON merged 7/7. Runtime stays allocated (no unassign).
+
+## Wave1 — M19+M20 P2200 verified
+
+- Commits: 15f8393 (M19), cfe380f (M20), 0175d0b (M20 fixes).
+- BUILD 0 NO_SPILL (sm_61, nvcc 12.4).
+- M19: WAL i64/f64 + modularize + scratch pool — 499500/506500 (sum/expected).
+- M20: O(1) delta + incremental IVF + ivf.bin — 779ms/189ms N20000, FP16 sum204003950, COMPACT_OK.
+- Regs: tght, tvht, tm10, tm11, M15 prod — all exit 0.
+- Critics: code CLOSE (fix batch verified); security PASS-with-debt (x2).
+- Debts: EXACT malloc; AGG u32; WAL per-row; tght NOT FOUND; flakes; small-delta memory-only; /metrics 404.
