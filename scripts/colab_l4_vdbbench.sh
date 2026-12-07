@@ -64,14 +64,18 @@ nvcc -std=c++17 -O3 -x cu -arch="sm_${SM}" -DMATRIX_USE_CUDA -Xcompiler -pthread
 echo "built /tmp/m17_matrixdbd"
 
 VDIR="/tmp/opencode/m17/venv"
-if [[ -x "${VDIR}/bin/python" ]] && "${VDIR}/bin/python" -m pip --version >/dev/null 2>&1; then
-  PYBIN="${VDIR}/bin/python"
+if [[ -x "${VDIR}/bin/python3" ]] && "${VDIR}/bin/python3" -m pip --version >/dev/null 2>&1; then
+  if [ -x "${VDIR}/bin/python3" ]; then PYBIN="${VDIR}/bin/python3"; else ln -sf "$(command -v python3)" "${VDIR}/bin/python3" 2>/dev/null; PYBIN="${VDIR}/bin/python3"; fi
   echo "Reusing venv ${VDIR}"
 else
   echo "Creating venv ${VDIR}"
   rm -rf "${VDIR}"
-  python3 -m venv "${VDIR}" || { echo "ERROR: venv creation failed" >&2; exit 1; }
-  PYBIN="${VDIR}/bin/python"
+  python3 -m venv "${VDIR}" || python3 -m venv --without-pip "${VDIR}" || { echo "ERROR: venv creation failed" >&2; exit 1; }
+  if ! "${VDIR}/bin/python3" -m pip --version >/dev/null 2>&1; then
+    curl -sSL https://bootstrap.pypa.io/get-pip.py -o /tmp/get-pip.py
+    "${VDIR}/bin/python3" /tmp/get-pip.py -q
+  fi
+  if [ -x "${VDIR}/bin/python3" ]; then PYBIN="${VDIR}/bin/python3"; else ln -sf "$(command -v python3)" "${VDIR}/bin/python3" 2>/dev/null; PYBIN="${VDIR}/bin/python3"; fi
 fi
 "${PYBIN}" -m pip install -q --upgrade pip
 "${PYBIN}" -m pip install -q numpy vectordb-bench datasets huggingface_hub

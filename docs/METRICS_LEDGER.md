@@ -355,3 +355,30 @@ b1c7dd7, 387853d, 52cdfd7, 3bcb057, 690da12, 004a18d, f25abde, 0d0ff2a, ed600ae,
   - DuckDB is not a vector engine; vector ground truth = brute-force numpy cosine (disclosed).
   - Vector recall measured vs numpy brute-force cosine (exact oracle). MatrixDB 5/5 exact; Qdrant 0.900 mean.
   - M15 Step3 still green pending rerun (separate task).
+
+---
+
+## M17 — VectorDBBench-protocol, official Cohere (T4 15GB, 2026-12-07) — VERIFIED
+
+- **HW:** Tesla T4 15GB (15360 MB), driver 580.82.07, CUDA 13.0, sm_75. (Target L4 24GB unavailable; single allocation, no re-requests — disclosed.)
+- **Dataset:** Official vectordb-bench S3 `assets.zilliz.com/benchmark` (cohere_medium_1m / cohere_large_10m), `test.parquet` (nq=1000) + official neighbors gt (width>=980).
+- **Method:** Sharded ingest (<=250K tables, 1 GiB load_raw cap); 1M = 4 shards + exact-rerank (EXACT global top-k); 10M = 40 shards score-merge + 100-q exact fidelity sample. dim=768, seed=7, fetch_k=128. Bin: `/tmp/m17_matrixdbd` (sm_75 build of 855d78e: k-128 kernels + cosine).
+
+| Case | Quant | Rows | Load (s) | p50 (ms) | p99 (ms) | QPS | R@10 | R@100 | VRAM (MB) |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| A | fp16 | 1,000,000 | 40.68 | 103.97 | 112.42 | 16.36 | 1.0000 | 1.0000 | 1663 |
+| A | int8 | 1,000,000 | 40.85 | 103.74 | 111.86 | 16.99 | 1.0000 | 1.0000 | 931 |
+| B | int8 | 10,000,000 | 410.63 | 1023.04 | 1061.25 | 1.97 | 0.9627 | 0.9618 | 7699 |
+| C_1M_label_1p | int8 | 1,000,000 | 41.82 | 13.87 | 17.23 | 138.30 | 1.0000 | 1.0000 | 931 |
+| C_1M_int_head_99pass | int8 | 1,000,000 | 41.82 | 103.27 | 109.22 | 18.35 | 1.0000 | 1.0000 | 931 |
+| C_10M_label_1p | int8 | 10,000,000 | 414.18 | 130.72 | 145.49 | 13.32 | 0.9491 | 0.9648 | 7699 |
+| C_10M_int_head_99pass | int8 | 10,000,000 | 414.18 | 1012.70 | 1045.46 | 2.03 | 0.9623 | 0.9615 | 7699 |
+
+- **cold_borrows:** 0 for all (4x0 for 1M / 40x0 for 10M). Truth: OFFICIAL_GROUND_TRUTH for all.
+
+**Caveats:**
+1. T4 15GB, not L4 24GB (single allocation, no re-requests).
+2. Sharded ingest (<=250K tables, 1 GiB load_raw cap); 1M runs exact-rerank (EXACT global top-k); 10M score-merge + 100-q exact fidelity sample (overlap ~0.96).
+3. C mapping: label_1p tenant filter (official LabelFilter(0.01) gt, 1% selectivity); 99%-pass via official IntFilter(0.01) head gt (id>=size*0.01); no 99% label exists in official package (max label_50p).
+4. P2200 local smoke: quantized k=100 recall FP16 0.99 / INT8 0.97-0.99 (quantization, not a bug); T4 1M INT8 recall 1.00 vs official gt.
+5. qps_burst = 8-thread concurrent merged queries (not VDB max-QPS search); burst p50 inflated under contention (see full JSON on request).
