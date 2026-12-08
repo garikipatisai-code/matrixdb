@@ -1,13 +1,19 @@
-# MatrixDB — Roadmap (Phase 2)
+# Roadmap
 
-M1–M9 core engine VERIFIED_COMPLETE (see `docs/METRICS_LEDGER.md`). Phase 2 milestones:
+Forward-looking plan. Shipped, verified results are in [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) and the raw [`docs/METRICS_LEDGER.md`](docs/METRICS_LEDGER.md).
 
-- **M10 (NEXT)** — FP16/INT8 + dict strings + multi-col AND on GPU, zero-borrow. Target: 10M+ vectors on a single L4, sub-5 ms exact filtered top-K.
-- **M11 (QUEUED)** — WAL durability + async background dirty-tile compaction. Bounded delta latency, zero loss on restart; sustained writes + concurrent reads.
-- **M12 (COMPLETE)** — Parquet/Arrow loader + `matrixdbd` HTTP API + Python SDK (`pip install -e .`), live RAG + analytics in <10 lines. Verified: `docs/METRICS_LEDGER.md` §M12-HTTP-E2E (T3_E2E_OK, commit d15dbbc).
-- **M13 (NEXT)** — Industry head-to-head on Colab L4 vs Qdrant / pgvector / DuckDB: p99, 100% exact recall vs ANN degradation under live mutations, $/query.
-- **M14 (COMPLETE)** — L4 4-column kill-shot + SIFT 10M/20M monster. Verified: `docs/METRICS_LEDGER.md` §M14-L4-MONSTER (git 793c010 / aaf1af5).
-- **M15 (COMPLETE)** — Production v1.0 Core: durable snapshots + auto-reload (`--data-dir`), bounded WAL, live insert/delete (tombstones survive SIGKILL), filtered GROUP BY + scalar exact, quantized (FP16/INT8) cosine, bearer-token auth. Verified: `docs/METRICS_LEDGER.md` §M15-PROD-V1 (commits 2ec249c, e5df18e; Step3 test pending commit).
-- **M16+ (NEXT/UNCHANGED)** — Remaining queued items (L4 10M clean-room re-resolution, `clear_deltas` F2 spec, catalog/base persistence, concurrent network serving, TLS) unchanged from prior roadmap.
+## v0.2 — Serving quality & packaging
 
-M1–M15 VERIFIED_COMPLETE. M16+ queued/unchanged.
+- **PQ ADC serving:** product-quantization ADC path to lift INT8 recall while keeping VRAM and latency bounded.
+- **Connector filter pushdown:** push metadata predicates closer to storage/scan for lower filtered-search overhead.
+- **PyPI & GHCR publishing:** publish the Python SDK to PyPI and the CUDA server image to GHCR with versioned releases.
+
+## v0.3 — Scale-out
+
+- **Parallel multi-GPU:** shard vectors/columns across GPUs on one node with merged top-K and aggregate fan-in.
+- **Distributed multi-node:** partitioned serving with routing, replication, and failure-aware query execution.
+
+## Guardrails
+
+- Every shipped claim stays tied to a reproducible command and a raw-ledger entry.
+- No performance claim without hardware, batch mode, and recall/parity context.

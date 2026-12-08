@@ -11,3 +11,8 @@ matrixdb_cpu
 build/
 *.out
 examples/*.db
+*.pem
+*.key
+dist/
+.pytest_cache/
+benchmarks/results_*.json

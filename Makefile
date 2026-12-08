@@ -8,9 +8,9 @@ all: cpu
 cpu: build/matrixdb build/matrixdbd
 build/matrixdb: src/main.cpp
 	mkdir -p build && $(CXX) $(CXXFLAGS) src/main.cpp -o build/matrixdb
-# cpu matrixdbd uses NVCC (source has unguarded CUDA calls; pure CXX fails - see http_server.hpp:2127)
+# matrixdbd CPU build (CUDA calls guarded)
 build/matrixdbd: src/matrixdbd.cpp
-	mkdir -p build && $(NVCC) $(NVFLAGS) -o build/matrixdbd src/matrixdbd.cpp -lcublas -lssl -lcrypto
+	mkdir -p build && $(CXX) $(CXXFLAGS) src/matrixdbd.cpp -o build/matrixdbd
 # cuda target builds with NVCC (outputs build/matrixdbd for gate-script compat)
 cuda:
 	mkdir -p build && $(NVCC) $(NVFLAGS) --ptxas-options=-v -o build/matrixdbd src/matrixdbd.cpp -lcublas -lssl -lcrypto

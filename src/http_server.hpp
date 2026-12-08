@@ -792,6 +792,10 @@ private:
         }
         if (expect_off != raw_len) return fail(400, "raw length mismatch");
 
+#if !defined(MATRIX_USE_CUDA)
+        (void)body;
+        return fail(501, "cuda required");
+#endif
         // ---- register / create table, then load under its lock ----
         std::shared_ptr<M12Table> table;
         {
@@ -801,10 +805,6 @@ private:
             else                    table = it->second;
         }
         std::unique_lock<std::shared_mutex> tlk(table->mu);  // M23 T4: default exclusive (see site note)
-#if !defined(MATRIX_USE_CUDA)
-        (void)body;
-        return fail(501, "cuda required");
-#endif
         // F5: replace-not-merge on reload. B4: dtype pre-validated above; clear WAL
         // FIRST (compactor holds refs into meta/dict columns), then dicts/meta/vecs.
         table->meta_wal.clear();
@@ -1032,6 +1032,7 @@ if (true) { if (mw->comp && colp->size_bytes()/rows==4) mw->comp->compact_once((
         }
         const size_t new_rows = keep_base.size() + keep_delta.size();
 
+#if defined(MATRIX_USE_CUDA)
         // Rebuild vector columns.
         for (auto& kv : table->vecs) {
             const std::string& vname = kv.first;
@@ -1276,6 +1277,12 @@ if (true) { if (mw->comp && colp->size_bytes()/rows==4) mw->comp->compact_once((
         }
         (void)name;
         return "ok";
+#else
+        (void)base_n; (void)base_rows; (void)delta_rows; (void)total_old;
+        (void)keep_base; (void)keep_delta; (void)new_rows;
+        err = "compact requires CUDA build";
+        return err;
+#endif
     }
 
     std::string compact_route(const std::string& name, const std::string& /*body*/, int& status) {
@@ -1299,6 +1306,10 @@ if (true) { if (mw->comp && colp->size_bytes()/rows==4) mw->comp->compact_once((
 
     std::string build_ivf_route(const std::string& name, const std::string& body, int& status) {
         auto fail = [&](int st, const char* msg) -> std::string { status = st; return http_error_json(msg); };
+#if !defined(MATRIX_USE_CUDA)
+        (void)name; (void)body;
+        return fail(400, "build_ivf requires CUDA build");
+#else
         JVal root;
         if (!jparse(body.data(), body.size(), root) || root.t != JVal::OBJ) return fail(400, "bad json");
         const JVal* nv = jget(root, "nlist");
@@ -1329,6 +1340,7 @@ if (true) { if (mw->comp && colp->size_bytes()/rows==4) mw->comp->compact_once((
             table->ivf_pq_m = 0; table->pq_codebooks.clear(); table->pq_codes.clear();
             if (!m18_build_ivf(*table, nlist, err, cublas_h_, &cublas_mu_)) { if (err.empty()) err = "build_ivf failed"; return false; }
             pq_bytes_out = 0;
+#if defined(MATRIX_USE_CUDA)
             if (pq_m > 0) {
                 VectorColumn* vc = vit->second.get();
                 int D = (int)vc->dim();
@@ -1434,6 +1446,9 @@ if (true) { if (mw->comp && colp->size_bytes()/rows==4) mw->comp->compact_once((
                 table->ivf_pq_m = pq_m;
                 pq_bytes_out = rows * pq_m;
             }
+#else
+            if (pq_m > 0) { err = "PQ build requires CUDA"; return false; }
+#endif
             persist_table_locked(*table, persist_name);
             // M18.5: defensive OOM check on involved vec column
             {
@@ -1520,6 +1535,7 @@ if (true) { if (mw->comp && colp->size_bytes()/rows==4) mw->comp->compact_once((
         int out_pq_m = 0;
         { std::shared_lock<std::shared_mutex> slk(table->mu); out_pq_m = table->ivf_pq_m; }
         return std::string("{\"ok\":true,\"nlist\":") + std::to_string(nlist) + ",\"iters\":15,\"pq_m\":" + std::to_string(out_pq_m) + ",\"pq_bytes\":" + std::to_string(pq_bytes) + "}";
+#endif
     }
 
     std::string load_chunk(const std::string& name, const std::string& body, int& status) {
@@ -1675,6 +1691,7 @@ if (true) { if (mw->comp && colp->size_bytes()/rows==4) mw->comp->compact_once((
                     if (table->meta.find(cii.name) == table->meta.end()) return fail(400, "column mismatch");
                 }
             }
+#if defined(MATRIX_USE_CUDA)
             // Pre-grow before ANY column mutation (atomic: on failure return 400, no data mutations).
             for (const auto& cii : infos) {
                 if (cii.kind == "vec") {
@@ -1773,6 +1790,10 @@ if (true) { if (mw->comp && colp->size_bytes()/rows==4) mw->comp->compact_once((
             return std::string("{\"ok\":true,\"rows\":") + std::to_string(total2) +
                    ",\"appended\":" + std::to_string(chunk_rows) +
                    ",\"cold_borrows\":" + std::to_string(eng_.stats().cold_borrows) + "}";
+#else
+            (void)raw; (void)total2;
+            return fail(400, "append requires CUDA build");
+#endif
         }
 
         if (row_offset == 0) {
@@ -1827,7 +1848,11 @@ if (true) { if (mw->comp && colp->size_bytes()/rows==4) mw->comp->compact_once((
                     const uint64_t id = (uint64_t)std::hash<std::string>{}(ci.name);
                     auto vc = std::make_unique<VectorColumn>(id, &dummy, 0, ci.dim);
                     vc->set_dtype(want);
+#if defined(MATRIX_USE_CUDA)
                     if (!vc->reserve_device((size_t)total_rows)) return fail(400, "cudaMalloc failed");
+#else
+                    return fail(400, "load_raw requires CUDA build");
+#endif
                     table->vec_metric[ci.name] = ci.metric.empty() ? "dot" : ci.metric;
                     table->vecs[ci.name] = std::move(vc);
                 } else if (ci.kind == "dict") {
@@ -1842,7 +1867,11 @@ if (true) { if (mw->comp && colp->size_bytes()/rows==4) mw->comp->compact_once((
                             dc->str2id[s.s] = di; dc->id2str.push_back(s.s); ++di;
                         }
                     }
+#if defined(MATRIX_USE_CUDA)
                     if (!dc->codes.reserve_device_bytes((size_t)total_rows * 4)) return fail(400, "cudaMalloc failed");
+#else
+                    return fail(400, "load_raw requires CUDA build");
+#endif
                     // M12: dict codes get a MetaWal (comp over dict.codes) + WAL replay on reload.
                     {
                         auto mw = std::make_unique<M12Table::MetaWal>();
@@ -1883,7 +1912,11 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
                     const uint64_t id = (uint64_t)std::hash<std::string>{}(ci.name);
                     unsigned char dummy = 0;
                     auto col = std::make_unique<TieredColumn>(id, &dummy, 0);
+#if defined(MATRIX_USE_CUDA)
                     if (!col->reserve_device_bytes((size_t)total_rows * (size_t)width)) return fail(400, "cudaMalloc failed");
+#else
+                    return fail(400, "load_raw requires CUDA build");
+#endif
                     const uint32_t myIdx = colIndex++;
                     if ((ci.kind=="u32"||ci.kind=="i64"||ci.kind=="f64")) {
                         auto mw = std::make_unique<M12Table::MetaWal>();
@@ -1974,19 +2007,33 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
             if (ci.kind == "vec") {
                 auto itv = table->vecs.find(ci.name);
                 if (itv == table->vecs.end()) return fail(400, "column mismatch");
+#if defined(MATRIX_USE_CUDA)
                 if (!itv->second->grow_device((size_t)total)) return fail(400, "cuda reserve failed");
+#else
+                return fail(400, "load_raw requires CUDA build");
+#endif
             } else if (ci.kind == "dict") {
                 auto it = table->dicts.find(ci.name);
                 if (it == table->dicts.end()) return fail(400, "column mismatch");
                 TieredColumn* col = &it->second->codes;
                 const size_t need_bytes = col->size_bytes() + (size_t)ci.byts;
+#if defined(MATRIX_USE_CUDA)
                 if (!col->grow_device_bytes(need_bytes)) return fail(400, "cuda reserve failed");
+#else
+                (void)need_bytes;
+                return fail(400, "load_raw requires CUDA build");
+#endif
             } else { // u32/i64/f64
                 auto it = table->meta.find(ci.name);
                 if (it == table->meta.end()) return fail(400, "column mismatch");
                 TieredColumn* col = it->second.get();
                 const size_t need_bytes = col->size_bytes() + (size_t)ci.byts;
+#if defined(MATRIX_USE_CUDA)
                 if (!col->grow_device_bytes(need_bytes)) return fail(400, "cuda reserve failed");
+#else
+                (void)need_bytes;
+                return fail(400, "load_raw requires CUDA build");
+#endif
             }
         }
 
@@ -2030,24 +2077,40 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
                 if (itv == table->vecs.end()) { rollback_entry(); return fail(400, "column mismatch"); }
                 VectorColumn* vc = itv->second.get();
                 const float* cdata = reinterpret_cast<const float*>(p);
+#if defined(MATRIX_USE_CUDA)
                 if (!vc->append_device_chunk(cdata, (size_t)chunk_rows, ci.metric == "cosine")) {
                     rollback_entry();
                     return fail(400, "cuda append failed");
                 }
+#else
+                (void)cdata;
+                rollback_entry();
+                return fail(400, "load_raw requires CUDA build");
+#endif
             } else if (ci.kind == "dict") {
                 auto it = table->dicts.find(ci.name);
                 if (it == table->dicts.end()) { rollback_entry(); return fail(400, "column mismatch"); }
+#if defined(MATRIX_USE_CUDA)
                 if (!it->second->codes.append_device_bytes(p, (size_t)ci.byts)) {
                     rollback_entry();
                     return fail(400, "cuda append failed");
                 }
+#else
+                rollback_entry();
+                return fail(400, "load_raw requires CUDA build");
+#endif
             } else { // u32/i64/f64
                 auto it = table->meta.find(ci.name);
                 if (it == table->meta.end()) { rollback_entry(); return fail(400, "column mismatch"); }
+#if defined(MATRIX_USE_CUDA)
                 if (!it->second->append_device_bytes(p, (size_t)ci.byts)) {
                     rollback_entry();
                     return fail(400, "cuda append failed");
                 }
+#else
+                rollback_entry();
+                return fail(400, "load_raw requires CUDA build");
+#endif
             }
         }
         table->rows = total;
@@ -2124,9 +2187,13 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
                 for (size_t si=0; si<S_agg; ++si) {
                     futs.push_back(std::async(std::launch::async, [&, si]() -> SAggRes {
                         SAggRes r;
+#if defined(MATRIX_USE_CUDA)
                         const int dev = gpu_ids_.empty() ? 0 : gpu_ids_[(int)si % (int)gpu_ids_.size()];
                         if (cudaSetDevice(dev) != cudaSuccess) { r.st = 500; r.jr = http_error_json("cudaSetDevice failed"); return r; }
                         r.jr = this->aggregate(matrixdb::shard_name(name,(int)si), body2, r.st);
+#else
+                        r.jr = this->aggregate(matrixdb::shard_name(name,(int)si), body2, r.st);
+#endif
                         return r;
                     }));
                 }
