@@ -1495,3 +1495,113 @@ __host__ inline bool matrix_gpu_vector_topk_dev_int8_clist_batched(
     if (!use_pre) { cudaFree(d_n); cudaFree(d_scores); cudaFree(d_ids); }
     return true;
 }
+
+
+__global__ void m21_ivf_pq_adc_kernel(
+    const uint8_t* codes, const float* adc, const uint32_t* ids,
+    int n_c, int m, int K,
+    float* out_s, uint32_t* out_i, int* out_n)
+{
+    const int KMAX = 128;
+    if (K <= 0) return;
+    if (K > KMAX) K = KMAX;
+    if (n_c <= 0 || m <= 0) return;
+    if (!codes || !adc || !out_s || !out_i || !out_n) return;
+
+    __shared__ float s_s[128];
+    __shared__ uint32_t s_i[128];
+    __shared__ int s_n;
+    __shared__ int s_lock;
+
+    if (threadIdx.x == 0) {
+        s_n = 0;
+        s_lock = 0;
+        for (int t = 0; t < KMAX; ++t) { s_s[t] = INFINITY; s_i[t] = 0xFFFFFFFFu; }
+    }
+    __syncthreads();
+
+    const int stride = (int)((size_t)gridDim.x * (size_t)blockDim.x);
+    for (int i = (int)((size_t)blockIdx.x * (size_t)blockDim.x + (size_t)threadIdx.x);
+         i < n_c; i += stride) {
+        const uint8_t* code = codes + (size_t)i * (size_t)m;
+        float dist = 0.0f;
+        for (int mi = 0; mi < m; ++mi) {
+            const uint8_t c = code[mi];
+            dist += adc[(size_t)mi * 256u + (size_t)c];
+        }
+        uint32_t row = ids ? ids[i] : (uint32_t)i;
+
+        while (atomicCAS(&s_lock, 0, 1) != 0) { }
+        int pos = -1;
+        if (s_n < K) {
+            pos = s_n++;
+        } else {
+            int worst = 0;
+            for (int t = 1; t < s_n; ++t) {
+                if (s_s[worst] < s_s[t]) worst = t;
+            }
+            if (dist < s_s[worst]) pos = worst;
+        }
+        if (pos >= 0) {
+            s_s[pos] = dist;
+            s_i[pos] = row;
+        }
+        __threadfence_block();
+        atomicExch(&s_lock, 0);
+    }
+    __syncthreads();
+
+    if (threadIdx.x == 0) {
+        for (int j = 0; j < s_n; ++j) {
+            const int dst = atomicAdd(out_n, 1);
+            out_s[dst] = s_s[j];
+            out_i[dst] = s_i[j];
+        }
+    }
+}
+
+__global__ void m21_tensor_topk_merge_kernel(
+    const float* d_scores, const uint32_t* d_ids_c, const int* d_qids,
+    int n_c, int m_c, int K, float* d_tk_s, uint32_t* d_tk_i)
+{
+    const int KMAX = 128;
+    if (K <= 0) return;
+    if (K > KMAX) K = KMAX;
+    const int j = (int)blockIdx.x;
+    if (j >= m_c) return;
+    const int q = d_qids[j];
+
+    __shared__ float s_s[128];
+    __shared__ uint32_t s_i[128];
+    __shared__ int s_lock;
+
+    if (threadIdx.x == 0) s_lock = 0;
+    for (int t = threadIdx.x; t < K; t += blockDim.x) {
+        s_s[t] = d_tk_s[(size_t)q * (size_t)K + (size_t)t];
+        s_i[t] = d_tk_i[(size_t)q * (size_t)K + (size_t)t];
+    }
+    __syncthreads();
+
+    for (int i = threadIdx.x; i < n_c; i += blockDim.x) {
+        const float sc = d_scores[(size_t)i + (size_t)j * (size_t)n_c];
+        const uint32_t id = d_ids_c[i];
+
+        while (atomicCAS(&s_lock, 0, 1) != 0) { }
+        int minp = 0;
+        for (int t = 1; t < K; ++t) {
+            if (matrix_vec_hit_better_dev(s_s[minp], s_i[minp], s_s[t], s_i[t])) minp = t;
+        }
+        if (matrix_vec_hit_better_dev(sc, id, s_s[minp], s_i[minp])) {
+            s_s[minp] = sc;
+            s_i[minp] = id;
+        }
+        __threadfence_block();
+        atomicExch(&s_lock, 0);
+    }
+    __syncthreads();
+
+    if (threadIdx.x < K) {
+        d_tk_s[(size_t)q * (size_t)K + (size_t)threadIdx.x] = s_s[threadIdx.x];
+        d_tk_i[(size_t)q * (size_t)K + (size_t)threadIdx.x] = s_i[threadIdx.x];
+    }
+}

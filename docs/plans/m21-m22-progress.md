@@ -46,3 +46,5 @@ debt cleanup, sm_61 0 spill, all verify_* 0, critics PASS, 1 L4 full run, push.
 ## Notes
 M21 Core done: gates green (BUILD 0 NO_SPILL, verify_m21_tensor_ivf 0, DELTA_REPLAY_OK). Critics PASS-with-debt x2. Debts: col_order unordered vs sorted claim (restart+append wrong-answer risk); corrupt-delta serve-inflated (fail-loud TODO); bench batch no assert/sample (conc has it); CPU-merge vs GPU kernel; cache call-site passing partial (GEMM direct map used). A2/B1/B2/C pending.<|end|><|start|><|start|>assistant to=shell<|channel|>analysis <|constrain|>xml<|message|><rfl:parameter name="command">
 cd /home/appusai/Documents/Projects/matrixdb && git add -- src/ivf_index.hpp http_server.hpp docs/plans/m21-m22-progress.md docs/plans/m21-m22-plan.md && git commit -m "Wave2 partial: Pre D1/D2 + M21 A1a cluster cache (P2200 BUILD 0)" -m "Unwired cache, no QPS yet; remaining Tensor/PQ/SQL/L4 pending." && echo "---PUSH---" && git push origin main; echo "PUSH_EXIT=$?"; echo "---LOG---"; git log --oneline -4M21 Core done, critics PASS-with-debt
+
+| M21b | done | critics PASS-with-debt |

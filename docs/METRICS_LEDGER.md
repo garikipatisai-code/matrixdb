@@ -486,3 +486,15 @@ b1c7dd7, 387853d, 52cdfd7, 3bcb057, 690da12, 004a18d, f25abde, 0d0ff2a, ed600ae,
 - Debts: CPU-merge vs GPU kernel; cache call-site passing partial (GEMM direct map used).
 ## §M21-P2200
 M21 0 N5000 B32/64 FP16/INT8 mult 11-18x batch ~10874-14778 vs serial ~772-839, smoke qps_batch 259.19 qps_conc_single, DELTA_REPLAY_OK, spill 0, debts: col_order unordered, corrupt-delta inflate, bench-batch assert, CPU-merge, int-length size_t.
+
+## M21b-P2200
+- GPU merge kernel dead; CPU-merge 11-18x
+- delta fail-loud + sorted
+- PQ build pq_m16 pq_bytes N*16; 16x FP16 / 8x INT8; raw 1.0 rerank 1.0; FALLBACK; ADC-debt
+- INT8 D2H fix
+- bench conc ok / wall + assert
+- spill 0
+- debts: merge unwired
+- ADC/rerank unwired (API flag)
+- delta stderr-only
+- int/size_t, rows INT_MAX

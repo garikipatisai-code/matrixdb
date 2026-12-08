@@ -73,6 +73,12 @@ struct M12Table {
     void *ivf_centroids_d = nullptr;   // float[nlist*dim]
     uint32_t *ivf_ids_d = nullptr;     // row ids sorted by cluster, [rows]
     uint32_t *ivf_off_d = nullptr;     // cluster offsets, [nlist+1]
+    // M21b PQ (additive). Codebooks + codes on host; device mirrors.
+    int ivf_pq_m = 0;
+    std::vector<float> pq_codebooks;   // [m*256*d_sub]
+    std::vector<uint8_t> pq_codes;     // [rows*m] cluster-contiguous
+    void *pq_codes_d = nullptr;
+    void *pq_cb_d = nullptr;
     // M18.5: streaming load contract (total_rows required for appends).
     bool load_has_total_rows = false;
     uint64_t load_total_rows = 0;
@@ -80,6 +86,7 @@ struct M12Table {
 
 #if defined(MATRIX_USE_CUDA)
 #include "src/ivf_index.hpp"
+#include "compute_cuda.cuh"   // M21b T1b: m21_tensor_topk_merge_kernel
 #endif
 
 class HttpServer {
@@ -497,10 +504,13 @@ private:
         if (table->ivf_centroids_d) { cudaFree(table->ivf_centroids_d); table->ivf_centroids_d = nullptr; }
         if (table->ivf_ids_d)       { cudaFree(table->ivf_ids_d);       table->ivf_ids_d = nullptr; }
         if (table->ivf_off_d)       { cudaFree(table->ivf_off_d);       table->ivf_off_d = nullptr; }
+        if (table->pq_codes_d)      { cudaFree(table->pq_codes_d);      table->pq_codes_d = nullptr; }
+        if (table->pq_cb_d)         { cudaFree(table->pq_cb_d);         table->pq_cb_d = nullptr; }
 #endif
         table->ivf_built = false;
         table->ivf_nlist = 0;
         table->ivf_dim = 0;
+        table->ivf_pq_m = 0; table->pq_codebooks.clear(); table->pq_codes.clear();
         table->load_has_total_rows = false;
         table->load_total_rows = 0;
         table->rows = rows;
@@ -738,16 +748,26 @@ if (true) { if (mw->comp && colp->size_bytes()/rows==4) mw->comp->compact_once((
             kv.second = std::move(nvc);
         }
 
-        // Rebuild u32 meta columns. Delta layout: for each row, all meta cols in table->meta iteration order, then dict cols.
-        // So stride = meta_count + dict_count.
+        // Rebuild u32 meta columns. Delta layout: col_order index.
         const size_t meta_count = table->meta.size();
         const size_t dict_count = table->dicts.size();
-        const size_t stride = meta_count + dict_count;
-        size_t meta_idx = 0;
+        const size_t stride = table->delta_.col_order.empty() ? (meta_count + dict_count) : table->delta_.col_order.size();
         for (auto& kv : table->meta) {
             const std::string& cname = kv.first;
             TieredColumn* col = kv.second.get();
-            if (!col) { meta_idx++; continue; }
+            if (!col) { continue; }
+            // col_order offset for this meta column.
+            size_t coff = (size_t)-1;
+            if (!table->delta_.col_order.empty()) {
+                for (size_t ci = 0; ci < table->delta_.col_order.size(); ++ci) {
+                    if (table->delta_.col_order[ci] == cname) { coff = ci; break; }
+                }
+            } else {
+                // fallback: meta_idx in unordered order
+                size_t mi = 0;
+                for (auto& kv2 : table->meta) { if (kv2.first == cname) { coff = mi; break; } ++mi; }
+            }
+            if (coff == (size_t)-1) continue;
             const bool width8 = (base_n > 0 && col->size_bytes() == base_n * 8);
             if (width8) {
                 std::vector<uint64_t> host;
@@ -760,7 +780,7 @@ if (true) { if (mw->comp && colp->size_bytes()/rows==4) mw->comp->compact_once((
                     for (uint32_t r : keep_base) if (r < base_host.size()) host.push_back(base_host[r]);
                 }
                 for (uint32_t di : keep_delta) {
-                    size_t off = (size_t)di * stride + meta_idx;
+                    size_t off = (size_t)di * stride + coff;
                     if (off < table->delta_.u32meta.size()) host.push_back((uint64_t)table->delta_.u32meta[off]);
                     else host.push_back(0);
                 }
@@ -792,7 +812,7 @@ if (true) { if (mw->comp && colp->size_bytes()/rows==4) mw->comp->compact_once((
                 }
                 // delta
                 for (uint32_t di : keep_delta) {
-                    size_t off = (size_t)di * stride + meta_idx;
+                    size_t off = (size_t)di * stride + coff;
                     if (off < table->delta_.u32meta.size()) host.push_back(table->delta_.u32meta[off]);
                     else host.push_back(0);
                 }
@@ -810,15 +830,23 @@ if (true) { if (mw->comp && colp->size_bytes()/rows==4) mw->comp->compact_once((
                     kv.second = std::move(nc);
                 }
             }
-            meta_idx++;
         }
 
         // Rebuild dict code columns.
-        size_t dict_idx = 0;
         for (auto& kv : table->dicts) {
             const std::string& cname = kv.first;
             DictStringColumn* dc = kv.second.get();
-            if (!dc) { dict_idx++; continue; }
+            if (!dc) { continue; }
+            size_t coff = (size_t)-1;
+            if (!table->delta_.col_order.empty()) {
+                for (size_t ci = 0; ci < table->delta_.col_order.size(); ++ci) {
+                    if (table->delta_.col_order[ci] == cname) { coff = ci; break; }
+                }
+            } else {
+                size_t di = meta_count;
+                for (auto& kv2 : table->dicts) { if (kv2.first == cname) { coff = di; break; } ++di; }
+            }
+            if (coff == (size_t)-1) continue;
             std::vector<uint32_t> host;
             host.reserve(new_rows);
             if (base_n > 0) {
@@ -829,7 +857,7 @@ if (true) { if (mw->comp && colp->size_bytes()/rows==4) mw->comp->compact_once((
                 for (uint32_t r : keep_base) if (r < base_host.size()) host.push_back(base_host[r]);
             }
             for (uint32_t di : keep_delta) {
-                size_t off = (size_t)di * stride + meta_count + dict_idx;
+                size_t off = (size_t)di * stride + coff;
                 if (off < table->delta_.u32meta.size()) host.push_back(table->delta_.u32meta[off]);
                 else host.push_back(0);
             }
@@ -841,10 +869,21 @@ if (true) { if (mw->comp && colp->size_bytes()/rows==4) mw->comp->compact_once((
             if (!host.empty()) {
                 old->codes.append_device_bytes((const unsigned char*)host.data(), codes_bytes);
             }
-            dict_idx++;
         }
 
         // Update rows, clear delta, reset tombstones
+        // Rebuild col_order sorted (compact rebuild).
+        {
+            std::vector<std::string> _mn, _dn;
+            for (auto& kv : table->meta) _mn.push_back(kv.first);
+            for (auto& kv : table->dicts) _dn.push_back(kv.first);
+            std::sort(_mn.begin(), _mn.end());
+            std::sort(_dn.begin(), _dn.end());
+            table->delta_.col_order.clear();
+            for (auto& _s : _mn) table->delta_.col_order.push_back(_s);
+            for (auto& _s : _dn) table->delta_.col_order.push_back(_s);
+            table->delta_.col_meta_n = table->meta.size();
+        }
         table->rows = new_rows;
         table->delta_.vecs.clear();
         table->delta_.u32meta.clear();
@@ -873,8 +912,11 @@ if (true) { if (mw->comp && colp->size_bytes()/rows==4) mw->comp->compact_once((
             if (table->ivf_centroids_d) { cudaFree(table->ivf_centroids_d); table->ivf_centroids_d = nullptr; }
             if (table->ivf_ids_d)       { cudaFree(table->ivf_ids_d);       table->ivf_ids_d = nullptr; }
             if (table->ivf_off_d)       { cudaFree(table->ivf_off_d);       table->ivf_off_d = nullptr; }
+            if (table->pq_codes_d)      { cudaFree(table->pq_codes_d);      table->pq_codes_d = nullptr; }
+            if (table->pq_cb_d)         { cudaFree(table->pq_cb_d);         table->pq_cb_d = nullptr; }
 #endif
             table->ivf_built = false; table->ivf_nlist = 0; table->ivf_dim = 0;
+            table->ivf_pq_m = 0; table->pq_codebooks.clear(); table->pq_codes.clear();
             if (nlist > 0 && (int64_t)table->rows >= nlist && cublas_h_) {
                 std::string ierr;
                 if (!m18_build_ivf(*table, nlist, ierr, cublas_h_, &cublas_mu_)) {
@@ -915,6 +957,11 @@ if (true) { if (mw->comp && colp->size_bytes()/rows==4) mw->comp->compact_once((
         if (!nv || nv->t != JVal::NUM) return fail(400, "missing nlist");
         const int nlist = (int)jnum(nv);
         if (nlist < 1 || nlist > 4096) return fail(400, "bad nlist");
+        int pq_m = 0;
+        const JVal* pmv = jget(root, "pq_m");
+        if (pmv && pmv->t == JVal::NUM) pq_m = (int)jnum(pmv);
+        if (pq_m < 0) return fail(400, "bad pq_m");
+        if (pq_m > 128) return fail(400, "bad pq_m");
         std::shared_ptr<M12Table> table;
         {
             std::lock_guard<std::mutex> lk(tables_mu_);
@@ -925,10 +972,125 @@ if (true) { if (mw->comp && colp->size_bytes()/rows==4) mw->comp->compact_once((
         std::lock_guard<std::mutex> tlk(table->mu);
         auto vit = table->vecs.find("v");
         if (vit == table->vecs.end() || !vit->second) return fail(400, "missing vec v");
+        if (pq_m > 0) {
+            int dim0 = (int)vit->second->dim();
+            if (dim0 <= 0 || dim0 % pq_m != 0) return fail(400, "bad pq_m");
+        }
         if ((int64_t)table->rows < (int64_t)nlist) return fail(400, "rows < nlist");
         std::string err;
         if (!cublas_h_) return fail(400, "cublas handle null");
+#if defined(MATRIX_USE_CUDA)
+        if (table->pq_codes_d) { cudaFree(table->pq_codes_d); table->pq_codes_d = nullptr; }
+        if (table->pq_cb_d) { cudaFree(table->pq_cb_d); table->pq_cb_d = nullptr; }
+#endif
+        table->ivf_pq_m = 0; table->pq_codebooks.clear(); table->pq_codes.clear();
         if (!m18_build_ivf(*table, nlist, err, cublas_h_, &cublas_mu_)) return fail(400, err.empty() ? "build_ivf failed" : err.c_str());
+        int pq_bytes = 0;
+        if (pq_m > 0) {
+            VectorColumn* vc = vit->second.get();
+            int D = (int)vc->dim();
+            int rows = (int)vc->rows();
+            int d_sub = D / pq_m;
+            int sample_n = std::min(rows, 65536);
+            table->pq_codebooks.assign((size_t)pq_m * 256 * (size_t)d_sub, 0.0f);
+            auto get_row = [&](int r, std::vector<float>& out) {
+                out.assign(D, 0.0f);
+                if (vc->dtype() == VectorColumn::DType::FP32) {
+                    const float* p = vc->device_ptr();
+                    if (p) {
+                        std::vector<float> tmp(D);
+                        cudaMemcpy(tmp.data(), p + (size_t)r * D, (size_t)D * sizeof(float), cudaMemcpyDeviceToHost);
+                        out = tmp;
+                    }
+                } else if (vc->dtype() == VectorColumn::DType::FP16) {
+                    const __half* p = static_cast<const __half*>(vc->device_fp16());
+                    if (p) {
+                        std::vector<__half> tmp(D);
+                        cudaMemcpy(tmp.data(), p + (size_t)r * D, (size_t)D * sizeof(__half), cudaMemcpyDeviceToHost);
+                        for (int d = 0; d < D; ++d) out[d] = __half2float(tmp[d]);
+                    }
+                } else {
+                    const int8_t* p = static_cast<const int8_t*>(vc->device_int8());
+                    const float* sc = vc->scale();
+                    if (p) {
+                        std::vector<int8_t> tmp(D);
+                        cudaMemcpy(tmp.data(), p + (size_t)r * D, (size_t)D * sizeof(int8_t), cudaMemcpyDeviceToHost);
+                        float s = 1.0f;
+                        if (sc) cudaMemcpy(&s, sc + r, sizeof(float), cudaMemcpyDeviceToHost);
+                        for (int d = 0; d < D; ++d) out[d] = s * (float)tmp[d];
+                    }
+                }
+            };
+            std::vector<int> sample_rows(sample_n);
+            for (int j = 0; j < sample_n; ++j) sample_rows[j] = (int)((size_t)j * (size_t)rows / (size_t)sample_n);
+            for (int mi = 0; mi < pq_m; ++mi) {
+                int off = mi * d_sub;
+                float* cb = table->pq_codebooks.data() + (size_t)mi * 256 * (size_t)d_sub;
+                for (int c = 0; c < 256; ++c) {
+                    int si = c % sample_n;
+                    std::vector<float> row(D);
+                    get_row(sample_rows[si], row);
+                    for (int d = 0; d < d_sub; ++d) cb[(size_t)c * d_sub + d] = row[off + d];
+                }
+                std::vector<int> assign(sample_n, 0);
+                for (int it = 0; it < 10; ++it) {
+                    for (int s = 0; s < sample_n; ++s) {
+                        std::vector<float> row(D);
+                        get_row(sample_rows[s], row);
+                        int best = 0; float bestd = 1e30f;
+                        for (int c = 0; c < 256; ++c) {
+                            float acc = 0.0f;
+                            for (int d = 0; d < d_sub; ++d) { float diff = row[off + d] - cb[(size_t)c * d_sub + d]; acc += diff * diff; }
+                            if (acc < bestd) { bestd = acc; best = c; }
+                        }
+                        assign[s] = best;
+                    }
+                    std::vector<float> sums((size_t)256 * d_sub, 0.0f);
+                    std::vector<int> cnt(256, 0);
+                    for (int s = 0; s < sample_n; ++s) {
+                        std::vector<float> row(D);
+                        get_row(sample_rows[s], row);
+                        int c = assign[s];
+                        cnt[c]++;
+                        for (int d = 0; d < d_sub; ++d) sums[(size_t)c * d_sub + d] += row[off + d];
+                    }
+                    for (int c = 0; c < 256; ++c) {
+                        if (cnt[c] > 0) {
+                            for (int d = 0; d < d_sub; ++d) cb[(size_t)c * d_sub + d] = sums[(size_t)c * d_sub + d] / (float)cnt[c];
+                        }
+                    }
+                }
+            }
+            std::vector<uint32_t> h_ids((size_t)rows, 0);
+            if (table->ivf_ids_d) cudaMemcpy(h_ids.data(), table->ivf_ids_d, (size_t)rows * sizeof(uint32_t), cudaMemcpyDeviceToHost);
+            else for (int i = 0; i < rows; ++i) h_ids[i] = (uint32_t)i;
+            table->pq_codes.assign((size_t)rows * (size_t)pq_m, 0);
+            for (int pos = 0; pos < rows; ++pos) {
+                int r = (int)h_ids[pos];
+                std::vector<float> row(D);
+                get_row(r, row);
+                for (int mi = 0; mi < pq_m; ++mi) {
+                    int off = mi * d_sub;
+                    const float* cb = table->pq_codebooks.data() + (size_t)mi * 256 * (size_t)d_sub;
+                    int best = 0; float bestd = 1e30f;
+                    for (int c = 0; c < 256; ++c) {
+                        float acc = 0.0f;
+                        for (int d = 0; d < d_sub; ++d) { float diff = row[off + d] - cb[(size_t)c * d_sub + d]; acc += diff * diff; }
+                        if (acc < bestd) { bestd = acc; best = c; }
+                    }
+                    table->pq_codes[(size_t)pos * pq_m + mi] = (uint8_t)best;
+                }
+            }
+#if defined(MATRIX_USE_CUDA)
+            cudaMalloc(&table->pq_codes_d, (size_t)rows * (size_t)pq_m);
+            if (table->pq_codes_d) cudaMemcpy(table->pq_codes_d, table->pq_codes.data(), (size_t)rows * (size_t)pq_m, cudaMemcpyHostToDevice);
+            size_t cb_bytes = (size_t)pq_m * 256 * (size_t)d_sub * sizeof(float);
+            cudaMalloc(&table->pq_cb_d, cb_bytes);
+            if (table->pq_cb_d) cudaMemcpy(table->pq_cb_d, table->pq_codebooks.data(), cb_bytes, cudaMemcpyHostToDevice);
+#endif
+            table->ivf_pq_m = pq_m;
+            pq_bytes = rows * pq_m;
+        }
         persist_table_locked(*table, name);
         // M18.5: defensive OOM check on involved vec column
         {
@@ -937,7 +1099,7 @@ if (true) { if (mw->comp && colp->size_bytes()/rows==4) mw->comp->compact_once((
                 return fail(400, "cudaMalloc failed");
         }
         status = 200;
-        return std::string("{\"ok\":true,\"nlist\":") + std::to_string(nlist) + ",\"iters\":15}";
+        return std::string("{\"ok\":true,\"nlist\":") + std::to_string(nlist) + ",\"iters\":15,\"pq_m\":" + std::to_string(table->ivf_pq_m) + ",\"pq_bytes\":" + std::to_string(pq_bytes) + "}";
     }
 
     std::string load_chunk(const std::string& name, const std::string& body, int& status) {
@@ -1178,8 +1340,11 @@ if (true) { if (mw->comp && colp->size_bytes()/rows==4) mw->comp->compact_once((
             if (table->ivf_centroids_d) { cudaFree(table->ivf_centroids_d); table->ivf_centroids_d = nullptr; }
             if (table->ivf_ids_d)       { cudaFree(table->ivf_ids_d);       table->ivf_ids_d = nullptr; }
             if (table->ivf_off_d)       { cudaFree(table->ivf_off_d);       table->ivf_off_d = nullptr; }
+            if (table->pq_codes_d)      { cudaFree(table->pq_codes_d);      table->pq_codes_d = nullptr; }
+            if (table->pq_cb_d)         { cudaFree(table->pq_cb_d);         table->pq_cb_d = nullptr; }
             #endif
             table->ivf_built = false; table->ivf_nlist = 0; table->ivf_dim = 0;
+            table->ivf_pq_m = 0; table->pq_codebooks.clear(); table->pq_codes.clear();
             persist_table_locked(*table, name);
             status = 200;
             return std::string("{\"ok\":true,\"rows\":") + std::to_string(total2) +
@@ -1221,8 +1386,11 @@ if (true) { if (mw->comp && colp->size_bytes()/rows==4) mw->comp->compact_once((
             if (table->ivf_centroids_d) { cudaFree(table->ivf_centroids_d); table->ivf_centroids_d = nullptr; }
             if (table->ivf_ids_d)       { cudaFree(table->ivf_ids_d);       table->ivf_ids_d = nullptr; }
             if (table->ivf_off_d)       { cudaFree(table->ivf_off_d);       table->ivf_off_d = nullptr; }
+            if (table->pq_codes_d)      { cudaFree(table->pq_codes_d);      table->pq_codes_d = nullptr; }
+            if (table->pq_cb_d)         { cudaFree(table->pq_cb_d);         table->pq_cb_d = nullptr; }
 #endif
             table->ivf_built = false; table->ivf_nlist = 0; table->ivf_dim = 0;
+            table->ivf_pq_m = 0; table->pq_codebooks.clear(); table->pq_codes.clear();
             table->load_has_total_rows = true;
             table->load_total_rows = total_rows;
             uint32_t colIndex = 0;  // descriptor index across meta+dict cols (WAL col_id), mirrors load_raw
@@ -1466,7 +1634,10 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
             if (table->ivf_centroids_d) { cudaFree(table->ivf_centroids_d); table->ivf_centroids_d = nullptr; }
             if (table->ivf_ids_d)       { cudaFree(table->ivf_ids_d);       table->ivf_ids_d = nullptr; }
             if (table->ivf_off_d)       { cudaFree(table->ivf_off_d);       table->ivf_off_d = nullptr; }
+            if (table->pq_codes_d)      { cudaFree(table->pq_codes_d);      table->pq_codes_d = nullptr; }
+            if (table->pq_cb_d)         { cudaFree(table->pq_cb_d);         table->pq_cb_d = nullptr; }
             table->ivf_built = false; table->ivf_nlist = 0; table->ivf_dim = 0;
+            table->ivf_pq_m = 0; table->pq_codebooks.clear(); table->pq_codes.clear();
         }
 #endif
         // M18.5: OOM check after appends (each chunk, incl. finalizing)
@@ -1630,21 +1801,14 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
         // M20: fold delta_ rows (u32 meta/dict lanes only) into aggregate; excludes tomb_. i64/f64 AGG_DEBT.
         const size_t delta_n = delta_n_agg;
         const size_t delta_base = delta_base_agg;
-        const size_t meta_stride = table->delta_.col_order.empty() ? (table->meta.size() + table->dicts.size()) : table->delta_.col_order.size();
+        const size_t meta_stride = table->delta_.col_order.size();
         const size_t col_meta_n_agg = table->delta_.col_meta_n ? table->delta_.col_meta_n : table->meta.size();
         auto delta_u32_off = [&](const std::string& cname, bool is_dict) -> size_t {
-            // Deterministic: use delta_.col_order index when available.
-            if (!table->delta_.col_order.empty()) {
-                for (size_t i = 0; i < table->delta_.col_order.size(); ++i) {
-                    if (table->delta_.col_order[i] == cname) return i;
-                }
-            }
-            // Fallback: sorted meta then sorted dict (matches col_order construction).
-            size_t k = 0;
-            if (is_dict) {
-                for (auto& kv : table->dicts) { if (kv.first == cname) return table->meta.size() + k; ++k; }
-            } else {
-                for (auto& kv : table->meta) { if (kv.first == cname) return k; ++k; }
+            (void)is_dict;
+            // col_order index only.
+            if (table->delta_.col_order.empty()) return (size_t)-1;
+            for (size_t i = 0; i < table->delta_.col_order.size(); ++i) {
+                if (table->delta_.col_order[i] == cname) return i;
             }
             return (size_t)-1;
         };
@@ -1755,7 +1919,8 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
                                  int* d_mask,
                                  std::vector<std::vector<std::pair<float,uint32_t>>>& out_hits,
                                  double& total_gpu_ms_out,
-                                 int& nprobe_out, bool& use_ivf_out) {
+                                 int& nprobe_out, bool& use_ivf_out,
+                                  int rerank_k = 0) {
 #if defined(MATRIX_USE_CUDA)
         const int B = (int)queries_in.size();
         out_hits.assign((size_t)B, {});
@@ -2482,7 +2647,8 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
                                const uint32_t* const* d_fptrs, const M10Filter* d_fs, int fM,
                                int* d_mask,
                                std::vector<std::pair<float,uint32_t>>& hits,
-                               double& gpu_ms_out) {
+                               double& gpu_ms_out,
+                           int rerank_k = 0) {
 #if defined(MATRIX_USE_CUDA)
         int nprobe = nprobe_req;
         bool use_ivf = (nprobe > 0 && table.ivf_built);
@@ -3467,17 +3633,23 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
         }
         // META/DICT: deterministic col_order (sorted meta names + sorted dict names).
         if (table->delta_.col_order.empty()) {
-            for (auto& kv : table->meta) table->delta_.col_order.push_back(kv.first);
-            for (auto& kv : table->dicts) table->delta_.col_order.push_back(kv.first);
+            std::vector<std::string> _mn, _dn;
+            for (auto& kv : table->meta) _mn.push_back(kv.first);
+            for (auto& kv : table->dicts) _dn.push_back(kv.first);
+            std::sort(_mn.begin(), _mn.end());
+            std::sort(_dn.begin(), _dn.end());
+            for (auto& _s : _mn) table->delta_.col_order.push_back(_s);
+            for (auto& _s : _dn) table->delta_.col_order.push_back(_s);
             table->delta_.col_meta_n = table->meta.size();
         }
-        // Push u32meta in col_order: meta then dict.
-        for (auto& kv : table->meta) {
-            (void)kv.second;
-            table->delta_.u32meta.push_back((uint32_t)meta_vals[kv.first]);
-        }
-        for (auto& kv : table->dicts) {
-            table->delta_.u32meta.push_back((uint32_t)dict_vals[kv.first]);
+        // Push u32meta in col_order: meta then dict (via col_order index only).
+        for (const std::string& _cname : table->delta_.col_order) {
+            auto _mit = table->meta.find(_cname);
+            if (_mit != table->meta.end()) {
+                table->delta_.u32meta.push_back((uint32_t)meta_vals[_cname]);
+            } else {
+                table->delta_.u32meta.push_back((uint32_t)dict_vals[_cname]);
+            }
         }
         table->delta_.nrows_++;
 
@@ -3943,6 +4115,7 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
 
 #if defined(MATRIX_USE_CUDA)
             {
+                const size_t _table_base_rows = (size_t)t->rows;
                 FILE* _df = fopen((root + "/delta.bin").c_str(), "rb");
                 if (_df) {
                     uint32_t _mg = 0;
@@ -3991,6 +4164,19 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
                             if (_u32.size() != (size_t)_nrows * (size_t)_stride) _ok = false;
                             if (_ok && _col_order_count != _stride) _ok = false;
                             if (_ok && _col_meta_n > _stride) _ok = false;
+                            // set-equals + sorted live meta+dicts
+                            if (_ok) {
+                                std::vector<std::string> _exp;
+                                std::vector<std::string> _mn,_dn;
+                                for (auto& kv : t->meta) _mn.push_back(kv.first);
+                                for (auto& kv : t->dicts) _dn.push_back(kv.first);
+                                std::sort(_mn.begin(),_mn.end());
+                                std::sort(_dn.begin(),_dn.end());
+                                for (auto& _x : _mn) _exp.push_back(_x);
+                                for (auto& _x : _dn) _exp.push_back(_x);
+                                if (_col_order != _exp) _ok = false;
+                                if (_ok && (size_t)_col_meta_n != t->meta.size()) _ok = false;
+                            }
                         }
                     }
                     if (_ok) {
@@ -4015,10 +4201,21 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
                                 _nd = nullptr;
                             } else {
                                 cudaFree(_nd);
+                                _ok = false;
                             }
                         } else {
                             if (_nd) cudaFree(_nd);
+                            _ok = false;
                         }
+                    }
+                    if (!_ok) {
+                        fprintf(stderr, "M21b: corrupt delta.bin for table; dropping delta\n");
+                        t->rows = _table_base_rows;
+                        t->delta_.nrows_ = 0;
+                        t->delta_.vecs.clear();
+                        t->delta_.u32meta.clear();
+                        t->delta_.col_order.clear();
+                        remove((root + "/delta.bin").c_str());
                     }
                     fclose(_df);
                 }
