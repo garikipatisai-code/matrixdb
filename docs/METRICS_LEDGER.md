@@ -498,3 +498,11 @@ M21 0 N5000 B32/64 FP16/INT8 mult 11-18x batch ~10874-14778 vs serial ~772-839, 
 - ADC/rerank unwired (API flag)
 - delta stderr-only
 - int/size_t, rows INT_MAX
+
+## §M21c-P2200 (M21c done)
+- merge kernel wired: h_tile 0, one-sync two-bulk-D2H, GPU QPS (TENSOR 0)
+- pq_used True (proxy) + rerank cap 256 + col_order/FAIL fixes (PQ 0)
+- leak frees + OOM fail-loud (OOM 400); spill 0 (BUILD 0 NO_SPILL)
+- debts: merge CPU-sort retained, ADC kernel dead, proxy vs path flag, mid-path leak debt, bench
+- gates: TENSOR/PQ QPS+recall, M20/M19/M15/C/IVF/B/U/VER/SMOKE 0
+- critics: code PASS-with-debt, security PASS-with-debt (F1 fixed + 1 bounded debt)

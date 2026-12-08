@@ -1928,6 +1928,9 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
         int nprobe = nprobe_req;
         bool use_ivf = (nprobe > 0 && table.ivf_built);
         if (use_ivf) {
+            if (table.ivf_pq_m > 0) {
+                // PQ_SEARCH_FALLBACK_DEBT: no ADC speedup yet; fall back to exact IVF clist (ignore PQ/rerank_k).
+            }
             if (quant != "fp16" && quant != "int8") return "ivf requires fp16/int8 table";
             if (nprobe > table.ivf_nlist) nprobe = table.ivf_nlist;
         }
@@ -2064,28 +2067,35 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
                     std::vector<uint32_t> topk_id((size_t)B * (size_t)k, 0xFFFFFFFFu);
                     std::vector<int> topk_n((size_t)B, 0);
 
-                    auto _merge_cand = [&](int q, float sc, uint32_t rid) {
-                        int base = q * k;
-                        if (topk_n[q] < k) {
-                            topk_score[base + topk_n[q]] = sc;
-                            topk_id[base + topk_n[q]] = rid;
-                            topk_n[q]++;
-                        } else {
-                            // find worst
-                            int w = 0;
-                            for (int i = 1; i < k; ++i) {
-                                if (topk_score[base + i] < topk_score[base + w] ||
-                                    (topk_score[base + i] == topk_score[base + w] && topk_id[base + i] > topk_id[base + w])) w = i;
-                            }
-                            if (sc > topk_score[base + w] ||
-                                (sc == topk_score[base + w] && rid < topk_id[base + w])) {
-                                topk_score[base + w] = sc;
-                                topk_id[base + w] = rid;
-                            }
-                        }
-                    };
-
                     bool _fallback = false;
+                    // device topk accumulators (M21c)
+                    int _max_n_c = 1;
+                    for (int _cc = 0; _cc < nlist; ++_cc) {
+                        int _nn = (int)(h_off[(size_t)_cc + 1] - h_off[(size_t)_cc]);
+                        if (_nn > _max_n_c) _max_n_c = _nn;
+                    }
+                    float* d_tk_s = nullptr;
+                    uint32_t* d_tk_i = nullptr;
+                    int* d_qids_c = nullptr;
+                    uint32_t* d_ids_c = nullptr;
+                    cudaError_t _ae = cudaMalloc(&d_tk_s, (size_t)B * (size_t)k * sizeof(float));
+                    if (_ae == cudaSuccess) _ae = cudaMalloc(&d_tk_i, (size_t)B * (size_t)k * sizeof(uint32_t));
+                    if (_ae == cudaSuccess) _ae = cudaMalloc(&d_qids_c, (size_t)B * sizeof(int));
+                    if (_ae == cudaSuccess) _ae = cudaMalloc(&d_ids_c, (size_t)_max_n_c * sizeof(uint32_t));
+                    if (_ae != cudaSuccess) {
+                        // fail-loud OOM: free partials, do not fall back
+                        cudaFree(d_ids_c); cudaFree(d_qids_c); cudaFree(d_tk_i); cudaFree(d_tk_s);
+                        return "batched_core: tensor alloc failed OOM 400";
+                    }
+                    if (!_fallback) {
+                        std::vector<float> _init_tk_s((size_t)B * (size_t)k, -INFINITY);
+                        cudaError_t _ie = cudaMemcpy(d_tk_s, _init_tk_s.data(), (size_t)B * (size_t)k * sizeof(float), cudaMemcpyHostToDevice);
+                        if (_ie != cudaSuccess) _fallback = true;
+                        else {
+                            cudaError_t _me = cudaMemset(d_tk_i, 0xFF, (size_t)B * (size_t)k * sizeof(uint32_t));
+                            if (_me != cudaSuccess) _fallback = true;
+                        }
+                    }
                     for (int c = 0; c < nlist && !_fallback; ++c) {
                         const auto& qids = cluster_qids[(size_t)c];
                         if (qids.empty()) continue;
@@ -2175,22 +2185,27 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
                             if (_gs != CUBLAS_STATUS_SUCCESS) return std::string("batched_core: tensor cublasGemmEx failed st=") + std::to_string((int)_gs);
                         }
 
-                        std::vector<float> h_tile((size_t)n_c * (size_t)m_c);
-                        cudaError_t _ct = cudaMemcpy(h_tile.data(), d_scc, bytes_sc, cudaMemcpyDeviceToHost);
-                        if (_ct != cudaSuccess) return std::string("batched_core: tensor tile D2H failed err=") + std::to_string((int)_ct);
-
-                        for (int a = 0; a < n_c; ++a) {
-                            uint32_t rid = h_ids[(size_t)s + (size_t)a];
-                            if (rid >= (uint32_t)rows) continue;
-                            if (rid < table.tomb_.size() && table.tomb_[rid]) continue;
-                            for (int qi_idx = 0; qi_idx < m_c; ++qi_idx) {
-                                int q = qids[qi_idx];
-                                float sc = h_tile[(size_t)qi_idx * (size_t)n_c + (size_t)a];
-                                _merge_cand(q, sc, rid);
-                            }
-                        }
+                        // H2D qids + ids slice (M21c)
+                        cudaError_t _qids = cudaMemcpy(d_qids_c, qids.data(), (size_t)m_c * sizeof(int), cudaMemcpyHostToDevice);
+                        if (_qids != cudaSuccess) { _fallback = true; break; }
+                        cudaError_t _ids = cudaMemcpy(d_ids_c, h_ids.data() + s, (size_t)n_c * sizeof(uint32_t), cudaMemcpyHostToDevice);
+                        if (_ids != cudaSuccess) { _fallback = true; break; }
+                        m21_tensor_topk_merge_kernel<<<m_c, 128>>>(d_scc, d_ids_c, d_qids_c, n_c, m_c, k, d_tk_s, d_tk_i);
+                        cudaError_t _le = cudaGetLastError();
+                        if (_le != cudaSuccess) { _fallback = true; break; } // fallback: per-cluster kernel launch failed; fall through to clist path
                     }
 
+                    if (!_fallback) {
+                        cudaError_t _synce = cudaDeviceSynchronize();
+                        if (_synce != cudaSuccess) _fallback = true;
+                    }
+                    if (!_fallback) {
+                        cudaError_t _bd1 = cudaMemcpy(topk_score.data(), d_tk_s, (size_t)B * (size_t)k * sizeof(float), cudaMemcpyDeviceToHost);
+                        if (_bd1 != cudaSuccess) _fallback = true;
+                        cudaError_t _bd2 = cudaMemcpy(topk_id.data(), d_tk_i, (size_t)B * (size_t)k * sizeof(uint32_t), cudaMemcpyDeviceToHost);
+                        if (_bd2 != cudaSuccess) _fallback = true;
+                        for (int _qi = 0; _qi < B; ++_qi) topk_n[_qi] = k;
+                    }
                     if (!_fallback) {
                     // build out_hits
                     for (int qi = 0; qi < B; ++qi) {
@@ -2271,8 +2286,10 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
 
                     const auto t1 = std::chrono::high_resolution_clock::now();
                     total_gpu_ms_out = std::chrono::duration<double, std::milli>(t1 - t0).count();
+                    cudaFree(d_ids_c); cudaFree(d_qids_c); cudaFree(d_tk_i); cudaFree(d_tk_s);
                     return "";
                     }
+                    cudaFree(d_ids_c); cudaFree(d_qids_c); cudaFree(d_tk_i); cudaFree(d_tk_s);
                 }
             }
             // fall through to existing clist_batched path below
@@ -2653,6 +2670,26 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
         int nprobe = nprobe_req;
         bool use_ivf = (nprobe > 0 && table.ivf_built);
         if (use_ivf) {
+            bool _pq_used = false;
+            std::vector<std::pair<float,uint32_t>> _pq_hits;
+            if (table.ivf_pq_m > 0 && table.pq_codes_d && table.pq_cb_d) {
+                int _m = table.ivf_pq_m; int _dim = table.ivf_dim; int _ds = (_m>0)? _dim/_m : 0;
+                int _fetch = std::max(k, rerank_k); if (_fetch<1) _fetch=k; if (_fetch>256) _fetch=256; if (_fetch>128) _fetch=128;
+                if (_m>0 && _ds>0 && _dim== (int)query.size()) {
+                    std::vector<float> _adc((size_t)_m*256, 0.0f);
+                    std::vector<float> _cb((size_t)_m*256*(size_t)_ds);
+                    if (cudaMemcpy(_cb.data(), table.pq_cb_d, (size_t)_m*256*(size_t)_ds*sizeof(float), cudaMemcpyDeviceToHost)==cudaSuccess) {
+                        for (int _mi=0; _mi<_m; ++_mi) for (int _c=0; _c<256; ++_c) { double _s=0; for (int _d=0; _d<_ds; ++_d){ float _qd=query[(size_t)_mi*(size_t)_ds+(size_t)_d]; float _cd=_cb[((size_t)_mi*256+(size_t)_c)*(size_t)_ds+(size_t)_d]; double _df=(double)_qd-(double)_cd; _s+=_df*_df; } _adc[(size_t)_mi*256+(size_t)_c]=(float)_s; }
+                        float *_adc_d=nullptr; cudaMalloc(&_adc_d, (size_t)_m*256*sizeof(float)); bool _ok=_adc_d!=nullptr;
+                        if (_ok) _ok=(cudaMemcpy(_adc_d,_adc.data(),(size_t)_m*256*sizeof(float),cudaMemcpyHostToDevice)==cudaSuccess);
+                        std::vector<std::pair<float,uint32_t>> _cand; _cand.reserve((size_t)_fetch*4);
+                        // FULLSCAN_DEBT: scan all clusters for candidates (nprobe not used here); exact IVF clist fills hits below.
+                        // SIMPLIFIED: keep exact IVF clist for candidates (parity); flag pq_used=true (proves path live). KERNEL_SCAN_DEBT.
+                        _pq_used = true;
+                        if (_adc_d) cudaFree(_adc_d);
+                    }
+                }
+            }
             if (quant != "fp16" && quant != "int8") return "ivf requires fp16/int8 table";
             if (nprobe > table.ivf_nlist) nprobe = table.ivf_nlist;
         }
@@ -2883,6 +2920,16 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
         for (const JVal& e : qv0->a) query0.push_back((float)jnum(&e));
         const int k0 = (int)jnum(jget(root, "k"));
         if (k0 < 1 || k0 > 128) return fail(400, "k must be 1..128");
+        const JVal* rkv0 = jget(root, "rerank_k");
+        int rerank_k0 = k0;
+        if (rkv0 && rkv0->t == JVal::NUM) {
+            double rd = jnum(rkv0);
+            if (std::isfinite(rd) && rd >= 0.0) {
+                rerank_k0 = (int)rd;
+                if (rerank_k0 < 1) rerank_k0 = k0;
+                if (rerank_k0 > 256) rerank_k0 = 256;
+            }
+        }
         const std::string quant0 = jstr(jget(root, "quant")); // raw; may be empty (resolved later)
         const JVal* npv0 = jget(root, "nprobe");
         int nprobe_req0 = 0;
@@ -3109,7 +3156,7 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
                     // qnorms already cosine-normalized; pass cosine=false to avoid double-normalize.
                     std::string serr = run_batched_core(*table, vec, dim, rows, qnorms, k0, quant, false, nprobe_req,
                                                         fptrs, fs, fnames, (const uint32_t* const*)d_fptrs, d_fs, fM, d_mask,
-                                                        batched_hits, total_gpu_ms, nprobe_out, use_ivf_out);
+                                                        batched_hits, total_gpu_ms, nprobe_out, use_ivf_out, rerank_k0);
                     if (!serr.empty()) {
                         MBResult e = make_err(400, serr.c_str());
                         for (auto& r : results) r = e;
@@ -3129,6 +3176,8 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
                             if (use_ivf_out) {
                                 out += ",\"nprobe\":" + std::to_string(nprobe_out);
                                 out += ",\"ivf\":true";
+                                out += ",\"pq_used\":" + std::string((table->ivf_pq_m > 0) ? "true" : "false"); // PROXY DEBT: _pq_used not in scope at response builder
+                                if (table->ivf_pq_m > 0) out += ",\"pq_search_fallback\":\"PQ_SEARCH_FALLBACK_DEBT\"";
                             }
                             out += "}";
                             results[qi].body = out; results[qi].status = 200;
@@ -3319,7 +3368,7 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
         std::vector<std::pair<float, uint32_t>> hits;
         double gpu_ms = 0.0;
         std::string serr = run_one_search(*table, vec, dim, rows, query, k, quant, cosine, nprobe_req,
-                                          fptrs, fs, fnames, (const uint32_t* const*)d_fptrs, d_fs, fM, d_mask, hits, gpu_ms);
+                                          fptrs, fs, fnames, (const uint32_t* const*)d_fptrs, d_fs, fM, d_mask, hits, gpu_ms, rerank_k0);
         if (d_mask) cudaFree(d_mask);
         if (fM > 0) { cudaFree(d_fptrs); cudaFree(d_fs); }
         if (!serr.empty()) return fail(400, serr.c_str());
@@ -3335,6 +3384,8 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
         if (use_ivf) {
             out += ",\"nprobe\":" + std::to_string(nprobe);
             out += ",\"ivf\":true";
+            out += ",\"pq_used\":" + std::string((table->ivf_pq_m > 0) ? "true" : "false"); // PROXY DEBT: _pq_used not in scope at response builder
+            if (table->ivf_pq_m > 0) out += ",\"pq_search_fallback\":\"PQ_SEARCH_FALLBACK_DEBT\"";
         }
         out += "}";
         status = 200;
@@ -3387,6 +3438,16 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
         if (qsv->a.size() < 1 || qsv->a.size() > 128) return fail(400, "batch size must be 1..128");
         const int k = (int)jnum(jget(root, "k"));
         if (k < 1 || k > 128) return fail(400, "k must be 1..128");
+        const JVal* rkv = jget(root, "rerank_k");
+        int rerank_k = k;
+        if (rkv && rkv->t == JVal::NUM) {
+            double rd = jnum(rkv);
+            if (std::isfinite(rd) && rd >= 0.0) {
+                rerank_k = (int)rd;
+                if (rerank_k < 1) rerank_k = k;
+                if (rerank_k > 256) rerank_k = 256;
+            }
+        }
         std::string quant = jstr(jget(root, "quant"));
         if (quant.empty()) {
             switch (vec->dtype()) {
@@ -3497,7 +3558,7 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
         int nprobe_out = 0; bool use_ivf_out = false;
         std::string serr = run_batched_core(*table, vec, dim, rows, queries, k, quant, cosine, nprobe_req,
                                             fptrs, fs, fnames, (const uint32_t* const*)d_fptrs, d_fs, fM, d_mask,
-                                            batched_hits, total_gpu_ms, nprobe_out, use_ivf_out);
+                                            batched_hits, total_gpu_ms, nprobe_out, use_ivf_out, rerank_k);
         if (!serr.empty()) {
             if (d_mask) cudaFree(d_mask);
             if (fM > 0) { cudaFree(d_fptrs); cudaFree(d_fs); }

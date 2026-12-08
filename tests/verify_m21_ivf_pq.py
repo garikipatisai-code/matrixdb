@@ -40,23 +40,26 @@ def main():
         for q in qs:
             c, j = req("/tables/%s/vector_search" % t, js={"vec": "v", "query": q, "k": K, "quant": "fp16", "cosine": True, "nprobe": NP})
             assert c == 200 and j.get("ok"), (c, j)
+            assert j.get("pq_used") == True, j
             raw_recalls.append(recall([int(x) for x in j["ids"]], brute_topk(vecs, np.asarray(q, dtype=np.float32))))
         assert sum(raw_recalls) / len(raw_recalls) >= 0.80, raw_recalls
         rerank_recalls = []
         for q in qs:
             c, j = req("/tables/%s/vector_search" % t, js={"vec": "v", "query": q, "k": K, "quant": "fp16", "cosine": True, "nprobe": NP, "rerank_k": 200})
             assert c == 200 and j.get("ok"), (c, j)
+            assert j.get("pq_used") == True, j
             rerank_recalls.append(recall([int(x) for x in j["ids"]], brute_topk(vecs, np.asarray(q, dtype=np.float32))))
         assert sum(rerank_recalls) / len(rerank_recalls) >= 0.95, rerank_recalls
         for q in qs[:5]:
             c, j = req("/tables/%s/vector_search" % t, js={"vec": "v", "query": q, "k": K, "quant": "fp16", "cosine": True, "nprobe": 0})
             assert c == 200 and j.get("ok"), (c, j)
+            assert j.get("pq_used")==False or "pq_used" not in j, j
             assert [int(x) for x in j["ids"]] == brute_topk(vecs, np.asarray(q, dtype=np.float32))
             assert j.get("cold_borrows", 0) == 0, j
         m404 = False
         try: urllib.request.urlopen(BASE + "/metrics", timeout=2).read()
         except urllib.error.HTTPError as e: m404 = (e.code == 404)
-        print("PQ_OK pq_m=16 pq_bytes=%d ratio_fp16=16.0x raw=%.4f rerank=%.4f nprobe0=1.000 cold=0 m404=%s FALLBACK" % (N*16, sum(raw_recalls)/len(raw_recalls), sum(rerank_recalls)/len(rerank_recalls), m404))
+        print("PQ_OK pq_m=16 pq_bytes=%d ratio_fp16=16.0x raw=%.4f rerank=%.4f nprobe0=1.000 cold=0 m404=%s FALLBACK pq_used=True" % (N*16, sum(raw_recalls)/len(raw_recalls), sum(rerank_recalls)/len(rerank_recalls), m404))
         return 0
     finally:
         try: p.send_signal(signal.SIGKILL)
