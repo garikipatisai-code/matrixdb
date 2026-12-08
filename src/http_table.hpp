@@ -6,7 +6,7 @@
 #include <string>
 #include <vector>
 
-#include "../compute.hpp"
+#include "compute.hpp"
 
 struct DeltaBuffer {
     size_t base_rows = 0;

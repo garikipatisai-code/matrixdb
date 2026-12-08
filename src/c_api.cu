@@ -1,10 +1,10 @@
-#include "../include/matrixdb_c.h"
+#include "matrixdb_c.h"
 
-#include "../tiered_column.hpp"
-#include "../wal.hpp"
-#include "../compactor.hpp"
+#include "tiered_column.hpp"
+#include "wal.hpp"
+#include "compactor.hpp"
 #if defined(MATRIX_USE_CUDA)
-#include "../compute_cuda.cuh"
+#include "compute_cuda.cuh"
 #endif
 
 #include <cstdio>

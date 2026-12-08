@@ -32,12 +32,13 @@ COPY . /src
 # matrixdbd (CUDA + TLS)
 RUN nvcc -std=c++17 -O3 -x cu -DMATRIX_USE_CUDA -DMATRIX_USE_TLS \
     -Xcompiler -pthread \
+    -Isrc -Iinclude \
     ${CUDA_GENCODE} \
-    matrixdbd.cpp -o matrixdbd \
+    src/matrixdbd.cpp -o matrixdbd \
     -lcublas -lssl -lcrypto
 
 # matrixdb CLI
-RUN g++ -std=c++20 -O2 matrixdb_cli.cpp -o matrixdb
+RUN g++ -std=c++20 -O2 -Isrc -Iinclude src/matrixdb_cli.cpp -o matrixdb
 
 FROM nvidia/cuda:12.4.1-runtime-ubuntu22.04 AS runtime
 

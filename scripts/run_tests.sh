@@ -8,7 +8,7 @@
 # Auto-discovers test_*.cpp (so new tests are picked up) and skips test_migration_gpu.cpp (needs nvcc/GPU).
 # Portable: plain -O3 (no -mcpu), works on Linux/macOS/Colab.
 set -u
-cd "$(dirname "$0")"
+cd "$(dirname "$0")/.."
 
 # Pick a compiler: $CXX, else clang++, else g++.
 if [ -n "${CXX:-}" ]; then :; elif command -v clang++ >/dev/null 2>&1; then CXX=clang++; else CXX=g++; fi
@@ -23,10 +23,10 @@ else FLAGS="-std=c++20 -O2 -Wall -Wextra -pthread"; MODE=""; fi
 pass=0; fail=0; failed=""
 
 echo "== MatrixDB CI (CXX=$CXX)$MODE =="
-for src in test_*.cpp; do
-    [ "$src" = "test_migration_gpu.cpp" ] && continue        # GPU/Colab only (nvcc)
-    name="${src%.cpp}"
-    if "$CXX" $FLAGS "$src" -o "$TMP/mdb_$name" 2>"$TMP/mdb_$name.err" \
+for src in tests/test_*.cpp; do
+    [ "$(basename "$src")" = "test_migration_gpu.cpp" ] && continue        # GPU/Colab only (nvcc)
+    name=$(basename "${src%.cpp}")
+    if "$CXX" $FLAGS -Isrc -Iinclude "$src" -o "$TMP/mdb_$name" 2>"$TMP/mdb_$name.err" \
        && "$TMP/mdb_$name" >"$TMP/mdb_$name.out" 2>&1; then
         pass=$((pass + 1))
     else
@@ -36,7 +36,7 @@ for src in test_*.cpp; do
 done
 
 # Pipeline oracle: the running binary must report the known scan-sum.
-if "$CXX" -std=c++20 -O3 -pthread main.cpp -o "$TMP/mdb_main" 2>"$TMP/mdb_main.err" \
+if "$CXX" -std=c++20 -O3 -pthread -Isrc -Iinclude src/main.cpp -o "$TMP/mdb_main" 2>"$TMP/mdb_main.err" \
    && "$TMP/mdb_main" 2>&1 | grep -q "Scan result sum: 83886070 (oracle 83886070)"; then
     oracle="OK"
 else
@@ -44,7 +44,7 @@ else
 fi
 
 # CLI demo smoke: the shipped example tour must run end-to-end and report the known SUM(amount)=2575.
-if "$CXX" -std=c++20 -O2 -pthread matrixdb_cli.cpp -o "$TMP/mdb_cli" 2>"$TMP/mdb_cli.err" \
+if "$CXX" -std=c++20 -O2 -pthread -Isrc -Iinclude src/matrixdb_cli.cpp -o "$TMP/mdb_cli" 2>"$TMP/mdb_cli.err" \
    && "$TMP/mdb_cli" -f examples/tour.sql 2>/dev/null | grep -q "2575"; then
     demo="OK"; rm -f examples/tour.db
 else
@@ -53,7 +53,7 @@ fi
 
 # matrixdbd (network server) must compile — HOST-ONLY to run (bind is blocked in the sandbox), so this is a
 # compile-verify; the per-connection auth+serve path it relies on is runtime-tested in test_server_tcp.cpp.
-if "$CXX" -std=c++20 -O2 -pthread -c matrixdbd.cpp -o "$TMP/mdb_d.o" 2>"$TMP/mdb_d.err"; then
+if "$CXX" -std=c++20 -O2 -pthread -Isrc -Iinclude -c src/matrixdbd.cpp -o "$TMP/mdb_d.o" 2>"$TMP/mdb_d.err"; then
     server="OK"
 else
     server="FAIL"; fail=$((fail + 1)); failed="$failed MATRIXDBD"

@@ -6,11 +6,11 @@
 #include "server.hpp"          // CPUMockEngine + EngineStats (compute_mock.cpp included once via #pragma once)
 #include "tiered_column.hpp"   // M12 T1b: TieredColumn / VectorColumn / DictStringColumn (load_raw targets)
 #include "wal.hpp"             // M12 T1b: per-table WAL (GROUP_COMMIT)
-#include "src/http_json.hpp"
-#include "src/http_tls.hpp"
-#include "src/http_rbac.hpp"
-#include "src/http_metrics.hpp"
-#include "src/multi_gpu.hpp"
+#include "http_json.hpp"
+#include "http_tls.hpp"
+#include "http_rbac.hpp"
+#include "http_metrics.hpp"
+#include "multi_gpu.hpp"
 #if defined(MATRIX_USE_CUDA)
 #include "compactor.hpp"       // M12 T1b: on-demand Compactor (nvcc-only; wal=nullptr, never started here)
 #endif
@@ -50,7 +50,7 @@
 
 // ============================== Minimal JSON ==============================
 
-#include "src/http_table.hpp" // M20 B1a: DeltaBuffer/tombstone helpers
+#include "http_table.hpp" // M20 B1a: DeltaBuffer/tombstone helpers
 
 // M12 T1b: a loaded table — columnar payloads resident in VRAM (no commit).
 // meta: u32/i64/f64 TieredColumns (HOST). dicts: DictStringColumn (codes migrated to DEVICE).
@@ -94,7 +94,7 @@ struct M12Table {
 };
 
 #if defined(MATRIX_USE_CUDA)
-#include "src/ivf_index.hpp"
+#include "ivf_index.hpp"
 #include "compute_cuda.cuh"   // M21b T1b: m21_tensor_topk_merge_kernel
 #endif
 

@@ -1,1 +1,0 @@
-{"plan":"docs/plans/m10-1-debt.md","plan_sha256":"8d2de0726d00fb81c99a28aaa0f7a47e3365af05b94d22f8917603b5a3598c09","tasks":[{"task":"T1-T4","verify":"tm10+tght+tvht exit 0","exit":0,"at":"2026-12-05T19:55:38Z"},{"task":"T5-delta","verify":"tm10 ALL PASS + bench r11 exit 0 12 MATCH","exit":0,"at":"2026-12-05T20:37:41Z"}]}

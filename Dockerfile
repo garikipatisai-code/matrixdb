@@ -6,8 +6,8 @@
 #   docker run -p 7070:7070 -e MATRIXDB_OPEN=/data/mydata.db -e MATRIXDB_TOKEN=s3cret \
 #       -v ./mydata.db:/data/mydata.db matrixdb
 #
-# Build stage: has the C++ toolchain, compiles matrixdb + matrixdbd via build_all.sh
-# (single source of truth for compiler flags — see build_all.sh at repo root).
+# Build stage: has the C++ toolchain, compiles matrixdb + matrixdbd via scripts/build_all.sh
+# (single source of truth for compiler flags — see scripts/build_all.sh).
 FROM debian:12-slim AS build
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -17,7 +17,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /src
 COPY . /src
 
-RUN ./build_all.sh
+RUN ./scripts/build_all.sh
 
 # Runtime stage: no compiler/toolchain — minimal attack surface. Only the two
 # built binaries are copied in from the build stage above.

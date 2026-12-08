@@ -69,7 +69,7 @@ echo "repo=$(pwd) commit=$(git rev-parse --short HEAD)"
 mkdir -p /tmp/opencode/m18
 echo "Building matrixdbd (sm_${SM})..."
 nvcc -std=c++17 -O3 -x cu -arch="sm_${SM}" -DMATRIX_USE_CUDA -Xcompiler -pthread \
-  matrixdbd.cpp -o /tmp/m18_matrixdbd -lcublas
+  -Isrc -Iinclude src/matrixdbd.cpp -o /tmp/m18_matrixdbd -lcublas
 echo "built /tmp/m18_matrixdbd"
 
 VDIR="/tmp/opencode/m18/venv"

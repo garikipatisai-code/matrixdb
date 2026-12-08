@@ -36,6 +36,6 @@
         }                                                                          \
     } while (0)
 
-#include "src/cuda_agg.cuh"
-#include "src/cuda_vec_flat.cuh"
-#include "src/cuda_vec_ivf.cuh"
+#include "cuda_agg.cuh"
+#include "cuda_vec_flat.cuh"
+#include "cuda_vec_ivf.cuh"
