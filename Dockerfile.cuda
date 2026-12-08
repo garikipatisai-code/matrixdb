@@ -1,0 +1,64 @@
+# syntax=docker/dockerfile:1
+#
+# Multi-stage CUDA build for MatrixDB (M24b Task1.1).
+#   docker build -f Dockerfile.cuda -t matrixdb:cuda .
+#   docker run --gpus all -p 7070:7070 matrixdb:cuda
+#
+# Build args:
+#   CUDA_GENCODE — nvcc -gencode list (default: sm_75,sm_80,sm_86,sm_89)
+#
+# Runtime env -> matrixdbd flags:
+#   PORT      (default 7070)  -> positional <port>
+#   DATA_DIR                  -> --data-dir
+#   API_KEY                   -> --api-key
+#   RBAC_FILE                 -> --rbac-file
+#   TLS_CERT                  -> --tls-cert
+#   TLS_KEY                   -> --tls-key
+#   GPUS                      -> --gpus
+#   LOG_JSON (non-empty)      -> --log-json
+
+FROM nvidia/cuda:12.4.1-devel-ubuntu22.04 AS build
+
+ARG CUDA_GENCODE="-gencode arch=compute_61,code=sm_61 -gencode arch=compute_75,code=sm_75 -gencode arch=compute_80,code=sm_80 -gencode arch=compute_86,code=sm_86 -gencode arch=compute_89,code=sm_89 -gencode arch=compute_90,code=sm_90"
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
+    libssl-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /src
+COPY . /src
+
+# matrixdbd (CUDA + TLS)
+RUN nvcc -std=c++17 -O3 -x cu -DMATRIX_USE_CUDA -DMATRIX_USE_TLS \
+    -Xcompiler -pthread \
+    ${CUDA_GENCODE} \
+    matrixdbd.cpp -o matrixdbd \
+    -lcublas -lssl -lcrypto
+
+# matrixdb CLI
+RUN g++ -std=c++20 -O2 matrixdb_cli.cpp -o matrixdb
+
+FROM nvidia/cuda:12.4.1-runtime-ubuntu22.04 AS runtime
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    libssl3 \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd -m -u 10001 matrixdb \
+    && mkdir -p /data && chown matrixdb:matrixdb /data
+
+COPY --from=build /src/matrixdb /src/matrixdbd /usr/local/bin/
+
+USER matrixdb
+WORKDIR /data
+
+EXPOSE 7070
+
+ENV PORT=7070
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD-SHELL curl -fk https://localhost:${PORT:-7070}/ready || curl -f http://localhost:${PORT:-7070}/ready || exit 1
+
+ENTRYPOINT ["sh", "-c", "exec matrixdbd \"${PORT:-7070}\" ${DATA_DIR:+--data-dir \"$DATA_DIR\"} ${API_KEY:+--api-key \"$API_KEY\"} ${RBAC_FILE:+--rbac-file \"$RBAC_FILE\"} ${TLS_CERT:+--tls-cert \"$TLS_CERT\"} ${TLS_KEY:+--tls-key \"$TLS_KEY\"} ${GPUS:+--gpus \"$GPUS\"} ${LOG_JSON:+--log-json}"]

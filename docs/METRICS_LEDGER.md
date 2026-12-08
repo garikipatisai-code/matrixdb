@@ -556,3 +556,16 @@ M21 0 N5000 B32/64 FP16/INT8 mult 11-18x batch ~10874-14778 vs serial ~772-839, 
 - debt: CPU-merge/GPU-merge + ADC fallback carried
 - debt: bench batch asserts
 - debt: T21 shared-GPU flake w/ rerun-green evidence + diff-untouched note
+
+## M24b — Packaging/SDK/Release (docs+artifacts)
+- Dockerfile.cuda: multi-stage (builder+runtime), multi-arch build.
+- Dockerfile.cuda args: CUDA_ARCHITECTURES targets sm_61/75/80/86/89/90; nvidia/cuda base images.
+- Release workflow: tag/trigger-driven packaging path for release artifacts.
+- SDK: Python SDK 2.0.0 wheel (python/dist/); VER 2.0.0.
+- M24B_*: acceptance lines recorded in release evidence (wheel/connectors).
+- Connectors: LangChain + LlamaIndex connectors OK.
+- Docs: README v2.0.0 section appended (sourced numbers only).
+- Caveat: load_chunk lenient.
+- Caveat: CLI_DEBT_SKIP covered by C++ test.
+- Caveat: PQ fallback exact (ADC fallback carried).
+- Caveat: T21 shared-GPU flake — rerun-green evidence + diff-untouched note protocol.

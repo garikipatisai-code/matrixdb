@@ -48,14 +48,29 @@ def _meta_kind(dtype):
 class MatrixDBClient:
     """Single-threaded HTTP client (connection reuse is not thread-safe)."""
 
-    def __init__(self, base_url="http://127.0.0.1:8080"):
+    def __init__(self, base_url="http://127.0.0.1:8080", api_key=None, ssl_context=None, verify_tls=True):
+        """Create a client.
+
+        Args:
+            base_url: HTTP/HTTPS endpoint (localhost/127.0.0.1 only).
+            api_key: Optional Bearer token.
+            ssl_context: Optional ssl.SSLContext for HTTPS. When provided, it is
+                used as-is and verify_tls is ignored.
+            verify_tls: When True (default), HTTPS verifies certs/hostname using a
+                default context. When False and ssl_context is None, verification is
+                disabled (opt-in insecure mode). Has no effect for HTTP.
+        """
         parsed = urlparse(base_url)
-        if parsed.scheme != "http" or parsed.hostname not in _ALLOWED_HOSTS:
+        if parsed.scheme not in ("http", "https") or parsed.hostname not in _ALLOWED_HOSTS:
             raise ValueError(
-                f"base_url must be http on {', '.join(_ALLOWED_HOSTS)}: {base_url!r}"
+                f"base_url must be http/https on {', '.join(_ALLOWED_HOSTS)}: {base_url!r}"
             )
+        self._scheme = parsed.scheme
         self._host = parsed.hostname
-        self._port = parsed.port or 80
+        self._port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        self._api_key = api_key
+        self._ssl_context = ssl_context
+        self._verify_tls = verify_tls
         self._conn = None
 
     def close(self):
@@ -70,10 +85,22 @@ class MatrixDBClient:
         headers = {}
         if content_type is not None:
             headers["Content-Type"] = content_type
+        if self._api_key:
+            headers["Authorization"] = f"Bearer {self._api_key}"
         last_err = None
         for attempt in range(2):
             if self._conn is None:
-                self._conn = http.client.HTTPConnection(self._host, self._port, timeout=300)
+                if self._scheme == "https":
+                    ctx = self._ssl_context
+                    if ctx is None:
+                        import ssl
+                        ctx = ssl.create_default_context()
+                        if not self._verify_tls:
+                            ctx.check_hostname = False
+                            ctx.verify_mode = ssl.CERT_NONE
+                    self._conn = http.client.HTTPSConnection(self._host, self._port, timeout=300, context=ctx)
+                else:
+                    self._conn = http.client.HTTPConnection(self._host, self._port, timeout=300)
             conn = self._conn
             try:
                 conn.request(method, path, body=body, headers=headers)
@@ -246,8 +273,46 @@ class MatrixDBClient:
         body.update(fields)
         return self._json(f"/tables/{table}/insert", body)
 
-    def aggregate(self, table, col, op="sum", group_by=None, where=None):
-        payload = _jsonable(
-            {"col": col, "op": op, "group_by": group_by, "where": where}
+    def aggregate(self, table, col, op="sum", group_by=None, where=None, filter_groups=None, order_by=None, desc=False, limit=None):
+        payload = {
+            "col": col, "op": op, "group_by": group_by, "where": where,
+        }
+        if filter_groups is not None:
+            payload["filter_groups"] = filter_groups
+        if order_by is not None:
+            payload["order_by"] = order_by
+        if desc:
+            payload["desc"] = True
+        if limit is not None:
+            payload["limit"] = limit
+        return self._json(f"/tables/{table}/aggregate", _jsonable(payload))
+
+    def load_chunk(self, table, raw_bytes):
+        return json.loads(
+            self._post(f"/tables/{table}/load_chunk", raw_bytes).decode("utf-8")
         )
-        return self._json(f"/tables/{table}/aggregate", payload)
+
+    def build_ivf(self, table, nlist, pq_m=0):
+        return self._json(f"/tables/{table}/build_ivf", {"nlist": int(nlist), "pq_m": int(pq_m)})
+
+    def search_batch(self, table, queries, k, quant="fp16", nprobe=0, cosine=True, filters=None):
+        payload = {
+            "queries": _jsonable(queries),
+            "k": int(k),
+            "quant": quant,
+            "nprobe": int(nprobe),
+            "cosine": bool(cosine),
+            "filters": _jsonable(filters or []),
+        }
+        return self._json(f"/tables/{table}/search_batch", payload)
+
+    def compact(self, table):
+        return self._json(f"/tables/{table}/compact", {})
+
+    def ready(self):
+        data = self._request("GET", "/ready")
+        return json.loads(data.decode("utf-8"))
+
+    def metrics(self):
+        data = self._request("GET", "/metrics")
+        return data.decode("utf-8")

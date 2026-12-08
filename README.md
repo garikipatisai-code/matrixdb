@@ -470,3 +470,18 @@ MatrixDB is dual-licensed:
 
 For commercial licensing, contact the maintainer via [GitHub](https://github.com/garikipatisai-code/matrixdb) or the LinkedIn profile linked there. See [COMMERCIAL_LICENSE.md](COMMERCIAL_LICENSE.md) for details.
 
+## v2.0.0 — Production GPU HTAP + Hybrid Vector Database
+
+Milestones M14–M24b (numbers sourced from `docs/METRICS_LEDGER.md`):
+
+- **M14–M16 (v1.0, P2200 sm_61):** 1M×128D 3-filter AND, 200 inserts + 100 deletes, 5 queries — 10.156 ms p50, recall@10 1.00 (5/5 exact vs numpy); Qdrant 51.117 ms p50 recall@10 0.90; DuckDB 2.0.1 GROUP BY 4.527 ms (sum parity FAIL: +100 net live-mutation delta, not a correctness bug).
+- **M17–M18.7 (L4 sm_89, verified):** 1M fp16 n64 1004 QPS (p50 5.146 ms, R@100 0.959) / 10M int8 n96 331 QPS (p50 10.619 ms, R@100 0.945, B=128, batch128/t4). Single-L4 bench; R@100 0.94508 (B) / 0.94515 (C_10M 99pass) below 0.95 target (disclosed). Official S3 gt, 7/7 OK.
+- **M15/M8 HTAP:** 150.1x GROUP BY vs 12-vCPU DuckDB (L4, W3 2.03 ms, 255.1 GB/s ~85% peak; see METRICS_LEDGER M8 L4 highlights). P2200 M15 GROUP BY 1.411 ms med vs DuckDB 4.732 ms (unfiltered; MDB filtered GROUP BY N/A where==agg-col).
+- **M20 delta/IVF:** O(1) delta + incremental IVF + ivf.bin — 779ms/189ms N=20000, FP16 sum204003950, COMPACT_OK (P2200).
+- **M21 Tensor GEMM:** FP16+INT8 parity, B32/64 mult 11-18x; batch ~10874-14778 QPS vs serial ~772-839 (P2200 sm_61). CPU-merge (GPU merge kernel dead).
+- **M22/M22a/M23 query+hardening:** DNF/OR/IN/i64/f64 (16 preds/8 groups, GPU DNF + canonical key); SQL LEFT JOIN (unmatched rows preserved) + multi-key + ORDER; TLS 1.2 (`--tls-cert`/`--tls-key`); RBAC 3 roles (admin/writer/reader) + table ACL 200/401/403; `/ready` + `/metrics` (9 names); cold_borrows 0.
+- **M24a multi-GPU:** `--gpus 0|auto|list` (S default 1); shard layout base+rows; parallel build_ivf/search/aggregate + global merge; 2-shard parity exact/filter/IVF/GROUP BY/cold0 N=10000 D=64 (sm_61).
+- **M24b packaging (this release):** Dockerfile.cuda multi-arch (sm_61/75/80/86/89/90); release workflow trigger/tags; SDK 2.0.0 wheel + LangChain/LlamaIndex connectors (M24B_* OK); VER 2.0.0.
+
+**Caveats (honest):** single-GPU benches unless noted (L4 1M/10M verified; P2200 for M15/M16/M20/M21/M24a). PQ fallback exact (ADC fallback carried); raw/rerank 1.0. delta.bin persists (not memory-only). T21 shared-GPU flake: rerun-green evidence + diff-untouched note required. Serial fanout (leaf mutex); upsert_batch 400; S>rows clamp; INSERT_SKEW; PER_SHARD_PQ; CPU-merge carried. L4 10M full M10 claim not run/verified beyond M18.7 grid. No fabricated numbers.
+

@@ -4,11 +4,11 @@
 // 1.0 gated on GPU backend — now shipped; 1.1 = M18 streaming IVF + batch.
 #include <cstdint>
 
-#define MATRIXDB_VERSION_MAJOR 1
-#define MATRIXDB_VERSION_MINOR 1
+#define MATRIXDB_VERSION_MAJOR 2
+#define MATRIXDB_VERSION_MINOR 0
 #define MATRIXDB_VERSION_PATCH 0
 
-inline constexpr const char* MATRIXDB_VERSION = "1.1.0";
+inline constexpr const char* MATRIXDB_VERSION = "2.0.0";
 inline const char* matrixdb_version() { return MATRIXDB_VERSION; }
 
 // Packed numeric form for the wire / a version comparison: major<<32 | minor<<16 | patch. Lets a client
