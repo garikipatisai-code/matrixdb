@@ -1726,7 +1726,522 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
                 }
             }
         }
-        // Fix4: aggregate column must be a u32 meta column (meta_wal marks u32/dict WAL cols).
+         // M22b: parse optional filters/filter_groups/order_by/desc/limit (cross-col WHERE).
+         const JVal* _fv_agg = jget(root, "filters");
+         const JVal* _fgv_agg = jget(root, "filter_groups");
+         bool has_filters = (_fv_agg && _fv_agg->t == JVal::ARR && !_fv_agg->a.empty()) ||
+                            (_fgv_agg && _fgv_agg->t == JVal::ARR && !_fgv_agg->a.empty());
+         std::string order_by = jstr(jget(root, "order_by"));
+         bool desc = true;
+         const JVal* _dv_agg = jget(root, "desc");
+         if (_dv_agg && _dv_agg->t == JVal::BOOL) desc = _dv_agg->b;
+         int limit = 0;
+         const JVal* _lv_agg = jget(root, "limit");
+         if (_lv_agg && _lv_agg->t != JVal::NUL) {
+             if (_lv_agg->t != JVal::NUM) return fail(400, "limit must be int>0");
+             double _lvn = jnum(_lv_agg);
+             limit = (int)_lvn;
+             if (limit <= 0 || (double)limit != _lvn) return fail(400, "limit must be int>0");
+         }
+         if (has_filters) {
+            const std::string colname = jstr(jget(root, "col"));
+            if (!table->meta_wal.count(colname) && table->dicts.find(colname) == table->dicts.end())
+                return fail(400, "no such meta column");
+            bool agg_is_dict = (table->meta.find(colname) == table->meta.end()) && (table->dicts.find(colname) != table->dicts.end());
+            uint8_t agg_dtype = 0;
+            if (agg_is_dict) agg_dtype = 1;
+            else {
+                auto mdt = table->meta_dtype.find(colname);
+                agg_dtype = (mdt != table->meta_dtype.end()) ? mdt->second : 0;
+            }
+            TieredColumn* agg_col = nullptr;
+            DictStringColumn* agg_dict = nullptr;
+            if (agg_is_dict) { agg_dict = table->dicts[colname].get(); agg_col = &agg_dict->codes; }
+            else {
+                auto mit = table->meta.find(colname);
+                if (mit == table->meta.end()) return fail(400, "no such meta column");
+                agg_col = mit->second.get();
+            }
+            const std::string opname = jstr(jget(root, "op"));
+            MatrixAggOp op;
+            if (opname == "sum") op = AGG_SUM;
+            else if (opname == "count") op = AGG_COUNT;
+            else return fail(400, "bad op");
+            const JVal* gbv = jget(root, "group_by");
+            std::string gbname;
+            bool has_group = (gbv && gbv->t != JVal::NUL);
+            DictStringColumn* gb_dict = nullptr;
+            if (has_group) {
+                gbname = jstr(gbv);
+                auto dit = table->dicts.find(gbname);
+                if (dit == table->dicts.end()) return fail(400, "group_by requires dict column");
+                gb_dict = dit->second.get();
+            }
+            // parse filters
+            std::vector<M10Filter> fs;
+            std::vector<std::string> fnames;
+            auto getj = [&](const JVal& f, const char* a, const char* b = nullptr) -> const JVal* {
+                const JVal* x = jget(f, a);
+                if (x) return x;
+                if (b) return jget(f, b);
+                return nullptr;
+            };
+            auto add_pred = [&](const JVal& f, uint8_t gid) -> std::string { try {
+                if (f.t != JVal::OBJ) return "bad filter";
+                const std::string col = jstr(jget(f, "col"));
+                if (col.empty()) return "bad filter column";
+                std::string op = jstr(jget(f, "op"));
+                if (op.empty()) op = jstr(jget(f, "kind"));
+                for (char& c : op) c = (char)std::tolower((unsigned char)c);
+                M10Filter::Kind kind;
+                if (op == "eq") kind = M10Filter::EQ;
+                else if (op == "neq" || op == "ne") kind = M10Filter::NEQ;
+                else if (op == "lt") kind = M10Filter::LT;
+                else if (op == "lte") kind = M10Filter::LTE;
+                else if (op == "le") kind = M10Filter::LE;
+                else if (op == "gt") kind = M10Filter::GT;
+                else if (op == "gte") kind = M10Filter::GTE;
+                else if (op == "ge") kind = M10Filter::GTE;
+                else if (op == "between") kind = M10Filter::BETWEEN;
+                else if (op == "in") kind = M10Filter::IN;
+                else return "bad filter op";
+                if ((int)fs.size() >= 16) return "too many filters";
+                M10Filter mf{}; mf.group_id = gid;
+                uint8_t dtype = 0;
+                auto dit = table->dicts.find(col);
+                auto mit = table->meta.find(col);
+                if (dit != table->dicts.end() && table->meta_wal.count(col)) {
+                    dtype = 0;
+                    if (kind == M10Filter::EQ || kind == M10Filter::NEQ) {
+                        const JVal* vv = getj(f, "value", "val");
+                        const uint32_t code = dit->second->id_of(jstr(vv));
+                        if (code == UINT32_MAX) return "unknown dict value";
+                        mf.lo = code; mf.hi = code;
+                    } else if (kind == M10Filter::IN) {
+                        const JVal* vv = jget(f, "values");
+                        if (!vv || vv->t != JVal::ARR || vv->a.empty() || vv->a.size() > 16) return "bad filter values";
+                        mf.in_count = (int)vv->a.size();
+                        for (size_t j = 0; j < vv->a.size(); ++j) {
+                            const uint32_t code = dit->second->id_of(jstr(&vv->a[j]));
+                            if (code == UINT32_MAX) return "unknown dict value";
+                            mf.in_vals[j] = code;
+                        }
+                    } else if (kind == M10Filter::BETWEEN) {
+                        const JVal* lv = getj(f, "lo", "low");
+                        const JVal* hv = getj(f, "hi", "high");
+                        const uint32_t lo = dit->second->id_of(jstr(lv));
+                        const uint32_t hi = dit->second->id_of(jstr(hv));
+                        if (lo == UINT32_MAX || hi == UINT32_MAX) return "unknown dict value";
+                        if (lo > hi) return "bad filter range";
+                        mf.lo = lo; mf.hi = hi;
+                    } else {
+                        return "dict filter eq/neq/in/between only";
+                    }
+                } else if (mit != table->meta.end() && table->meta_wal.count(col)) {
+                    auto mdt = table->meta_dtype.find(col);
+                    uint8_t md = (mdt != table->meta_dtype.end()) ? mdt->second : 0;
+                    if (md == 0) {
+                        dtype = 0;
+                        if (kind == M10Filter::EQ || kind == M10Filter::NEQ) {
+                            const JVal* vv = getj(f, "value", "val");
+                            uint32_t v = 0; if (!j_u32(vv, v)) return "bad filter value";
+                            mf.lo = v; mf.hi = v;
+                        } else if (kind == M10Filter::LT || kind == M10Filter::LTE || kind == M10Filter::LE) {
+                            const JVal* vv = getj(f, "value", "val");
+                            const JVal* hv = getj(f, "hi", "high");
+                            const JVal* use = hv ? hv : vv;
+                            uint32_t v = 0; if (!j_u32(use, v)) return "bad filter value";
+                            mf.hi = v; mf.lo = 0;
+                        } else if (kind == M10Filter::GT || kind == M10Filter::GTE) {
+                            const JVal* vv = getj(f, "value", "val");
+                            const JVal* lv = getj(f, "lo", "low");
+                            const JVal* use = lv ? lv : vv;
+                            uint32_t v = 0; if (!j_u32(use, v)) return "bad filter value";
+                            mf.lo = v; mf.hi = 0;
+                        } else if (kind == M10Filter::BETWEEN) {
+                            const JVal* lv = getj(f, "lo", "low");
+                            const JVal* hv = getj(f, "hi", "high");
+                            uint32_t lo = 0, hi = 0;
+                            if (!j_u32(lv, lo) || !j_u32(hv, hi)) return "bad filter range";
+                            if (lo > hi) return "bad filter range";
+                            mf.lo = lo; mf.hi = hi;
+                        } else if (kind == M10Filter::IN) {
+                            const JVal* vv = jget(f, "values");
+                            if (!vv || vv->t != JVal::ARR || vv->a.empty() || vv->a.size() > 16) return "bad filter values";
+                            mf.in_count = (int)vv->a.size();
+                            for (size_t j = 0; j < vv->a.size(); ++j) {
+                                uint32_t v = 0; if (!j_u32(&vv->a[j], v)) return "bad filter value";
+                                mf.in_vals[j] = v;
+                            }
+                        } else return "bad filter kind";
+                    } else if (md == 2) {
+                        dtype = 2;
+                        auto to_i64 = [&](const JVal* v) -> uint64_t { if (!v || v->t != JVal::NUM || !std::isfinite(v->num)) { throw std::runtime_error("bad number"); } if (v->num < (double)INT64_MIN || v->num > (double)INT64_MAX || v->num != std::floor(v->num)) { throw std::runtime_error("bad number"); } return (uint64_t)(int64_t)v->num; };
+                        if (kind == M10Filter::EQ || kind == M10Filter::NEQ) {
+                            const JVal* vv = getj(f, "value", "val");
+                            mf.lo = to_i64(vv); mf.hi = mf.lo;
+                        } else if (kind == M10Filter::LT || kind == M10Filter::LTE || kind == M10Filter::LE) {
+                            const JVal* vv = getj(f, "value", "val");
+                            const JVal* hv = getj(f, "hi", "high");
+                            const JVal* use = hv ? hv : vv;
+                            mf.hi = to_i64(use); mf.lo = 0;
+                        } else if (kind == M10Filter::GT || kind == M10Filter::GTE) {
+                            const JVal* vv = getj(f, "value", "val");
+                            const JVal* lv = getj(f, "lo", "low");
+                            const JVal* use = lv ? lv : vv;
+                            mf.lo = to_i64(use); mf.hi = 0;
+                        } else if (kind == M10Filter::BETWEEN) {
+                            const JVal* lv = getj(f, "lo", "low");
+                            const JVal* hv = getj(f, "hi", "high");
+                            mf.lo = to_i64(lv); mf.hi = to_i64(hv);
+                            if ((int64_t)mf.lo > (int64_t)mf.hi) return "bad filter range";
+                        } else if (kind == M10Filter::IN) {
+                            const JVal* vv = jget(f, "values");
+                            if (!vv || vv->t != JVal::ARR || vv->a.empty() || vv->a.size() > 16) return "bad filter values";
+                            mf.in_count = (int)vv->a.size();
+                            for (size_t j = 0; j < vv->a.size(); ++j) mf.in_vals[j] = to_i64(&vv->a[j]);
+                        } else return "bad filter kind";
+                    } else if (md == 3) {
+                        dtype = 3;
+                        auto to_f64 = [&](const JVal* v) -> uint64_t { if (!v || v->t != JVal::NUM || !std::isfinite(v->num)) { throw std::runtime_error("bad number"); } double d = v->num; uint64_t u; std::memcpy(&u, &d, sizeof(u)); return u; };
+                        if (kind == M10Filter::EQ || kind == M10Filter::NEQ) {
+                            const JVal* vv = getj(f, "value", "val");
+                            mf.lo = to_f64(vv); mf.hi = mf.lo;
+                        } else if (kind == M10Filter::LT || kind == M10Filter::LTE || kind == M10Filter::LE) {
+                            const JVal* vv = getj(f, "value", "val");
+                            const JVal* hv = getj(f, "hi", "high");
+                            const JVal* use = hv ? hv : vv;
+                            mf.hi = to_f64(use); mf.lo = 0;
+                        } else if (kind == M10Filter::GT || kind == M10Filter::GTE) {
+                            const JVal* vv = getj(f, "value", "val");
+                            const JVal* lv = getj(f, "lo", "low");
+                            const JVal* use = lv ? lv : vv;
+                            mf.lo = to_f64(use); mf.hi = 0;
+                        } else if (kind == M10Filter::BETWEEN) {
+                            const JVal* lv = getj(f, "lo", "low");
+                            const JVal* hv = getj(f, "hi", "high");
+                            mf.lo = to_f64(lv); mf.hi = to_f64(hv);
+                        } else if (kind == M10Filter::IN) {
+                            const JVal* vv = jget(f, "values");
+                            if (!vv || vv->t != JVal::ARR || vv->a.empty() || vv->a.size() > 16) return "bad filter values";
+                            mf.in_count = (int)vv->a.size();
+                            for (size_t j = 0; j < vv->a.size(); ++j) mf.in_vals[j] = to_f64(&vv->a[j]);
+                        } else return "bad filter kind";
+                    } else {
+                        return "bad meta dtype";
+                    }
+                } else {
+                    return "unknown filter column";
+                }
+                mf.kind = kind;
+                mf.dtype = dtype;
+                mf.col = (uint32_t)fs.size();
+                fs.push_back(mf);
+                fnames.push_back(col);
+                return std::string();
+            } catch (const std::exception& e) {
+                return e.what();
+            }
+            };
+            if (_fv_agg && _fv_agg->t == JVal::ARR) {
+                if (_fv_agg->a.size() > 4) return fail(400, "too many filters");
+                for (const JVal& f : _fv_agg->a) {
+                    std::string e = add_pred(f, 0);
+                    if (!e.empty()) return fail(400, e.c_str());
+                }
+            }
+            if (_fgv_agg && _fgv_agg->t == JVal::ARR) {
+                if (_fgv_agg->a.size() > 8) return fail(400, "too many filter groups");
+                for (size_t gi = 0; gi < _fgv_agg->a.size(); ++gi) {
+                    const JVal& g = _fgv_agg->a[gi];
+                    const JVal* preds = nullptr;
+                    if (g.t == JVal::ARR) preds = &g;
+                    else if (g.t == JVal::OBJ) {
+                        for (const char* key : {"filters", "preds", "conditions", "group"}) {
+                            const JVal* pv = jget(g, key);
+                            if (pv && pv->t == JVal::ARR) { preds = pv; break; }
+                        }
+                    }
+                    if (!preds) return fail(400, "bad filter group");
+                    for (const JVal& f : preds->a) {
+                        std::string e = add_pred(f, (uint8_t)gi);
+                        if (!e.empty()) return fail(400, e.c_str());
+                    }
+                }
+            }
+            const size_t delta_n = table->delta_.nrows_;
+            const size_t delta_base = (delta_n > 0) ? table->delta_.base_rows : table->rows;
+            const size_t base_rows = (delta_n > 0) ? delta_base : table->rows;
+            const size_t stride = table->delta_.col_order.size();
+            auto delta_off = [&](const std::string& cname) -> size_t {
+                if (table->delta_.col_order.empty()) return (size_t)-1;
+                for (size_t i = 0; i < table->delta_.col_order.size(); ++i) if (table->delta_.col_order[i] == cname) return i;
+                return (size_t)-1;
+            };
+            const size_t agg_off = delta_off(colname);
+            const size_t group_off = has_group ? delta_off(gbname) : (size_t)-1;
+            std::vector<uint64_t> agg_base(base_rows, 0);
+            if (agg_is_dict) {
+                agg_dict->codes.migrate_to(MemorySpace::HOST);
+                const uint32_t* p = (const uint32_t*)agg_dict->codes.host_ptr();
+                if (p) for (size_t i = 0; i < base_rows; ++i) agg_base[i] = p[i];
+                agg_dict->codes.migrate_to(MemorySpace::DEVICE);
+            } else {
+                agg_col->migrate_to(MemorySpace::HOST);
+                const unsigned char* hp = agg_col->host_ptr();
+                if (agg_dtype == 0) {
+                    const uint32_t* p = (const uint32_t*)hp;
+                    if (p) for (size_t i = 0; i < base_rows; ++i) agg_base[i] = p[i];
+                } else if (agg_dtype == 2) {
+                    const int64_t* p = (const int64_t*)hp;
+                    if (p) for (size_t i = 0; i < base_rows; ++i) agg_base[i] = (uint64_t)p[i];
+                } else if (agg_dtype == 3) {
+                    const double* p = (const double*)hp;
+                    if (p) for (size_t i = 0; i < base_rows; ++i) { double d = p[i]; std::memcpy(&agg_base[i], &d, sizeof(d)); }
+                }
+                agg_col->migrate_to(MemorySpace::DEVICE);
+            }
+            std::vector<uint32_t> group_base;
+            if (has_group) {
+                group_base.assign(base_rows, 0);
+                gb_dict->codes.migrate_to(MemorySpace::HOST);
+                const uint32_t* p = (const uint32_t*)gb_dict->codes.host_ptr();
+                if (p) for (size_t i = 0; i < base_rows; ++i) group_base[i] = p[i];
+                gb_dict->codes.migrate_to(MemorySpace::DEVICE);
+            }
+            std::vector<std::vector<uint64_t>> filt_base(fs.size());
+            for (size_t fi = 0; fi < fs.size(); ++fi) {
+                filt_base[fi].assign(base_rows, 0);
+                const std::string& col = fnames[fi];
+                bool is_dict = (table->dicts.count(col) && table->meta_wal.count(col));
+                if (is_dict) {
+                    table->dicts[col]->codes.migrate_to(MemorySpace::HOST);
+                    const uint32_t* p = (const uint32_t*)table->dicts[col]->codes.host_ptr();
+                    if (p) for (size_t i = 0; i < base_rows; ++i) filt_base[fi][i] = p[i];
+                    table->dicts[col]->codes.migrate_to(MemorySpace::DEVICE);
+                } else {
+                    auto mit = table->meta.find(col);
+                    if (mit != table->meta.end()) {
+                        TieredColumn* c = mit->second.get();
+                        c->migrate_to(MemorySpace::HOST);
+                        uint8_t md = 0;
+                        auto mdt = table->meta_dtype.find(col);
+                        if (mdt != table->meta_dtype.end()) md = mdt->second;
+                        const unsigned char* hp = c->host_ptr();
+                        if (md == 0) {
+                            const uint32_t* p = (const uint32_t*)hp;
+                            if (p) for (size_t i = 0; i < base_rows; ++i) filt_base[fi][i] = p[i];
+                        } else if (md == 2) {
+                            const int64_t* p = (const int64_t*)hp;
+                            if (p) for (size_t i = 0; i < base_rows; ++i) filt_base[fi][i] = (uint64_t)p[i];
+                        } else if (md == 3) {
+                            const double* p = (const double*)hp;
+                            if (p) for (size_t i = 0; i < base_rows; ++i) { double d = p[i]; std::memcpy(&filt_base[fi][i], &d, sizeof(d)); }
+                        }
+                        c->migrate_to(MemorySpace::DEVICE);
+                    }
+                }
+            }
+            auto filter_ok = [&](const M10Filter& f, uint64_t val) -> bool {
+                if (f.dtype == 0 || f.dtype == 1) {
+                    switch (f.kind) {
+                        case M10Filter::EQ: return val == f.lo;
+                        case M10Filter::NEQ: return val != f.lo;
+                        case M10Filter::LT: return val < f.hi;
+                        case M10Filter::LTE:
+                        case M10Filter::LE: return val <= f.hi;
+                        case M10Filter::GT: return val > f.lo;
+                        case M10Filter::GTE: return val >= f.lo;
+                        case M10Filter::BETWEEN: return (val >= f.lo && val <= f.hi);
+                        case M10Filter::IN: {
+                            for (int k = 0; k < f.in_count; ++k) if (val == f.in_vals[k]) return true;
+                            return false;
+                        }
+                        default: return false;
+                    }
+                } else if (f.dtype == 2) {
+                    int64_t v = (int64_t)val; int64_t lo = (int64_t)f.lo; int64_t hi = (int64_t)f.hi;
+                    switch (f.kind) {
+                        case M10Filter::EQ: return v == lo;
+                        case M10Filter::NEQ: return v != lo;
+                        case M10Filter::LT: return v < (int64_t)f.hi;
+                        case M10Filter::LTE:
+                        case M10Filter::LE: return v <= (int64_t)f.hi;
+                        case M10Filter::GT: return v > (int64_t)f.lo;
+                        case M10Filter::GTE: return v >= (int64_t)f.lo;
+                        case M10Filter::BETWEEN: return (v >= lo && v <= hi);
+                        case M10Filter::IN: {
+                            for (int k = 0; k < f.in_count; ++k) if (v == (int64_t)f.in_vals[k]) return true;
+                            return false;
+                        }
+                        default: return false;
+                    }
+                } else if (f.dtype == 3) {
+                    double v, lo, hi;
+                    std::memcpy(&v, &val, sizeof(v));
+                    std::memcpy(&lo, &f.lo, sizeof(lo));
+                    std::memcpy(&hi, &f.hi, sizeof(hi));
+                    switch (f.kind) {
+                        case M10Filter::EQ: return v == lo;
+                        case M10Filter::NEQ: return v != lo;
+                        case M10Filter::LT: { double b; std::memcpy(&b, &f.hi, sizeof(b)); return v < b; }
+                        case M10Filter::LTE:
+                        case M10Filter::LE: { double b; std::memcpy(&b, &f.hi, sizeof(b)); return v <= b; }
+                        case M10Filter::GT: { double b; std::memcpy(&b, &f.lo, sizeof(b)); return v > b; }
+                        case M10Filter::GTE: { double b; std::memcpy(&b, &f.lo, sizeof(b)); return v >= b; }
+                        case M10Filter::BETWEEN: return (v >= lo && v <= hi);
+                        case M10Filter::IN: {
+                            for (int k = 0; k < f.in_count; ++k) { double b; std::memcpy(&b, &f.in_vals[k], sizeof(b)); if (v == b) return true; }
+                            return false;
+                        }
+                        default: return false;
+                    }
+                }
+                return false;
+            };
+            auto base_passes = [&](size_t i) -> bool {
+                size_t gid = i;
+                if (gid < table->tomb_.size() && table->tomb_[gid]) return false;
+                if (fs.empty()) return true;
+                bool gpass[8] = {true,true,true,true,true,true,true,true};
+                bool gseen[8] = {false,false,false,false,false,false,false,false};
+                for (size_t fi = 0; fi < fs.size(); ++fi) {
+                    int g = (int)fs[fi].group_id;
+                    if (g < 0 || g >= 8) g = 0;
+                    uint64_t val = filt_base[fi][i];
+                    bool ok = filter_ok(fs[fi], val);
+                    gseen[g] = true;
+                    if (!ok) gpass[g] = false;
+                }
+                for (int g = 0; g < 8; ++g) if (gseen[g] && gpass[g]) return true;
+                return false;
+            };
+            const bool agg_is_float = (agg_dtype == 3);
+            uint64_t deltas = 0;
+            for (auto& kv : table->meta) deltas += kv.second->delta_count();
+            if (!has_group) {
+                long long ivalue = 0;
+                double fvalue = 0.0;
+                for (size_t i = 0; i < base_rows; ++i) {
+                    if (!base_passes(i)) continue;
+                    if (op == AGG_COUNT) {
+                        if (agg_is_float) fvalue += 1.0; else ivalue += 1;
+                    } else {
+                        if (agg_is_float) { double d; std::memcpy(&d, &agg_base[i], sizeof(d)); fvalue += d; }
+                        else ivalue += (long long)agg_base[i];
+                    }
+                }
+                if (delta_n > 0 && stride > 0 && agg_off != (size_t)-1) {
+                    for (size_t di = 0; di < delta_n; ++di) {
+                        size_t gid = base_rows + di;
+                        if (gid < table->tomb_.size() && table->tomb_[gid]) continue;
+                        if (!eval_delta_dnf(table->delta_, di, stride, fs.data(), (int)fs.size(), fnames)) continue;
+                        if (agg_is_float) {
+                            double d = table->delta_.f64meta[di*stride + agg_off];
+                            if (op == AGG_SUM) fvalue += d;
+                            else if (op == AGG_COUNT) fvalue += 1.0;
+                        } else {
+                            if (agg_dtype == 2) {
+                                long long v = table->delta_.i64meta[di*stride + agg_off];
+                                if (op == AGG_SUM) ivalue += v;
+                                else if (op == AGG_COUNT) ivalue += 1;
+                            } else {
+                                uint32_t v = table->delta_.u32meta[di*stride + agg_off];
+                                if (op == AGG_SUM) ivalue += (long long)v;
+                                else if (op == AGG_COUNT) ivalue += 1;
+                            }
+                        }
+                    }
+                }
+                std::string out;
+                if (agg_is_float) {
+                    char b[64]; std::snprintf(b, sizeof(b), "%g", fvalue);
+                    out = "{\"ok\":true,\"value\":" + std::string(b) + ",\"gpu_ms\":0,\"cold_borrows\":" + std::to_string(eng_.stats().cold_borrows) + ",\"deltas\":" + std::to_string(deltas) + "}";
+                } else {
+                    out = "{\"ok\":true,\"value\":" + std::to_string(ivalue) + ",\"gpu_ms\":0,\"cold_borrows\":" + std::to_string(eng_.stats().cold_borrows) + ",\"deltas\":" + std::to_string(deltas) + "}";
+                }
+                status = 200;
+                return out;
+            } else {
+                uint32_t num_groups = (uint32_t)gb_dict->id2str.size();
+                std::vector<long long> g_ll;
+                std::vector<double> g_ff;
+                if (agg_is_float) g_ff.assign(num_groups, 0.0);
+                else g_ll.assign(num_groups, 0);
+                for (size_t i = 0; i < base_rows; ++i) {
+                    if (!base_passes(i)) continue;
+                    uint32_t gk = group_base[i];
+                    if (gk >= num_groups) continue;
+                    if (op == AGG_COUNT) {
+                        if (agg_is_float) g_ff[gk] += 1.0; else g_ll[gk] += 1;
+                    } else {
+                        if (agg_is_float) { double d; std::memcpy(&d, &agg_base[i], sizeof(d)); g_ff[gk] += d; }
+                        else g_ll[gk] += (long long)agg_base[i];
+                    }
+                }
+                if (delta_n > 0 && stride > 0 && agg_off != (size_t)-1 && group_off != (size_t)-1) {
+                    for (size_t di = 0; di < delta_n; ++di) {
+                        size_t gid = base_rows + di;
+                        if (gid < table->tomb_.size() && table->tomb_[gid]) continue;
+                        if (!eval_delta_dnf(table->delta_, di, stride, fs.data(), (int)fs.size(), fnames)) continue;
+                        uint32_t gk = table->delta_.u32meta[di*stride + group_off];
+                        if (gk >= num_groups) continue;
+                        if (op == AGG_COUNT) {
+                            if (agg_is_float) g_ff[gk] += 1.0; else g_ll[gk] += 1;
+                        } else {
+                            if (agg_is_float) {
+                                double d = table->delta_.f64meta[di*stride + agg_off];
+                                g_ff[gk] += d;
+                            } else if (agg_dtype == 2) {
+                                long long v = table->delta_.i64meta[di*stride + agg_off];
+                                g_ll[gk] += v;
+                            } else {
+                                uint32_t v = table->delta_.u32meta[di*stride + agg_off];
+                                g_ll[gk] += (long long)v;
+                            }
+                        }
+                    }
+                }
+                std::vector<double> gsort(num_groups, 0.0);
+                for (uint32_t i = 0; i < num_groups; ++i) {
+                    gsort[i] = agg_is_float ? g_ff[i] : (double)g_ll[i];
+                }
+                std::vector<uint32_t> idx(num_groups);
+                for (uint32_t i = 0; i < num_groups; ++i) idx[i] = i;
+                std::sort(idx.begin(), idx.end(), [&](uint32_t a, uint32_t b) {
+                    if (order_by == "group") {
+                        if (a != b) {
+                            if (desc) return a > b;
+                            return a < b;
+                        }
+                        return false;
+                    }
+                    if (gsort[a] != gsort[b]) {
+                        if (desc) return gsort[a] > gsort[b];
+                        return gsort[a] < gsort[b];
+                    }
+                    return a < b;
+                });
+                if (limit > 0 && (size_t)limit < idx.size()) idx.resize(limit);
+                std::string out = "{\"ok\":true,\"groups\":[";
+                for (size_t i = 0; i < idx.size(); ++i) {
+                    if (i) out += ',';
+                    uint32_t id = idx[i];
+                    out += "{\"id\":" + std::to_string(id) + ",\"value\":";
+                    if (agg_is_float) {
+                        char b[64]; std::snprintf(b, sizeof(b), "%g", g_ff[id]);
+                        out += b;
+                    } else {
+                        out += std::to_string(g_ll[id]);
+                    }
+                    out += "}";
+                }
+                out += "],\"gpu_ms\":0,\"cold_borrows\":" + std::to_string(eng_.stats().cold_borrows) + ",\"deltas\":" + std::to_string(deltas) + "}";
+                status = 200;
+                return out;
+            }
+         }
+         // Fix4: aggregate column must be a u32 meta column (meta_wal marks u32/dict WAL cols).
         const std::string colname = jstr(jget(root, "col"));
         if (!table->meta_wal.count(colname)) return fail(400, "no such meta column");
         auto colit = table->meta.find(colname);
@@ -1915,10 +2430,24 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
             }
             const auto t1 = std::chrono::high_resolution_clock::now();
             const double gpu_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+            std::vector<uint32_t> gidx(num_groups);
+            for (uint32_t i = 0; i < num_groups; ++i) gidx[i] = i;
+            if (order_by == "value" || order_by == "group") {
+                std::sort(gidx.begin(), gidx.end(), [&](uint32_t a, uint32_t b) {
+                    if (order_by == "group") {
+                        if (a != b) return desc ? a > b : a < b;
+                        return false;
+                    }
+                    if (g[a] != g[b]) return desc ? g[a] > g[b] : g[a] < g[b];
+                    return a < b;
+                });
+            }
+            if (limit > 0 && (int)gidx.size() > limit) gidx.resize(limit);
             out = "{\"ok\":true,\"groups\":[";
-            for (uint32_t i = 0; i < num_groups; ++i) {
+            for (size_t i = 0; i < gidx.size(); ++i) {
                 if (i) out += ',';
-                out += "{\"id\":" + std::to_string(i) + ",\"value\":" + std::to_string(g[i]) + "}";
+                uint32_t id = gidx[i];
+                out += "{\"id\":" + std::to_string(id) + ",\"value\":" + std::to_string(g[id]) + "}";
             }
             out += "],\"gpu_ms\":"; { char b[32]; std::snprintf(b, sizeof(b), "%g", gpu_ms); out += b; }
             out += ",\"cold_borrows\":" + std::to_string(eng_.stats().cold_borrows) +

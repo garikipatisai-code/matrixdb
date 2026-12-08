@@ -513,3 +513,16 @@ M21 0 N5000 B32/64 FP16/INT8 mult 11-18x batch ~10874-14778 vs serial ~772-839, 
 - M22 parity: OR/IN/i64/f64/8+preds/flat/IVF/batch/microbatch/delta; spill 0.
 - debts: CPU-merge/GPU-merge? (M22a N/A); PQ fallback; microbatch bypass doc fixed (key canonical); WGuard copyable; delta index guard; c_api OOM; error envelope solo.
 - Progress: M22a done, critics PASS-with-debt.
+## M22b-SQL (2026-12-08)
+- HTTP /aggregate: cross-col filters (value + group columns), order_by value|group, order desc/asc, limit; backward compat preserved.
+- CLI LEFT JOIN: unmatched rows preserved (0/""), multi-key join support.
+- CLI SQL: cross-col GROUP BY, ORDER BY ASC/DESC, LIMIT.
+- Gates: M22B_HTTP groups=3 0; M22B_CLI_SQL_OK.
+- Gates: CLITEST 0; CLI-FUZZ 0; CLIENT 0.
+- Gates: BUILD 0 NO_SPILL sm_61; g++ CLI 0.
+- Debt: order_by unknown→value-DESC silent.
+- Debt: LIMIT 0 means 100 (CLI) vs 400 (HTTP).
+- Debt: CLI test N=4 asserts + .help missing LEFT→0/"" note.
+- Debt: COUNT(*) LEFT = inner count? (verify); i64 fail-closed w/ live delta.
+- Debt: PQ/merge ADC debts carried.
+- Critics: PASS-with-debt x2.

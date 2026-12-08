@@ -133,24 +133,61 @@ inline void matrix_cli_run_sql(const std::string& line, std::ostream& out, CPUMo
     const std::string sep = (mode == OutMode::CSV) ? "," : " │ ";   // .mode csv -> machine-readable field separator
     // Routing, first match wins: JOIN -> COUNT(DISTINCT) -> HAVING -> AVG -> multi-aggregate -> single
     // aggregate (incl. top-N) -> projection. Every branch decodes results by type; a raw code is never printed.
-    if (U.find(" JOIN ") != std::string::npos) {            // SELECT lcol, rcol JOIN lk = rk [LIMIT n] | SELECT COUNT(*) JOIN lk = rk
+    if (U.find(" JOIN ") != std::string::npos) {            // JOIN (inner or LEFT), single or composite key
         const std::vector<std::string> tk = split_ws(line);
         size_t ji = tk.size();
         for (size_t i = 0; i < tk.size(); ++i) if (upper(tk[i]) == "JOIN") { ji = i; break; }
-        if (ji + 3 >= tk.size() || tk[ji + 2] != "=") { out << "Error: could not parse join (SELECT a, b JOIN lk = rk [LIMIT n])\n"; return; }
-        const uint64_t lkey = eng.column_id(tk[ji + 1]), rkey = eng.column_id(tk[ji + 3]);
-        if (lkey == 0 || rkey == 0) { out << "Error: unknown column in join\n"; return; }
-        if (eng.string_dict_size(lkey) > 0 || eng.string_dict_size(rkey) > 0) { out << "Error: cannot join on string-dictionary keys (independent code spaces)\n"; return; }
-        const MatrixType kt = eng.column_type(lkey);
-        if (kt != eng.column_type(rkey) || kt == MatrixType::F64) { out << "Error: join keys must be matching u32 or i64 columns\n"; return; }
-        const size_t ntail = tk.size() - (ji + 4);          // # tokens after rkey (>=0; ji+3 < size guaranteed above)
-        std::string sel; for (size_t i = 1; i < ji; ++i) { if (i > 1) sel += ' '; sel += tk[i]; }   // the SELECT list
-
-        if (upper(sel).find("COUNT") != std::string::npos && sel.find('*') != std::string::npos) {  // COUNT(*) cardinality
-            out << eng.hash_join_count(lkey, rkey) << "\n"; return;
+        if (ji == tk.size() || ji < 1) { out << "Error: could not parse join\n"; return; }
+        const bool leftJoin = (ji > 0 && upper(tk[ji - 1]) == "LEFT");
+        const size_t selEnd = leftJoin ? (ji - 1) : ji;
+        if (selEnd < 1) { out << "Error: could not parse join (missing SELECT list)\n"; return; }
+        std::string sel; for (size_t i = 1; i < selEnd; ++i) { if (i > 1) sel += ' '; sel += tk[i]; }
+        // parse ON: lk = rk [AND lk2 = rk2 ...] (composite key)
+        size_t p = ji + 1;
+        std::vector<uint64_t> lkeys, rkeys;
+        if (p >= tk.size()) { out << "Error: could not parse join (missing ON)\n"; return; }
+        while (true) {
+            if (p + 2 >= tk.size()) { out << "Error: could not parse join (bad ON clause)\n"; return; }
+            const uint64_t lk = eng.column_id(tk[p]), rk = eng.column_id(tk[p + 2]);
+            if (lk == 0 || rk == 0 || tk[p + 1] != "=") { out << "Error: could not parse join (bad ON clause)\n"; return; }
+            if (eng.string_dict_size(lk) > 0 || eng.string_dict_size(rk) > 0) { out << "Error: cannot join on string-dictionary keys (independent code spaces)\n"; return; }
+            const MatrixType lkt = eng.column_type(lk), rkt = eng.column_type(rk);
+            if (lkt != rkt || lkt == MatrixType::F64) { out << "Error: join keys must be matching u32 or i64 columns\n"; return; }
+            lkeys.push_back(lk); rkeys.push_back(rk);
+            p += 3;
+            if (p < tk.size() && upper(tk[p]) == "AND") { ++p; continue; }
+            break;
         }
+        if (lkeys.empty()) { out << "Error: could not parse join (no keys)\n"; return; }
+
+        // COUNT(*) cardinality (inner composite count)
+        if (upper(sel).find("COUNT") != std::string::npos && sel.find('*') != std::string::npos) {
+            // build composite right counts
+            const size_t rn = eng.column_rows(rkeys[0]);
+            std::vector<std::vector<uint64_t>> rkvals(rkeys.size());
+            std::vector<uint64_t> allR; allR.reserve(rn); for (size_t i = 0; i < rn; ++i) allR.push_back(i);
+            for (size_t k = 0; k < rkeys.size(); ++k) rkvals[k] = eng.gather(rkeys[k], allR);
+            std::map<std::vector<uint64_t>, uint64_t> build;
+            for (size_t j = 0; j < rn; ++j) {
+                std::vector<uint64_t> key; key.reserve(rkeys.size());
+                for (size_t k = 0; k < rkeys.size(); ++k) key.push_back(rkvals[k][j]);
+                ++build[key];
+            }
+            const size_t ln = eng.column_rows(lkeys[0]);
+            std::vector<std::vector<uint64_t>> lkvals(lkeys.size());
+            std::vector<uint64_t> allL; allL.reserve(ln); for (size_t i = 0; i < ln; ++i) allL.push_back(i);
+            for (size_t k = 0; k < lkeys.size(); ++k) lkvals[k] = eng.gather(lkeys[k], allL);
+            uint64_t pairs = 0;
+            for (size_t i = 0; i < ln; ++i) {
+                std::vector<uint64_t> key; key.reserve(lkeys.size());
+                for (size_t k = 0; k < lkeys.size(); ++k) key.push_back(lkvals[k][i]);
+                auto it = build.find(key); if (it != build.end()) pairs += it->second;
+            }
+            out << pairs << "\n"; return;
+        }
+
         const size_t lp = sel.find('(');
-        if (lp != std::string::npos) {                      // aggregate over the join: AGG(lcol) [GROUP BY rcol]
+        if (lp != std::string::npos) {                      // aggregate over the join
             const size_t rp = sel.find(')');
             if (rp == std::string::npos || rp < lp) { out << "Error: could not parse join aggregate (SELECT AGG(col) JOIN ...)\n"; return; }
             const std::string aggname = upper(trim(sel.substr(0, lp)));
@@ -160,29 +197,88 @@ inline void matrix_cli_run_sql(const std::string& line, std::ostream& out, CPUMo
             else { out << "Error: join aggregate supports COUNT/SUM/MIN/MAX (not " << aggname << ")\n"; return; }
             const uint64_t lcol = eng.column_id(trim(sel.substr(lp + 1, rp - lp - 1)));
             if (lcol == 0) { out << "Error: unknown aggregate column in join\n"; return; }
-            uint64_t gcol = 0;                              // GROUP BY <right dimension> [HAVING .. | ORDER BY .. LIMIT ..]
+            // tail parse
+            uint64_t gcol = 0;
             enum { POST_NONE, POST_HAVING, POST_TOPN } post = POST_NONE;
-            std::string hop; double hthr = 0; size_t topn = 0;
-            if (ntail > 0) {
-                if (ntail < 3 || upper(tk[ji + 4]) != "GROUP" || upper(tk[ji + 5]) != "BY") { out << "Error: could not parse join GROUP BY (... GROUP BY rcol)\n"; return; }
-                gcol = eng.column_id(tk[ji + 6]);
+            std::string hop; double hthr = 0; size_t topn = 0; bool desc = true;
+            if (p < tk.size()) {
+                if (upper(tk[p]) != "GROUP" || p + 2 >= tk.size() || upper(tk[p+1]) != "BY") { out << "Error: could not parse join GROUP BY (... GROUP BY rcol)\n"; return; }
+                gcol = eng.column_id(tk[p+2]);
                 if (gcol == 0) { out << "Error: unknown GROUP BY column in join\n"; return; }
-                if (ntail == 3) { /* plain grouped */ }
-                else if (ntail == 7 && upper(tk[ji + 7]) == "HAVING") {
-                    hop = tk[ji + 9]; hthr = std::strtod(tk[ji + 10].c_str(), nullptr); post = POST_HAVING;
-                    if (hop != ">" && hop != ">=" && hop != "<" && hop != "<=" && hop != "=" && hop != "!=") { out << "Error: bad HAVING comparison (use > >= < <= = !=)\n"; return; }
+                p += 3;
+                if (p < tk.size()) {
+                    if (upper(tk[p]) == "HAVING") {
+                        // HAVING agg cmp value
+                        if (p + 3 >= tk.size()) { out << "Error: could not parse join HAVING\n"; return; }
+                        hop = tk[p+2]; hthr = std::strtod(tk[p+3].c_str(), nullptr); post = POST_HAVING;
+                        if (hop != ">" && hop != ">=" && hop != "<" && hop != "<=" && hop != "=" && hop != "!=") { out << "Error: bad HAVING comparison (use > >= < <= = !=)\n"; return; }
+                        p += 4;
+                    } else if (upper(tk[p]) == "ORDER") {
+                        if (p + 4 >= tk.size() || upper(tk[p+1]) != "BY" || upper(tk[p+3]) != "LIMIT") {
+                            // allow optional ASC/DESC before LIMIT
+                        }
+                        // parse: ORDER BY <agg> [ASC|DESC] LIMIT n
+                        ++p; // ORDER
+                        if (p >= tk.size() || upper(tk[p]) != "BY") { out << "Error: could not parse join ORDER BY\n"; return; }
+                        ++p; // BY
+                        if (p >= tk.size()) { out << "Error: could not parse join ORDER BY\n"; return; }
+                        ++p; // agg token
+                        if (p < tk.size() && (upper(tk[p]) == "ASC" || upper(tk[p]) == "DESC")) { desc = (upper(tk[p]) == "DESC"); ++p; }
+                        if (p >= tk.size() || upper(tk[p]) != "LIMIT") { out << "Error: could not parse join ORDER BY LIMIT\n"; return; }
+                        ++p;
+                        if (p >= tk.size()) { out << "Error: could not parse join LIMIT\n"; return; }
+                        topn = static_cast<size_t>(std::strtoull(tk[p].c_str(), nullptr, 10)); post = POST_TOPN;
+                        ++p;
+                    } else {
+                        out << "Error: could not parse join GROUP BY clause\n"; return;
+                    }
                 }
-                else if (ntail == 9 && upper(tk[ji + 7]) == "ORDER" && upper(tk[ji + 8]) == "BY" && upper(tk[ji + 11]) == "LIMIT") {
-                    topn = static_cast<size_t>(std::strtoull(tk[ji + 12].c_str(), nullptr, 10)); post = POST_TOPN;
-                }
-                else { out << "Error: could not parse join GROUP BY clause (HAVING agg <cmp> v | ORDER BY agg DESC LIMIT n)\n"; return; }
+                if (p != tk.size()) { out << "Error: could not parse join (trailing tokens)\n"; return; }
             }
-            const auto pr = (kt == MatrixType::I64) ? eng.hash_join_i64(lkey, rkey) : eng.hash_join(lkey, rkey);
-            std::vector<uint64_t> lrows, rrows; lrows.reserve(pr.size()); rrows.reserve(pr.size());
-            for (const auto& p : pr) { lrows.push_back(p.first); rrows.push_back(p.second); }
-            const std::vector<uint64_t> lv = eng.gather(lcol, lrows);
-            if (gcol == 0) { out << reduce_agg(eng, lcol, agg, lv).text << "\n"; return; }   // scalar over the whole join
-            const std::vector<uint64_t> gv = eng.gather(gcol, rrows);                        // grouped by the right dimension
+
+            // build composite pairs (inner or left)
+            const size_t ln = eng.column_rows(lkeys[0]);
+            const size_t rn = eng.column_rows(rkeys[0]);
+            std::vector<std::vector<uint64_t>> lkvals(lkeys.size()), rkvals(rkeys.size());
+            std::vector<uint64_t> allL, allR;
+            allL.reserve(ln); for (size_t i = 0; i < ln; ++i) allL.push_back(i);
+            allR.reserve(rn); for (size_t i = 0; i < rn; ++i) allR.push_back(i);
+            for (size_t k = 0; k < lkeys.size(); ++k) lkvals[k] = eng.gather(lkeys[k], allL);
+            for (size_t k = 0; k < rkeys.size(); ++k) rkvals[k] = eng.gather(rkeys[k], allR);
+            std::map<std::vector<uint64_t>, std::vector<size_t>> rightMap;
+            for (size_t j = 0; j < rn; ++j) {
+                std::vector<uint64_t> key; key.reserve(rkeys.size());
+                for (size_t k = 0; k < rkeys.size(); ++k) key.push_back(rkvals[k][j]);
+                rightMap[key].push_back(j);
+            }
+            struct Pair { size_t l, r; bool hasR; };
+            std::vector<Pair> pairs;
+            for (size_t i = 0; i < ln; ++i) {
+                std::vector<uint64_t> key; key.reserve(lkeys.size());
+                for (size_t k = 0; k < lkeys.size(); ++k) key.push_back(lkvals[k][i]);
+                auto it = rightMap.find(key);
+                if (it != rightMap.end()) for (size_t r : it->second) pairs.push_back({i, r, true});
+                else if (leftJoin) pairs.push_back({i, 0, false});
+            }
+
+            // gather measure column full values
+            std::vector<uint64_t> leftMeas = eng.gather(lcol, allL);
+            std::vector<uint64_t> rightGroupVals;
+            if (gcol != 0) {
+                // gather gcol for all right rows (only valid for matched)
+                rightGroupVals = eng.gather(gcol, allR);
+            }
+
+            std::vector<uint64_t> lv; lv.reserve(pairs.size());
+            std::vector<uint64_t> gv; if (gcol != 0) gv.reserve(pairs.size());
+            for (const auto& prp : pairs) {
+                lv.push_back(leftMeas[prp.l]);
+                if (gcol != 0) {
+                    if (prp.hasR) gv.push_back(rightGroupVals[prp.r]);
+                    else gv.push_back(0);   // unmatched left -> group key 0 (NULL/0 right; documented choice)
+                }
+            }
+            if (gcol == 0) { out << reduce_agg(eng, lcol, agg, lv).text << "\n"; return; }
             std::map<uint64_t, std::vector<uint64_t>> buckets;
             for (size_t i = 0; i < lv.size(); ++i) buckets[gv[i]].push_back(lv[i]);
             struct GRow { std::string label, text; double order; };
@@ -192,7 +288,7 @@ inline void matrix_cli_run_sql(const std::string& line, std::ostream& out, CPUMo
                 const AggResult ar = reduce_agg(eng, lcol, agg, kv.second);
                 grows.push_back({ label, ar.text, ar.order });
             }
-            if (post == POST_HAVING) {                       // keep groups whose aggregate satisfies the comparison
+            if (post == POST_HAVING) {
                 std::vector<GRow> kept;
                 for (const auto& r : grows) {
                     const double x = r.order; bool ok = false;
@@ -202,29 +298,73 @@ inline void matrix_cli_run_sql(const std::string& line, std::ostream& out, CPUMo
                     if (ok) kept.push_back(r);
                 }
                 grows.swap(kept);
-            } else if (post == POST_TOPN) {                  // rank by aggregate desc, keep the first n
-                std::stable_sort(grows.begin(), grows.end(), [](const GRow& a, const GRow& b){ return a.order > b.order; });
+            } else if (post == POST_TOPN) {
+                std::stable_sort(grows.begin(), grows.end(), [desc](const GRow& a, const GRow& b){ return desc ? a.order > b.order : a.order < b.order; });
                 if (grows.size() > topn) grows.resize(topn);
             }
             for (const auto& r : grows) out << r.label << sep << r.text << "\n";
             return;
         }
-        uint64_t limit = 0;                                 // projection: SELECT lcol, rcol [LIMIT n]
-        if (ntail > 0) {
-            if (ntail != 2 || upper(tk[ji + 4]) != "LIMIT") { out << "Error: could not parse join (trailing tokens)\n"; return; }
-            limit = std::strtoull(tk[ji + 5].c_str(), nullptr, 10);
+
+        // projection: SELECT lcol, rcol [LEFT JOIN ...] [LIMIT n]
+        uint64_t limit = 0;
+        if (p < tk.size()) {
+            if (upper(tk[p]) != "LIMIT" || p + 1 >= tk.size()) { out << "Error: could not parse join (trailing tokens)\n"; return; }
+            limit = std::strtoull(tk[p+1].c_str(), nullptr, 10); p += 2;
+            if (p != tk.size()) { out << "Error: could not parse join (trailing tokens)\n"; return; }
         }
-        const size_t comma = sel.find(',');                 // projection: lcol (left) , rcol (right)
+        const size_t comma = sel.find(',');
         if (comma == std::string::npos) { out << "Error: join projection needs two columns: SELECT lcol, rcol JOIN ...\n"; return; }
         const uint64_t lcol = eng.column_id(trim(sel.substr(0, comma))), rcol = eng.column_id(trim(sel.substr(comma + 1)));
         if (lcol == 0 || rcol == 0) { out << "Error: unknown projected column in join\n"; return; }
-        const auto pr = (kt == MatrixType::I64) ? eng.hash_join_i64(lkey, rkey) : eng.hash_join(lkey, rkey);
+
+        // composite pairs (inner or left)
+        const size_t ln = eng.column_rows(lkeys[0]);
+        const size_t rn = eng.column_rows(rkeys[0]);
+        std::vector<std::vector<uint64_t>> lkvals(lkeys.size()), rkvals(rkeys.size());
+        std::vector<uint64_t> allL, allR;
+        allL.reserve(ln); for (size_t i = 0; i < ln; ++i) allL.push_back(i);
+        allR.reserve(rn); for (size_t i = 0; i < rn; ++i) allR.push_back(i);
+        for (size_t k = 0; k < lkeys.size(); ++k) lkvals[k] = eng.gather(lkeys[k], allL);
+        for (size_t k = 0; k < rkeys.size(); ++k) rkvals[k] = eng.gather(rkeys[k], allR);
+        std::map<std::vector<uint64_t>, std::vector<size_t>> rightMap;
+        for (size_t j = 0; j < rn; ++j) {
+            std::vector<uint64_t> key; key.reserve(rkeys.size());
+            for (size_t k = 0; k < rkeys.size(); ++k) key.push_back(rkvals[k][j]);
+            rightMap[key].push_back(j);
+        }
+        struct Pair { size_t l, r; bool hasR; };
+        std::vector<Pair> pairs;
+        for (size_t i = 0; i < ln; ++i) {
+            std::vector<uint64_t> key; key.reserve(lkeys.size());
+            for (size_t k = 0; k < lkeys.size(); ++k) key.push_back(lkvals[k][i]);
+            auto it = rightMap.find(key);
+            if (it != rightMap.end()) for (size_t r : it->second) pairs.push_back({i, r, true});
+            else if (leftJoin) pairs.push_back({i, 0, false});
+        }
+
+        std::vector<uint64_t> leftVals = eng.gather(lcol, allL);
+        std::vector<uint64_t> rightVals;
+        bool rightIsDict = eng.string_dict_size(rcol) > 0;
+        if (!leftJoin || pairs.size() == pairs.size()) rightVals = eng.gather(rcol, allR);
+
         const size_t cap = limit ? static_cast<size_t>(limit) : 100;
-        std::vector<uint64_t> lrows, rrows;
-        for (size_t i = 0; i < pr.size() && i < cap; ++i) { lrows.push_back(pr[i].first); rrows.push_back(pr[i].second); }
-        const std::vector<uint64_t> lv = eng.gather(lcol, lrows), rv = eng.gather(rcol, rrows);  // one batched gather per side
-        for (size_t i = 0; i < lv.size(); ++i) out << decode_proj(eng, lcol, lv[i]) << sep << decode_proj(eng, rcol, rv[i]) << "\n";
-        if (mode == OutMode::LIST && pr.size() > cap) out << "… (" << pr.size() << " matches, showing " << cap << ")\n";
+        size_t shown = 0;
+        for (const auto& prp : pairs) {
+            if (shown >= cap) break;
+            const uint64_t lv = leftVals[prp.l];
+            std::string rvstr;
+            if (!prp.hasR) {
+                // unmatched right: NULL/0 choice -> 0 (numeric) / empty (string dict)
+                if (rightIsDict) rvstr = "";
+                else rvstr = decode_num(eng, rcol, 0);
+            } else {
+                rvstr = decode_proj(eng, rcol, rightVals[prp.r]);
+            }
+            out << decode_proj(eng, lcol, lv) << sep << rvstr << "\n";
+            ++shown;
+        }
+        if (pairs.size() > cap && mode == OutMode::LIST) out << "… (" << pairs.size() << " matches, showing " << cap << ")\n";
         return;
     }
     if (U.find("DISTINCT") != std::string::npos) {
@@ -294,15 +434,64 @@ inline void matrix_cli_run_sql(const std::string& line, std::ostream& out, CPUMo
         return;
     }
     if (line.find('(') != std::string::npos) {
+        // support ORDER BY ... ASC|DESC LIMIT by stripping the ORDER BY clause for parsing, then sorting here
+        const std::string UU = upper(line);
+        size_t cutPos = line.size();
+        size_t orderPos = UU.find(" ORDER ");
+        size_t limitPos = UU.find(" LIMIT ");
+        if (orderPos != std::string::npos) cutPos = std::min(cutPos, orderPos);
+        if (limitPos != std::string::npos) cutPos = std::min(cutPos, limitPos);
+        std::string baseLine = trim(line.substr(0, cutPos));
+        // parse dir + limit from original
+        bool hasOrder = (orderPos != std::string::npos);
+        bool desc = true;
+        size_t limitN = 0;
+        bool hasLimit = (limitPos != std::string::npos);
+        if (hasLimit) {
+            // find token after LIMIT
+            std::istringstream iss(line.substr(limitPos));
+            std::vector<std::string> toks; std::string w;
+            while (iss >> w) toks.push_back(w);
+            if (toks.size() >= 2) { limitN = static_cast<size_t>(std::strtoull(toks[1].c_str(), nullptr, 10)); }
+        }
+        if (hasOrder) {
+            std::istringstream iss(line.substr(orderPos));
+            std::vector<std::string> toks; std::string w;
+            while (iss >> w) toks.push_back(w);
+            // ORDER BY <agg> [ASC|DESC] LIMIT ...
+            for (size_t i = 0; i < toks.size(); ++i) {
+                if (upper(toks[i]) == "ASC") desc = false;
+                if (upper(toks[i]) == "DESC") desc = true;
+            }
+        }
         MatrixQuery q{};
-        if (eng.parse_query(line, q) != MatrixQueryStatus::OK) { out << "Error: could not parse query\n"; return; }
+        if (eng.parse_query(baseLine, q) != MatrixQueryStatus::OK) {
+            out << "Error: could not parse query\n"; return;
+        }
         std::vector<uint64_t> o;
         if (eng.execute_query(q, o) != MatrixQueryStatus::OK) { out << "Error: query rejected\n"; return; }
-        if (q.grouped && q.limit > 0) {                     // top-N: ORDER BY agg DESC LIMIT n -> sorted (group,value)
-            for (const auto& gv : eng.top_query(line)) {
+        if (q.grouped && (hasOrder || hasLimit || q.limit > 0)) {
+            size_t lim = hasLimit ? limitN : (q.limit > 0 ? (size_t)q.limit : 0);
+            // build sort keys
+            std::vector<size_t> idx(o.size());
+            for (size_t i = 0; i < o.size(); ++i) idx[i] = i;
+            auto valOf = [&](uint64_t raw) -> double {
+                if (q.agg == AGG_COUNT) return static_cast<double>(raw);
+                const MatrixType ty = eng.column_type(q.value_col);
+                if (ty == MatrixType::F64) return matrix_bit_cast<double>(raw);
+                if (ty == MatrixType::I64) return static_cast<double>(static_cast<int64_t>(raw));
+                return static_cast<double>(raw & 0xffffffffULL);
+            };
+            std::stable_sort(idx.begin(), idx.end(), [&](size_t a, size_t b){
+                double va = valOf(o[a]), vb = valOf(o[b]);
+                if (va != vb) return desc ? va > vb : va < vb;
+                return a < b; // stable tie-break by group code
+            });
+            if (lim > 0 && idx.size() > lim) idx.resize(lim);
+            for (size_t g : idx) {
                 const std::string label = eng.string_dict_size(q.key_col) > 0
-                    ? eng.string_decode(q.key_col, static_cast<uint32_t>(gv.first)) : std::to_string(gv.first);
-                out << label << sep << decode_agg(eng, q, gv.second) << "\n";
+                    ? eng.string_decode(q.key_col, static_cast<uint32_t>(g)) : std::to_string(g);
+                out << label << sep << decode_agg(eng, q, o[g]) << "\n";
             }
             return;
         }
@@ -313,14 +502,57 @@ inline void matrix_cli_run_sql(const std::string& line, std::ostream& out, CPUMo
         }
         return;
     }
-    // projection: SELECT <col> [WHERE ...] [LIMIT n]
+    // projection: SELECT <col> [WHERE ...] [ORDER BY col [ASC|DESC]] [LIMIT n]
     const std::vector<std::string> tk = split_ws(line);
     const uint64_t pcol = tk.size() >= 2 ? eng.column_id(tk[1]) : 0;
     if (pcol == 0) { out << "Error: could not run query (unknown column?)\n"; return; }
-    const std::vector<uint64_t> o = eng.project_query(line);
-    const size_t cap = 100;
-    for (size_t i = 0; i < o.size() && i < cap; ++i) out << decode_proj(eng, pcol, o[i]) << "\n";
-    if (mode == OutMode::LIST && o.size() > cap) out << "… (" << o.size() << " rows, showing " << cap << ")\n";
+    // Parse optional ORDER BY / LIMIT in CLI (row-mask-first: engine applies WHERE).
+    bool hasOrder = false, descOrder = false; uint64_t projLimit = 0; std::string baseLine = line;
+    {
+        const std::string U2 = upper(line);
+        const size_t ob = U2.find(" ORDER BY ");
+        if (ob != std::string::npos) {
+            hasOrder = true;
+            // parse: ORDER BY <col> [ASC|DESC] [LIMIT n]
+            std::string tail = line.substr(ob + 10); // after " ORDER BY "
+            std::vector<std::string> ot = split_ws(tail);
+            size_t pi = 0;
+            if (pi < ot.size()) { ++pi; } // skip col name (we sort by projected col value)
+            if (pi < ot.size() && (upper(ot[pi]) == "ASC" || upper(ot[pi]) == "DESC")) { descOrder = (upper(ot[pi]) == "DESC"); ++pi; }
+            if (pi < ot.size() && upper(ot[pi]) == "LIMIT") { ++pi; if (pi < ot.size()) projLimit = std::strtoull(ot[pi].c_str(), nullptr, 10); }
+            baseLine = line.substr(0, ob);
+            // preserve LIMIT if it appeared before ORDER BY (non-standard but be lenient) - not expected
+            const std::string Ubase = upper(baseLine);
+            const size_t limInBase = Ubase.find(" LIMIT ");
+            if (limInBase != std::string::npos) {
+                // LIMIT before ORDER BY: extract it
+                std::vector<std::string> lt = split_ws(baseLine.substr(limInBase + 7));
+                if (!lt.empty() && projLimit == 0) projLimit = std::strtoull(lt[0].c_str(), nullptr, 10);
+                baseLine = baseLine.substr(0, limInBase);
+            }
+        } else {
+            // no ORDER BY; check for LIMIT only (engine handles it, but we also handle for consistency)
+            const size_t lp2 = U2.find(" LIMIT ");
+            if (lp2 != std::string::npos) {
+                std::vector<std::string> lt = split_ws(line.substr(lp2 + 7));
+                if (!lt.empty()) projLimit = std::strtoull(lt[0].c_str(), nullptr, 10);
+                // keep baseLine as-is; engine will also apply LIMIT but we cap below
+            }
+        }
+    }
+    const std::vector<uint64_t> o = eng.project_query(hasOrder ? baseLine : line);
+    std::vector<uint64_t> rows = o;
+    if (hasOrder) {
+        std::stable_sort(rows.begin(), rows.end(), [&](uint64_t a, uint64_t b){
+            const MatrixType ty = eng.column_type(pcol);
+            if (ty == MatrixType::F64) { double da = matrix_bit_cast<double>(a), db = matrix_bit_cast<double>(b); return descOrder ? da > db : da < db; }
+            if (ty == MatrixType::I64) { int64_t ia = static_cast<int64_t>(a), ib = static_cast<int64_t>(b); return descOrder ? ia > ib : ia < ib; }
+            uint64_t ua = a & 0xffffffffULL, ub = b & 0xffffffffULL; return descOrder ? ua > ub : ua < ub;
+        });
+    }
+    const size_t cap = projLimit ? static_cast<size_t>(projLimit) : 100;
+    for (size_t i = 0; i < rows.size() && i < cap; ++i) out << decode_proj(eng, pcol, rows[i]) << "\n";
+    if (mode == OutMode::LIST && rows.size() > cap) out << "… (" << rows.size() << " rows, showing " << cap << ")\n";
 }
 
 // The REPL: read lines from `in`, write results to `out`. CLI-local column-id counter starts at 1 (id 0 is

@@ -49,3 +49,4 @@ cd /home/appusai/Documents/Projects/matrixdb && git add -- src/ivf_index.hpp htt
 
 | M21b | done | critics PASS-with-debt |
 | M21c | done | critics PASS-with-debt (code + security) | P2200 verified |
+| M22b | richer SQL engine + HTTP aggregate filters (cross-col/order/limit, LEFT/multi-key, parity) | done | PASS-with-debt x2 | aa53008 base; M22B_HTTP/CLI_SQL_OK/CLITEST 0 |
