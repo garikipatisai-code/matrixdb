@@ -64,17 +64,30 @@ def find_bin():
     return DEFAULT_BIN_CANDIDATES[-1]
 
 
+def gpu_tag_from_name(name):
+    n = (name or "").upper()
+    for tag in ("T4", "L4", "A100"):
+        if tag in n:
+            return tag
+    # sanitized exact name (e.g. P2200) - alnum only, compact
+    cleaned = "".join(ch for ch in (name or "unknown") if ch.isalnum())
+    return cleaned[:32] or "unknown"
+
+
 def nvidia_smi_mb():
     try:
         out = subprocess.check_output(
-            ["nvidia-smi", "--query-gpu=memory.used,memory.total,name", "--format=csv,noheader,nounits"],
+            ["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader,nounits"],
             text=True, timeout=10).strip().splitlines()
         if out:
             parts = [p.strip() for p in out[0].split(",")]
-            return {"used_mb": int(parts[0]), "total_mb": int(parts[1]), "name": parts[2] if len(parts) > 2 else "unknown"}
+            name = parts[0] if len(parts) > 0 else "unknown"
+            total_mb = int(parts[1]) if len(parts) > 1 else 0
+            return {"name": name, "total_mb": total_mb, "vram_mb": total_mb,
+                    "gpu_tag": gpu_tag_from_name(name), "used_mb": None}
     except Exception as e:
-        return {"error": str(e), "note": "nvidia-smi unavailable"}
-    return {"error": "no gpu line"}
+        return {"error": str(e), "note": "nvidia-smi unavailable", "gpu_tag": "unknown", "vram_mb": 0}
+    return {"error": "no gpu line", "gpu_tag": "unknown", "vram_mb": 0}
 
 
 def start_daemon(bin_path, base, data_dir, wal_dir, port):
@@ -465,24 +478,33 @@ def run_qps_batch(base, ing, queries, k, quant, nprobe, tenant_eq=None, price_lo
 
 
 def run_qps_conc_single(base, ing, queries, k, quant, nprobe, tenant_eq=None, price_lo=None,
-                        threads=32, iters=None):
-    """QPS via 32 threads of single vector_search (exercises micro-batcher)."""
+                        threads=64, iters=None):
+    """QPS via 64 concurrent threads of single vector_search (exercises micro-batcher)."""
+    from concurrent.futures import ThreadPoolExecutor, as_completed
     if iters is None:
         iters = len(queries) if queries else 1
     if iters < 1:
         iters = 1
     nq = len(queries) if queries else 1
+    total = threads * iters
     errs = []
     lock = threading.Lock()
     sample = {"q": None, "ids": None}
 
-    def worker(tid):
-        for i in range(iters):
-            q = queries[(tid * iters + i) % nq]
+    def one(tid_i):
+        tid, i = tid_i
+        q = queries[(tid * iters + i) % nq]
+        ret = search_one(base, ing["table"], q, k, quant, nprobe,
+                         tenant_eq=tenant_eq, price_lo=price_lo)
+        ids = ret[0] if isinstance(ret, (tuple, list)) else ret
+        return q, ids
+
+    t0 = time.perf_counter()
+    with ThreadPoolExecutor(max_workers=threads) as ex:
+        futs = [ex.submit(one, (t, i)) for t in range(threads) for i in range(iters)]
+        for fut in as_completed(futs):
             try:
-                ret = search_one(base, ing["table"], q, k, quant, nprobe,
-                                 tenant_eq=tenant_eq, price_lo=price_lo)
-                ids = ret[0] if isinstance(ret, (tuple, list)) else ret
+                q, ids = fut.result()
                 with lock:
                     if sample["ids"] is None:
                         sample["q"] = q
@@ -490,15 +512,7 @@ def run_qps_conc_single(base, ing, queries, k, quant, nprobe, tenant_eq=None, pr
             except Exception as e:
                 with lock:
                     errs.append(str(e))
-
-    t0 = time.perf_counter()
-    ts = [threading.Thread(target=worker, args=(t,)) for t in range(threads)]
-    for t in ts:
-        t.start()
-    for t in ts:
-        t.join()
     wall = time.perf_counter() - t0
-    total = threads * iters
     errors = len(errs)
     ok = total - errors
     qps = (ok / wall) if wall > 0 else None
@@ -549,7 +563,7 @@ def run_group(ing, queries, gt, quant, nprobe, tenant_eq, price_lo, truth_label,
     burst = run_qps_batch(base_G, ing, queries, 100, quant, nprobe, tenant_eq=tenant_eq,
                           price_lo=price_lo, threads=qps_threads_G, repeats=1, batch_size=batch_size_G)
     conc = run_qps_conc_single(base_G, ing, queries, 100, quant, nprobe, tenant_eq=tenant_eq,
-                               price_lo=price_lo, threads=32)
+                               price_lo=price_lo, threads=64)
     burst["qps_conc_single"] = conc.get("qps_conc_single")
     log("VDB_QPS_CONC_SINGLE=%s" % conc.get("qps_conc_single"))
     # also provide serial-implied qps for convenience
@@ -560,6 +574,43 @@ def run_group(ing, queries, gt, quant, nprobe, tenant_eq, price_lo, truth_label,
             "recall10": rec10, "recall100": rec100, "qps_burst": burst, "qps_conc_single": conc,
             "vram_peak_mb": vram_peak,
             "nprobe": nprobe, "truth": truth_label, "source": source, "case_name": case_name}
+
+
+def _vdb_table_rows(results):
+    rows = []
+    for r in results:
+        ser = r.get("serial", {}) or {}
+        qps = r.get("qps_burst", {}) or {}
+        rec10 = r.get("recall10", {}) or {}
+        rec100 = r.get("recall100", {}) or {}
+        vram = r.get("vram_peak_mb", {}) or {}
+        vram_mb = vram.get("vram_mb", vram.get("total_mb"))
+        qcs = r.get("qps_conc_single")
+        if isinstance(qcs, dict):
+            qcs = qcs.get("qps_conc_single")
+        if qcs is None:
+            qcs = qps.get("qps_conc_single")
+        rows.append({
+            "case": r.get("case"), "quant": r.get("quant"),
+            "qps_conc_single": qcs,
+            "qps_batch": qps.get("qps_batch"),
+            "p50": ser.get("p50_ms"), "p99": ser.get("p99_ms"),
+            "R@10": rec10.get("mean"), "R@100": rec100.get("mean"),
+            "load_s": r.get("load_s"), "build_ivf_s": r.get("build_ivf_s"),
+            "VRAM_MB": vram_mb, "cold_borrows": r.get("cold_borrows"),
+            "status": r.get("status")})
+    return rows
+
+
+def print_vdb_table(results, label="VDB_TABLE"):
+    rows = _vdb_table_rows(results)
+    cols = ["case", "quant", "qps_conc_single", "qps_batch", "p50", "p99", "R@10", "R@100", "load_s", "build_ivf_s", "VRAM_MB", "cold_borrows", "status"]
+    log("%s_BEGIN" % label)
+    log("| " + " | ".join(cols) + " |")
+    log("|" + "|".join(["---"] * len(cols)) + "|")
+    for row in rows:
+        log("| " + " | ".join(str(row.get(c, "")) for c in cols) + " |")
+    log("%s_END" % label)
 
 
 def log_vdb_result(r):
@@ -576,6 +627,7 @@ def log_vdb_result(r):
              r.get("single_table")))
     else:
         log("VDB_RESULT case=%s status=%s reason=%s" % (r.get("case"), r.get("status"), str(r.get("error", ""))[:200]))
+    print_vdb_table([r], "VDB_CASE_TABLE")
 
 
 def parse_nprobes(s):
@@ -728,6 +780,7 @@ def main():
                 (quant, SMOKE_ROWS, r.get("load_s"), r.get("build_ivf_s"), r.get("nprobe"),
                  ser.get("p50_ms"), qps.get("qps_batch"), r.get("serial_qps_implied"),
                  rec.get("mean"), r.get("cold_borrows"), r.get("status")))
+            print_vdb_table([r], "VDB_CASE_TABLE")
             log("VDB_SMOKE_%s" % ("OK" if ok else "FAIL"))
     else:
         # VRAM gates for 10M: INT8 needs >=14500MB, FP16 needs >=22000MB; L4 runs all.
@@ -958,6 +1011,11 @@ def main():
     out["results"] = merged
     out_path.write_text(json.dumps(out, indent=1))
     log("VDB_SAVED=%s" % out_path)
+    gpu_tag = (hw.get("gpu_tag") or gpu_tag_from_name(hw.get("name"))) if isinstance(hw, dict) else "unknown"
+    gpu_out = out_path.parent / ("results_matrixdb_%s.json" % gpu_tag)
+    gpu_out.write_text(json.dumps(out, indent=1))
+    log("VDB_SAVED_GPU_TAG=%s" % gpu_out)
+    print_vdb_table(merged, "VDB_TABLE")
     ok = sum(1 for r in results if r.get("status") == "OK")
     log("VDB_SUMMARY ok=%d total=%d mode=%s hw=%s single_table=true" % (ok, len(results), args.mode, hw_label))
     return 0 if ok == len(results) else 1

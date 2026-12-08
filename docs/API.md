@@ -27,28 +27,28 @@ MatrixDB exposes an HTTP/1.1 JSON API from a single binary. Endpoints accept/ret
 
 ## Endpoints
 
-### `POST /load_raw` — load columnar/vector payload into VRAM
+### `POST /tables/{name}/load_raw` — load columnar/vector payload into VRAM
 Request:
 ```json
 {"table":"items","columns":{"id":{"type":"int64","data":[1,2]},"price":{"type":"float32","data":[9.5,12.0]}},"vectors":{"dim":768,"dtype":"fp16","data":[[0.1,0.2],[0.3,0.4]]}}
 ```
 Response: `{"ok":true,"rows_loaded":2,"vector_rows":2,"dim":768}`
 
-### `POST /load_chunk` — stream a chunk for large imports
+### `POST /tables/{name}/load_chunk` — stream a chunk for large imports
 Request:
 ```json
 {"table":"items","chunk_id":2,"eof":false,"columns":{"id":{"type":"int64","data":[1001]}},"vectors":{"dim":768,"dtype":"fp16","data":[[0.01,0.02]]}}
 ```
 Response: `{"ok":true,"chunk_id":2,"rows_loaded":1,"eof":false}`
 
-### `POST /build_ivf` — build IVF-Flat index over resident vectors
+### `POST /tables/{name}/build_ivf` — build IVF-Flat index over resident vectors
 Request:
 ```json
 {"table":"items","nlist":1024,"metric":"l2","dtype":"fp16"}
 ```
 Response: `{"ok":true,"index":"ivf_flat","nlist":1024,"vectors_indexed":1000000,"build_ms":30100}`
 
-### `POST /vector_search` — single top-k search with optional filter
+### `POST /tables/{name}/vector_search` — single top-k search with optional filter
 Request:
 ```json
 {"table":"items","vector":[0.1,0.2,0.3],"top_k":10,"nprobe":32,"filter":{"column":"price","op":"<=","value":20.0}}
@@ -58,7 +58,7 @@ Response:
 {"ok":true,"ids":[42,7,19],"scores":[0.012,0.019,0.031],"top_k":10,"nprobe":32,"tombstones_filtered":0}
 ```
 
-### `POST /search_batch` — batched vector search
+### `POST /tables/{name}/search_batch` — batched vector search
 Request:
 ```json
 {"table":"items","vectors":[[0.1,0.2],[0.3,0.4]],"top_k":10,"nprobe":32,"filter":null}
@@ -68,7 +68,7 @@ Response:
 {"ok":true,"batch":[{"ids":[1,9],"scores":[0.01,0.02]},{"ids":[3,8],"scores":[0.03,0.04]}],"count":2}
 ```
 
-### `POST /aggregate` — GPU aggregate with optional filter/grouping
+### `POST /tables/{name}/aggregate` — GPU aggregate with optional filter/grouping
 Request:
 ```json
 {"table":"items","op":"sum","column":"price","filter":{"column":"price","op":">","value":0.0},"group_by":"category_id"}
@@ -78,7 +78,21 @@ Response:
 {"ok":true,"op":"sum","groups":[{"key":1,"value":15230.5},{"key":2,"value":9810.0}],"rows_scanned":1000000}
 ```
 
-### `POST /compact` — fold delta/tombstones into base segments
+### `POST /tables/{name}/insert` — insert rows/vectors into the delta store
+Request:
+```json
+{"table":"items","rows":[{"id":1000001,"price":19.0}],"vectors":{"dim":768,"dtype":"fp16","data":[[0.1,0.2]]}}
+```
+Response: `{"ok":true,"inserted":1,"delta_rows":3401}`
+
+### `POST /tables/{name}/delete` — tombstone rows by id
+Request:
+```json
+{"table":"items","ids":[42,7]}
+```
+Response: `{"ok":true,"deleted":2,"tombstones":1202}`
+
+### `POST /tables/{name}/compact` — fold delta/tombstones into base segments
 Request: `{"table":"items","rebuild_index":true}`
 Response: `{"ok":true,"tombstones_purged":1200,"delta_rows_merged":3400,"compacted_ms":85}`
 

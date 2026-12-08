@@ -50,9 +50,9 @@ Common settings: `cold_borrows=0` (no host migrate on the query path), single GP
 
 | Comparison | MatrixDB | Baseline | Outcome |
 |---|---:|---:|---|
-| 1M ingest (P2200) | — | Qdrant (local) | 37x faster ingest |
+| 1M ingest (P2200) | — | Qdrant Rust Docker Server (qdrant/qdrant:latest HTTP) | 37x faster ingest |
 | 1M filtered Top-10 (P2200) | recall 1.000 | Qdrant recall 0.900 | 5x faster, higher recall |
-| 10M SIFT filtered search (L4) | 6.2 ms | DuckDB 207 ms | 42.8x faster |
+| 10M SIFT filtered search (L4) | 4.79 ms | DuckDB 207 ms | 42.8x faster |
 | Delta insert (P2200) | 189–779 ms | rebuild baseline | sub-second O(1) delta path |
 
 ## Reproduce
@@ -63,8 +63,14 @@ Commands assume a built binary (`make cuda`) and a matching Python environment.
 # VectorDBBench (Cohere 768D, L4) — smoke / full modes
 python3 bench_m18_vdbbench_l4.py --mode smoke
 
-# HTAP parity + latency
-python3 bench_vs_duckdb.py
+# HTAP parity + latency (Python)
+python3 benchmarks/bench_vs_duckdb.py
+
+# HTAP parity (CUDA harness)
+# build/run: benchmarks/bench_htap_duckdb.cu
+
+# Full Colab benchmark suite
+bash scripts/colab_benchmark_suite.sh
 
 # Hybrid vector + live metadata
 python3 bench_vector_htap.py
@@ -85,7 +91,8 @@ Notes:
 | Table | Command | What to check |
 |---|---|---|
 | Vector search | `python3 bench_m18_vdbbench_l4.py --mode smoke` | QPS/p50/recall fields in the run JSON; confirm `cold_borrows=0` |
-| HTAP analytics | `python3 bench_vs_duckdb.py` | median latency, speedup, and exact parity lines |
+| HTAP analytics | `python3 benchmarks/bench_vs_duckdb.py` / `benchmarks/bench_htap_duckdb.cu` | median latency, speedup, and exact parity lines |
+| Full Colab suite | `bash scripts/colab_benchmark_suite.sh` | end-to-end GPU suite on Colab hardware |
 | Hybrid vector + live metadata | `python3 bench_vector_htap.py` | ingest/search timing, recall, and delta-path timing |
 | Server smoke | `MATRIXDBD_BIN=build/matrixdbd ./build/matrixdbd ...` + `verify_*.py` | health/ready/metrics endpoints and end-to-end checks |
 
@@ -94,10 +101,34 @@ Notes:
 - **Rounded / derived:** table values are rounded for readability (e.g., ms and QPS). Raw per-run numbers, load/build times, and VRAM are in the ledger.
 - **Single-table:** all reported runs are single-table, single-GPU. No distributed or multi-table join workload is claimed.
 - **INT8 recall:** INT8 10M R@100 = 0.945 (below a 0.95 target) is disclosed, not hidden. FP16 1M R@100 = 0.959. Filtered exhaustive (`nprobe=0`) cases score quantized vectors (recall < 1.0).
-- **Host-dependent baselines:** DuckDB 2.x in-memory (12 threads, same machine class) and Qdrant local-mode (in-process) are host- and config-dependent. Speedups are directional, not portable constants.
+- **Host-dependent baselines:** DuckDB 2.x in-memory (12 threads, same machine class) and Qdrant Rust Docker Server (qdrant/qdrant:latest HTTP) are host- and config-dependent. Speedups are directional, not portable constants.
 - **Delta context (N=20000):** the 189–779 ms delta-insert timing is the resident O(1) delta path measured at N=20000 (no full rebuild). It is not a steady-state insert throughput claim.
 - **Batched serving:** QPS is reported at batch size B=128 (`cold_borrows=0`), not single-query latency.
 - **Single-run snapshots:** numbers are verified snapshots, not a statistical benchmark suite across many hosts.
+
+## T4 (15 GB)
+
+Apples-to-apples (same dataset, metric, nprobe/top-k, and baseline config as above).
+
+| Workload | MatrixDB | Baseline | Speedup | Notes |
+|---|---:|---:|---:|---|
+| TBD | TBD | TBD | TBD | TBD — fill from verified Colab runs |
+
+## L4 (24 GB)
+
+Apples-to-apples (same dataset, metric, nprobe/top-k, and baseline config as above).
+
+| Workload | MatrixDB | Baseline | Speedup | Notes |
+|---|---:|---:|---:|---|
+| TBD | TBD | TBD | TBD | TBD — fill from verified Colab runs |
+
+## A100 (40/80 GB)
+
+Apples-to-apples (same dataset, metric, nprobe/top-k, and baseline config as above).
+
+| Workload | MatrixDB | Baseline | Speedup | Notes |
+|---|---:|---:|---:|---|
+| TBD | TBD | TBD | TBD | TBD — fill from verified Colab runs |
 
 ## Raw ledger
 
