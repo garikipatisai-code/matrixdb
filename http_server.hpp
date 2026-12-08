@@ -7,6 +7,9 @@
 #include "tiered_column.hpp"   // M12 T1b: TieredColumn / VectorColumn / DictStringColumn (load_raw targets)
 #include "wal.hpp"             // M12 T1b: per-table WAL (GROUP_COMMIT)
 #include "src/http_json.hpp"
+#include "src/http_tls.hpp"
+#include "src/http_rbac.hpp"
+#include "src/http_metrics.hpp"
 #if defined(MATRIX_USE_CUDA)
 #include "compactor.hpp"       // M12 T1b: on-demand Compactor (nvcc-only; wal=nullptr, never started here)
 #endif
@@ -21,6 +24,7 @@
 #include <cerrno>              // M15: errno/EEXIST
 #include <thread>
 #include <mutex>
+#include <shared_mutex>
 #include <atomic>
 #include <memory>
 #include <unordered_map>
@@ -57,7 +61,7 @@ struct M12Table {
         std::unique_ptr<Compactor> comp;          // created, NOT started (on-demand compact_once)
 #endif
     };
-    std::mutex mu;
+    std::shared_mutex mu;  // M23 T4: shared reads / exclusive writes
     uint64_t rows = 0;
     std::unordered_map<std::string, std::unique_ptr<TieredColumn>> meta;
     std::unordered_map<std::string, uint8_t> meta_dtype; // 0=u32,1=dict,2=i64,3=f64
@@ -112,7 +116,7 @@ public:
     cublasHandle_t cublas_h_ = nullptr;
     GpuScratchPool pool_;
     std::mutex cublas_mu_;
-    std::mutex pool_mu_;
+    std::mutex pool_mu_;  // M23 T4 PERF debt: GPU pool/cublas stay serialized under mutex; 4-slot stream pool is disclosed debt (no shared_mutex conversion)
 #endif
 
     // M12 T1b: directory the per-table WALs live in (empty -> no WAL, compactor still on-demand).
@@ -125,6 +129,20 @@ public:
     // M15F: optional "--api-key Bearer" auth. Empty -> loopback-open (no auth).
     std::string api_key_;
     void set_api_key(std::string k) { api_key_ = std::move(k); }
+
+    // M23: TLS / RBAC / JSON logging / metrics (hooks only; no behavior change yet).
+    std::string tls_cert_;
+    std::string tls_key_;
+    TlsContext tls_; // M23 TLS (global scope per http_tls.hpp)
+    mdb::Rbac rbac_;
+    bool log_json_ = false;
+    matrixdb::HttpMetrics metrics_;
+    void set_tls_cert(std::string p) { tls_cert_ = std::move(p); }
+    void set_tls_key(std::string p)  { tls_key_ = std::move(p); }
+    bool set_rbac_file(const std::string& path) { std::string err; return rbac_.load(path, err); }
+    void set_log_json(bool v) { log_json_ = v; }
+    matrixdb::HttpMetrics& metrics() { return metrics_; }
+    const matrixdb::HttpMetrics& metrics() const { return metrics_; }
 
     bool start(uint16_t port) {
         // M15 Step-2: rehydrate persisted tables from --data-dir before serving.
@@ -139,6 +157,12 @@ public:
         a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);     // loopback bind only (127.0.0.1)
         if (::bind(fd, (sockaddr*)&a, sizeof(a)) < 0) { ::close(fd); return false; }
         if (::listen(fd, 128) < 0)                    { ::close(fd); return false; }
+        // M23 TLS: init context when cert+key configured (fail => no serve).
+        if (!tls_cert_.empty() || !tls_key_.empty()) {
+            if (tls_cert_.empty() || tls_key_.empty()) { ::close(fd); return false; }
+            std::string terr;
+            if (!tls_.init(tls_cert_, tls_key_, terr)) { ::close(fd); return false; }
+        }
         listen_fd_ = fd;
         running_.store(true, std::memory_order_release);
         accept_thread_ = std::thread([this] { accept_loop(); });
@@ -156,7 +180,7 @@ public:
         if (!data_dir_.empty()) {
             std::lock_guard<std::mutex> lk(tables_mu_);
             for (auto& kv : tables_) {
-                std::lock_guard<std::mutex> tlk(kv.second->mu);
+                std::unique_lock<std::shared_mutex> tlk(kv.second->mu);  // M23 T4: write (persist)
                 persist_table_locked(*kv.second, kv.first);
             }
         }
@@ -180,26 +204,35 @@ private:
             const int cfd = ::accept(listen_fd_, (sockaddr*)&cli, &cl);
             if (cfd < 0) { if (!running_.load(std::memory_order_acquire)) break; continue; }
             if (conn_count_.load(std::memory_order_acquire) >= 64) { ::close(cfd); continue; }  // max 64 concurrent
+            ConnIo io; io.fd = cfd; io.ssl = nullptr;
+#if defined(MATRIX_USE_TLS)
+            if (tls_.ctx) {
+                io.ssl = SSL_new(tls_.ctx);
+                if (!io.ssl) { ::close(cfd); continue; }
+                SSL_set_fd((SSL*)io.ssl, cfd);
+                if (SSL_accept((SSL*)io.ssl) != 1) { io.shutdown_close(); continue; }
+            }
+#endif
             conn_count_.fetch_add(1, std::memory_order_acq_rel);
             active_workers_.fetch_add(1, std::memory_order_acq_rel);
             // B8: detached worker; decrements the atomic counter on exit (no joinable vector).
-            std::thread([this, cfd] { handle_conn(cfd); --active_workers_; }).detach();
+            std::thread([this, io]() mutable { handle_conn(io); --active_workers_; }).detach();
         }
     }
 
-    void handle_conn(int fd) {
+    void handle_conn(ConnIo io) {
         timeval tv{ 30, 0 };                                            // 30s recv/send timeouts (idle keep-alive too)
-        ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-        ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+        ::setsockopt(io.fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        ::setsockopt(io.fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
         int one = 1;
-        ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+        ::setsockopt(io.fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
 
         std::string buf;            // carry-over buffer across keep-alive iterations
         int served = 0;
         const int kMaxKeepAlive = 100;
         while (served < kMaxKeepAlive) {
             Req req;
-            const int rc = http_read_request(fd, req, buf);
+            const int rc = http_read_request(io, req, buf);
             if (rc == -1) break;    // idle timeout / clean close, no bytes read
             std::string resp;
             bool keep_alive = false;
@@ -208,9 +241,22 @@ private:
             } else {
                 int status = 200;
                 std::string body;
-                // M15F: Bearer auth gate (constant-time). /health is exempt (unauthenticated probes).
+                const auto t0 = std::chrono::steady_clock::now();
+                // M23: RBAC gate. /health+/ready exempt. MODE_SPLIT: api_key_ (no rbac) keeps legacy Bearer check.
+                std::string route_table;
+                if (req.path.rfind("/tables/", 0) == 0) {
+                    const size_t slash = req.path.find('/', 8);
+                    route_table = req.path.substr(8, slash == std::string::npos ? std::string::npos : slash - 8);
+                }
+                mdb::Role role_out = mdb::Role::Reader;
                 bool authorized = true;
-                if (!api_key_.empty() && req.path != "/health") {
+                bool forbidden = false;
+                if (rbac_.enabled) {
+                    const mdb::Auth ar = rbac_.authorize(req.method, req.path, route_table, req.authorization, role_out);
+                    if (ar == mdb::Auth::UNAUTHORIZED) { authorized = false; }
+                    else if (ar == mdb::Auth::FORBIDDEN) { authorized = false; forbidden = true; }
+                } else if (!api_key_.empty() && req.path != "/health" && req.path != "/ready") {
+                    // MODE_SPLIT: legacy single admin key (tables *) via constant-time Bearer check.
                     const std::string expected = "Bearer " + api_key_;
                     const std::string& provided = req.authorization;
                     const size_t n = std::max(expected.size(), provided.size());
@@ -221,10 +267,13 @@ private:
                         d |= (unsigned char)(a ^ b);
                     }
                     if (d != 0) authorized = false;
+                    else role_out = mdb::Role::Admin;
+                } else {
+                    role_out = mdb::Role::Admin; // loopback-open / exempt
                 }
                 if (!authorized) {
-                    status = 401;
-                    body = http_error_json("unauthorized");
+                    status = forbidden ? 403 : 401;
+                    body = forbidden ? std::string("{\"error\":\"forbidden\"}") : http_error_json("unauthorized");
                     keep_alive = false;
                 } else {
                     try {
@@ -236,20 +285,41 @@ private:
                     // Honor client keep-alive only when buffer exactly consumed (reject pipelining).
                     keep_alive = req.keep_alive && buf.empty();
                 }
-                resp = http_response(status, body, keep_alive);
+                const auto t1 = std::chrono::steady_clock::now();
+                const long long latency_ms = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
+                metrics_.on_req(status >= 400);
+                if (status == 200 && (req.path.find("/vector_search") != std::string::npos || req.path.find("/search_batch") != std::string::npos)) {
+                    metrics_.on_search(static_cast<uint64_t>(latency_ms < 0 ? 0 : latency_ms));
+                }
+                if (log_json_) {
+                    const long long ts_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::system_clock::now().time_since_epoch()).count();
+                    const char* role_s = (role_out == mdb::Role::Admin) ? "admin" : (role_out == mdb::Role::Writer ? "writer" : "reader");
+                    std::fprintf(stderr, "{\"ts_ms\":%lld,\"method\":\"%s\",\"path\":\"%s\",\"status\":%d,\"latency_ms\":%lld,\"role\":\"%s\",\"table\":\"%s\"}\n",
+                                 ts_ms, req.method.c_str(), req.path.c_str(), status, latency_ms, role_s, route_table.c_str());
+                }
+                if (req.path == "/metrics" && status == 200) {
+                    char hdr[256];
+                    std::snprintf(hdr, sizeof(hdr),
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: %zu\r\nConnection: %s\r\n\r\n",
+                        body.size(), keep_alive ? "keep-alive" : "close");
+                    resp = std::string(hdr) + body;
+                } else if (status == 403) {
+                    char hdr[256];
+                    std::snprintf(hdr, sizeof(hdr),
+                        "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: %zu\r\nConnection: %s\r\n\r\n",
+                        body.size(), keep_alive ? "keep-alive" : "close");
+                    resp = std::string(hdr) + body;
+                } else {
+                    resp = http_response(status, body, keep_alive);
+                }
             }
-            size_t off = 0;
-            bool send_ok = true;
-            while (off < resp.size()) {
-                const int n = (int)::send(fd, resp.data() + off, resp.size() - off, MSG_NOSIGNAL);
-                if (n <= 0) { send_ok = false; break; }
-                off += (size_t)n;
-            }
+            const bool send_ok = io.write_all(resp.data(), resp.size());
             ++served;
             if (!send_ok || rc != 0 || !keep_alive) break;
             // keep-alive: loop to read next request (buf is empty here)
         }
-        ::close(fd);
+        io.shutdown_close();
         conn_count_.fetch_sub(1, std::memory_order_acq_rel);
     }
 
@@ -258,6 +328,36 @@ private:
             if (req.method != "GET") { status = 405; return http_error_json("method not allowed"); }
             status = 200;
             return health_json();
+        }
+        if (req.path == "/ready") {
+            if (req.method != "GET") { status = 405; return http_error_json("method not allowed"); }
+            status = 200;
+            std::size_t nt = 0;
+            { std::lock_guard<std::mutex> lk(tables_mu_); nt = tables_.size(); }
+            std::string o = std::string("{\"ready\":true,\"tables\":") + std::to_string(nt) + ",\"cuda\":";
+#if defined(MATRIX_USE_CUDA)
+            o += "true";
+#else
+            o += "false";
+#endif
+            o += "}";
+            return o;
+        }
+        if (req.path == "/metrics") {
+            if (req.method != "GET") { status = 405; return http_error_json("method not allowed"); }
+            status = 200;
+            uint64_t vram_used = 0, vram_total = 0;
+#if defined(MATRIX_USE_CUDA)
+            {
+                size_t free_b = 0, total_b = 0;
+                if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+                    vram_total = static_cast<uint64_t>(total_b);
+                    vram_used = static_cast<uint64_t>(total_b - free_b);
+                }
+            }
+#endif
+            metrics_.tables_loaded.store(static_cast<uint64_t>(([&](){ std::lock_guard<std::mutex> lk(tables_mu_); return tables_.size(); })()), std::memory_order_relaxed);
+            return metrics_.render(vram_used, vram_total);
         }
         // F2: validate {name} for ANY /tables/{name}/... route before dispatch (WAL path traversal).
         if (req.path.find('\0') != std::string::npos) { status = 400; return http_error_json("invalid table name"); }
@@ -355,7 +455,7 @@ private:
                 std::shared_ptr<M12Table> t = kv.second;
                 uint64_t rows = 0, dsum = 0;
                 {
-                    std::lock_guard<std::mutex> tlk(t->mu);
+                    std::shared_lock<std::shared_mutex> tlk(t->mu);  // M23 T4: read-only (rows/delta)
                     rows = t->rows;
                     for (auto& m : t->meta) dsum += m.second->delta_count();
                 }
@@ -475,7 +575,7 @@ private:
             if (it == tables_.end()) table = tables_[name] = std::make_shared<M12Table>();
             else                    table = it->second;
         }
-        std::lock_guard<std::mutex> tlk(table->mu);
+        std::unique_lock<std::shared_mutex> tlk(table->mu);  // M23 T4: default exclusive (see site note)
 #if !defined(MATRIX_USE_CUDA)
         (void)body;
         return fail(501, "cuda required");
@@ -962,7 +1062,7 @@ if (true) { if (mw->comp && colp->size_bytes()/rows==4) mw->comp->compact_once((
             if (it == tables_.end()) return fail(404, "table not found");
             table = it->second;
         }
-        std::lock_guard<std::mutex> tlk(table->mu);
+        std::unique_lock<std::shared_mutex> tlk(table->mu);  // M23 T4: conservative exclusive
         std::string err;
         std::string r = compact_table_locked(table, name, err);
         if (r != "ok") return fail(400, err.empty() ? r.c_str() : err.c_str());
@@ -992,7 +1092,7 @@ if (true) { if (mw->comp && colp->size_bytes()/rows==4) mw->comp->compact_once((
             if (it == tables_.end()) return fail(404, "table not found");
             table = it->second;
         }
-        std::lock_guard<std::mutex> tlk(table->mu);
+        std::unique_lock<std::shared_mutex> tlk(table->mu);  // M23 T4: conservative exclusive
         auto vit = table->vecs.find("v");
         if (vit == table->vecs.end() || !vit->second) return fail(400, "missing vec v");
         if (pq_m > 0) {
@@ -1236,7 +1336,7 @@ if (true) { if (mw->comp && colp->size_bytes()/rows==4) mw->comp->compact_once((
             if (it == tables_.end()) table = tables_[name] = std::make_shared<M12Table>();
             else                    table = it->second;
         }
-        std::lock_guard<std::mutex> tlk(table->mu);
+        std::unique_lock<std::shared_mutex> tlk(table->mu);  // M23 T4: conservative exclusive
         const unsigned char* raw = reinterpret_cast<const unsigned char*>(body.data()) + raw_off;
         uint64_t total = 0;
 
@@ -1706,7 +1806,7 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
             if (it == tables_.end()) return fail(404, "no such table");
             table = it->second;
         }
-        std::lock_guard<std::mutex> tlk(table->mu);
+        std::unique_lock<std::shared_mutex> tlk(table->mu);  // M23 T4: conservative exclusive
 #if defined(MATRIX_USE_CUDA)
         // D4: fold dirty u32 meta columns on-device before the scan (zero HOST borrow).
         for (auto& kv : table->meta_wal) {
@@ -3522,7 +3622,7 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
                 if (_itq != tables_.end()) _tq = _itq->second;
             }
             if (_tq) {
-                std::lock_guard<std::mutex> _tlq(_tq->mu);
+                std::shared_lock<std::shared_mutex> _tlq(_tq->mu);  // M23 T4: read-only (dtype)
                 auto _vitq = _tq->vecs.find(vecname0);
                 if (_vitq != _tq->vecs.end()) {
                     switch (_vitq->second->dtype()) {
@@ -3599,7 +3699,7 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
                         }
                         table = it->second;
                     }
-                    std::lock_guard<std::mutex> tlk(table->mu);
+                    std::unique_lock<std::shared_mutex> tlk(table->mu);  // M23 T4: conservative exclusive
                     // D4: fold dirty u32 meta columns on-device before the scan.
                     for (auto& kv : table->meta_wal) {
                         auto& mw = *kv.second;
@@ -4015,7 +4115,7 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
             if (it == tables_.end()) return fail(404, "no such table");
             table = it->second;
         }
-        std::lock_guard<std::mutex> tlk(table->mu);
+        std::unique_lock<std::shared_mutex> tlk(table->mu);  // M23 T4: conservative exclusive
 #if defined(MATRIX_USE_CUDA)
         // D4: fold dirty u32 meta columns on-device before the scan (zero HOST borrow).
         for (auto& kv : table->meta_wal) {
@@ -4419,7 +4519,7 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
             if (it == tables_.end()) return fail(404, "no such table");
             table = it->second;
         }
-        std::lock_guard<std::mutex> tlk(table->mu);
+        std::unique_lock<std::shared_mutex> tlk(table->mu);  // M23 T4: conservative exclusive
 #if defined(MATRIX_USE_CUDA)
         // D4: fold dirty u32 meta columns on-device before the scan (zero HOST borrow).
         for (auto& kv : table->meta_wal) {
@@ -4832,7 +4932,7 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
             if (it == tables_.end()) return fail(404, "no such table");
             table = it->second;
         }
-        std::lock_guard<std::mutex> tlk(table->mu);
+        std::unique_lock<std::shared_mutex> tlk(table->mu);  // M23 T4: conservative exclusive
         const JVal* rowv = jget(root, "row");
         const double rowd = jnum(rowv);
         if (!rowv || rowv->t != JVal::NUM || !std::isfinite(rowd) || rowd < 0.0 ||
@@ -4874,7 +4974,7 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
             if (it == tables_.end()) return fail(404, "no such table");
             table = it->second;
         }
-        std::lock_guard<std::mutex> tlk(table->mu);
+        std::unique_lock<std::shared_mutex> tlk(table->mu);  // M23 T4: conservative exclusive
 #if !defined(MATRIX_USE_CUDA)
         return fail(501, "cuda required");
 #endif
@@ -5033,7 +5133,7 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
             if (it == tables_.end()) return fail(404, "no such table");
             table = it->second;
         }
-        std::lock_guard<std::mutex> tlk(table->mu);
+        std::unique_lock<std::shared_mutex> tlk(table->mu);  // M23 T4: conservative exclusive
         // resolve column -> meta_wal entry (u32 meta or dict)
         const std::string colname = jstr(jget(root, "col"));
         auto mwit = table->meta_wal.find(colname);
@@ -5111,7 +5211,7 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
             if (it == tables_.end()) return fail(404, "no such table");
             table = it->second;
         }
-        std::lock_guard<std::mutex> tlk(table->mu);
+        std::unique_lock<std::shared_mutex> tlk(table->mu);  // M23 T4: conservative exclusive
 
         struct Resolved { M12Table::MetaWal* mw; TieredColumn* col; uint64_t row; uint64_t val; uint64_t lsn; };
         std::vector<Resolved> plan;
@@ -5596,7 +5696,9 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
             tables_[name] = std::move(t);
         }
         ::closedir(d);
-    }
+    
+        metrics_.tables_loaded.store(static_cast<uint64_t>(([&](){ std::lock_guard<std::mutex> lk(tables_mu_); return tables_.size(); })()), std::memory_order_relaxed);
+}
 
     // M18.5: stream one vector column to an open fd as raw FP32 (rows*dim floats),
     // preserving on-disk format so reload is unchanged. No migrate_to: DEVICE stays on DEVICE.
@@ -5924,7 +6026,7 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
             if (it == tables_.end()) return;
             table = it->second;
         }
-        std::lock_guard<std::mutex> tlk(table->mu);
+        std::unique_lock<std::shared_mutex> tlk(table->mu);  // M23 T4: conservative exclusive
         persist_table_locked(*table, name);
     }
 

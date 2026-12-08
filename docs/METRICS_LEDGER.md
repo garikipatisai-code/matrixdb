@@ -526,3 +526,18 @@ M21 0 N5000 B32/64 FP16/INT8 mult 11-18x batch ~10874-14778 vs serial ~772-839, 
 - Debt: COUNT(*) LEFT = inner count? (verify); i64 fail-closed w/ live delta.
 - Debt: PQ/merge ADC debts carried.
 - Critics: PASS-with-debt x2.
+
+## M23-ProdHardening
+- TLS: 1.2 min fail-loud (both TLS/plain builds)
+- RBAC: 3 roles (admin/writer/reader) + table ACL 200/401/403; writer upsert fix
+- Audit: log-json secret-free (no bearer/token leakage)
+- Ready/Metrics: /ready + /metrics 9 names; cold_borrows 0
+- Concurrency: 16-thread stress parity; shared_mutex conservative (unique on write paths)
+- PERF debt: pool/cublas serialized under shared_mutex
+- Builds: BUILD_TLS/PLAIN 0; NO_SPILL
+- Debts: WGuard copyable; delta index guard; c_api OOM checks; solo error envelope shape
+- Debts: limit Inf UB; filter_groups shape strictness; PQ not re-run post-strip (auth-only)
+- Verify: tests/verify_m23_prod_hardening.py (TLS/RBAC/METRICS/CONC) = 0
+- Regressions: all 0
+- Critics: code PASS-with-debt; sec PASS
+- Evidence: P2200 verified; prior 38c83cc baseline

@@ -15,6 +15,8 @@
 #include <utility>
 #include <vector>
 
+#include "http_tls.hpp"  // ConnIo/TlsContext (M23 TLS wiring; stubs when !MATRIX_USE_TLS)
+
 // ============================== Minimal JSON ==============================
 
 struct JVal {
@@ -317,6 +319,112 @@ inline int http_read_request(int fd, Req& req, std::string& buf) {
             const int n = (int)::recv(fd, tmp, sizeof(tmp), 0);
             if (n <= 0) return 400;
             body.append(tmp, (size_t)n);
+        }
+        req.body = body.substr(0, (size_t)content_length);
+        // leave any pipelined bytes beyond the body in buf for caller to detect/reject
+        buf = body.substr((size_t)content_length);
+    } else {
+        // no body: any bytes after header are pipelined (reject by leaving in buf)
+        req.body.clear();
+        buf = std::move(rest);
+    }
+    return 0;
+}
+
+// M23 TLS: ConnIo overload (mirrors fd version; only read transport differs).
+inline int http_read_request(ConnIo& io, Req& req, std::string& buf) {
+    const size_t kHeaderCap = 32u * 1024u;
+    const size_t kLineCap   = 8u * 1024u;
+    const long long kJsonCap = 1024LL * 1024LL;                 // 1 MiB JSON body cap
+    const long long kRawCap  = 1024LL * 1024LL * 1024LL;        // 1 GiB raw cap (M12 T1b load_raw)
+
+    char tmp[4096];
+    size_t hdr_end = std::string::npos;
+    while (true) {
+        if (buf.size() > kHeaderCap) return 431;
+        hdr_end = buf.find("\r\n\r\n");
+        if (hdr_end != std::string::npos) break;
+        int got = 0;
+        if (!io.read_some(tmp, (int)sizeof(tmp), got)) return buf.empty() ? -1 : 400;   // -1 = idle close/timeout, no bytes read
+        buf.append(tmp, (size_t)got);
+        if (buf.size() > kHeaderCap) return 431;
+    }
+    const std::string head = buf.substr(0, hdr_end);
+    std::string rest       = buf.substr(hdr_end + 4);
+
+    // split head into CRLF-separated lines
+    std::vector<std::string> lines;
+    size_t s2 = 0;
+    while (s2 < head.size()) {
+        const size_t e = head.find("\r\n", s2);
+        if (e == std::string::npos) { lines.push_back(head.substr(s2)); break; }
+        lines.push_back(head.substr(s2, e - s2));
+        s2 = e + 2;
+    }
+    if (lines.empty()) return 400;
+
+    // request line
+    const std::string& rl = lines[0];
+    if (rl.size() > kLineCap) return 400;
+    const size_t sp1 = rl.find(' ');
+    if (sp1 == std::string::npos) return 400;
+    const size_t sp2 = rl.find(' ', sp1 + 1);
+    if (sp2 == std::string::npos) return 400;
+    req.method = rl.substr(0, sp1);
+    req.path   = rl.substr(sp1 + 1, sp2 - sp1 - 1);
+    req.version = rl.substr(sp2 + 1);
+    if (req.version != "HTTP/1.1" && req.version != "HTTP/1.0") return 400;
+
+    // headers
+    if (lines.size() - 1 > 64) return 400;
+    bool te = false, ce = false, expect = false;
+    long long content_length = -1;
+    std::string conn_hdr;
+    for (size_t i = 1; i < lines.size(); ++i) {
+        const std::string& h = lines[i];
+        const size_t c = h.find(':');
+        if (c == std::string::npos) return 400;
+        std::string name = h.substr(0, c);
+        std::string val  = h.substr(c + 1);
+        const size_t vs = val.find_first_not_of(" \t");
+        val = (vs == std::string::npos) ? std::string() : val.substr(vs);
+        // trim trailing OWS
+        while (!val.empty() && (val.back() == ' ' || val.back() == '\t')) val.pop_back();
+        for (char& ch : name) ch = (char)std::tolower((unsigned char)ch);
+        if      (name == "transfer-encoding") te = true;
+        else if (name == "content-encoding")  ce = true;
+        else if (name == "expect")            expect = true;
+        else if (name == "content-length")    content_length = std::atoll(val.c_str());
+        else if (name == "connection")        conn_hdr = val;
+        else if (name == "authorization")     req.authorization = val;
+    }
+    if (te || ce) return 400;
+    if (expect)   return 417;
+
+    // keep-alive: HTTP/1.1 defaults on unless Connection: close; HTTP/1.0 defaults off unless keep-alive.
+    std::string conn_l = conn_hdr;
+    for (char& ch : conn_l) ch = (char)std::tolower((unsigned char)ch);
+    if (req.version == "HTTP/1.1") req.keep_alive = (conn_l != "close");
+    else                           req.keep_alive = (conn_l == "keep-alive");
+
+    // body (POST/PUT require Content-Length; capped). The load_raw route carries a
+    // 1 GiB raw envelope, so its cap is raw+json; search_batch carries B<=128 queries
+    // (worst case ~1.6MB) so 4MiB+json overhead; every other route stays at 1 MiB JSON.
+    if (req.method == "POST" || req.method == "PUT") {
+        if (content_length < 0) return 400;
+        const bool load_raw = ends_with(req.path, "/load_raw");
+        const bool load_chunk = ends_with(req.path, "/load_chunk");
+        const bool search_batch = ends_with(req.path, "/search_batch");
+        const long long cap = load_raw ? (kRawCap + kJsonCap + 8)
+                            : load_chunk ? (kRawCap + kJsonCap + 8)
+                            : search_batch ? (4LL * 1024LL * 1024LL + kJsonCap + 8)
+                            : kJsonCap;
+        if (content_length > cap) return 413;
+        std::string body = rest;
+        while ((long long)body.size() < content_length) {
+            int got = 0;
+            if (!io.read_some(tmp, (int)sizeof(tmp), got)) return 400;
+            body.append(tmp, (size_t)got);
         }
         req.body = body.substr(0, (size_t)content_length);
         // leave any pipelined bytes beyond the body in buf for caller to detect/reject
