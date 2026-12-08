@@ -407,7 +407,7 @@ inline bool matrix_pred_match(uint32_t v, MatrixCmp cmp, uint32_t a, uint32_t b)
 struct VectorTopKHit { uint32_t row_id = 0; float score = 0.0f; };
 
 // M10: multi-AND filter (col=index into row_vals[M]; EQ:lo==value, LE:val<=hi, BETWEEN:lo<=val<=hi)
-struct M10Filter { enum Kind : uint8_t { EQ=0, LE=1, BETWEEN=2 }; Kind kind; uint32_t col; uint32_t lo; uint32_t hi; };
+struct M10Filter { enum Kind : uint8_t { EQ=0, LE=1, BETWEEN=2, NEQ=3, LT=4, LTE=5, GT=6, GTE=7, IN=8 }; Kind kind; uint8_t group_id; uint8_t dtype; uint8_t _pad; uint32_t col; uint64_t lo; uint64_t hi; uint64_t in_vals[16]; int in_count; };
 // Predicate-aware filtered scalar reduce — the general sibling of matrix_cpu_reduce. Same empty-set
 // sentinels (COUNT/SUM 0, MIN UINT64_MAX, MAX 0; see the MAX caveat in the design). matrix_cpu_reduce
 // (the GT fast path) is intentionally left untouched so the id-0 oracle scan is byte-identical.

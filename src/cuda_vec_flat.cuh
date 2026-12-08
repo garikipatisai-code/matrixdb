@@ -11,7 +11,77 @@ __device__ __forceinline__ bool matrix_vec_hit_better_dev(float sa, uint32_t ia,
 // Per-thread keeps local top-K (K<=32). Block merges into shared top-K, then pushes to global candidates via atomics.
 // Deadlock-free merge: staged publish to shared tmp + single-thread (threadIdx.x==0) merge, no spinlock.
 // Bounded global writes: atomicAdd(out_n) gated by cand_cap.
-__device__ inline bool m10_eval_and(const uint32_t* row_vals, const M10Filter* fs, int M){ if (M > 4) return false; for(int i=0;i<M;++i){ if (fs[i].col >= 4u) return false; uint32_t v=row_vals[fs[i].col]; if(fs[i].kind==M10Filter::EQ){ if(v!=fs[i].lo) return false; } else if(fs[i].kind==M10Filter::LE){ if(v>fs[i].hi) return false; } else { if(v<fs[i].lo||v>fs[i].hi) return false; } } return true; }
+__device__ inline bool m10_eval_dnf(const uint64_t* row_vals, const M10Filter* fs, int M) {
+    if (M > 16) return false;
+    bool gpass[8]; bool gseen[8];
+    for (int g = 0; g < 8; ++g) { gpass[g] = true; gseen[g] = false; }
+    if (M <= 0) return true;
+    for (int i = 0; i < M; ++i) {
+        if (fs[i].col >= 64u) return false;
+        int g = (int)fs[i].group_id;
+        if (g < 0 || g >= 8) return false;
+        uint64_t v = (uint64_t)row_vals[fs[i].col];
+        uint64_t lo = fs[i].lo;
+        uint64_t hi = fs[i].hi;
+        uint8_t dtype = fs[i].dtype;
+        bool ok = false;
+        if (dtype == 2) {
+            switch (fs[i].kind) {
+                case M10Filter::EQ: ok = ((int64_t)v == (int64_t)lo); break;
+                case M10Filter::NEQ: ok = ((int64_t)v != (int64_t)lo); break;
+                case M10Filter::LT: ok = ((int64_t)v < (int64_t)hi); break;
+                case M10Filter::LTE: ok = ((int64_t)v <= (int64_t)hi); break;
+                case M10Filter::GT: ok = ((int64_t)v > (int64_t)lo); break;
+                case M10Filter::GTE: ok = ((int64_t)v >= (int64_t)lo); break;
+                case M10Filter::LE: ok = ((int64_t)v <= (int64_t)hi); break;
+                case M10Filter::BETWEEN: ok = ((int64_t)v >= (int64_t)lo && (int64_t)v <= (int64_t)hi); break;
+                case M10Filter::IN: {
+                    for (int j = 0; j < fs[i].in_count && j < 16; ++j) if ((int64_t)v == (int64_t)fs[i].in_vals[j]) { ok = true; break; }
+                    break;
+                }
+                default: ok = false; break;
+            }
+        } else if (dtype == 3) {
+            double vv = __longlong_as_double(v);
+            switch (fs[i].kind) {
+                case M10Filter::EQ: ok = (vv == __longlong_as_double(lo)); break;
+                case M10Filter::NEQ: ok = (vv != __longlong_as_double(lo)); break;
+                case M10Filter::LT: ok = (vv < __longlong_as_double(hi)); break;
+                case M10Filter::LTE: ok = (vv <= __longlong_as_double(hi)); break;
+                case M10Filter::GT: ok = (vv > __longlong_as_double(lo)); break;
+                case M10Filter::GTE: ok = (vv >= __longlong_as_double(lo)); break;
+                case M10Filter::LE: ok = (vv <= __longlong_as_double(hi)); break;
+                case M10Filter::BETWEEN: ok = (vv >= __longlong_as_double(lo) && vv <= __longlong_as_double(hi)); break;
+                case M10Filter::IN: {
+                    for (int j = 0; j < fs[i].in_count && j < 16; ++j) if (vv == __longlong_as_double(fs[i].in_vals[j])) { ok = true; break; }
+                    break;
+                }
+                default: ok = false; break;
+            }
+        } else {
+            switch (fs[i].kind) {
+                case M10Filter::EQ: ok = (v == lo); break;
+                case M10Filter::NEQ: ok = (v != lo); break;
+                case M10Filter::LT: ok = (v < hi); break;
+                case M10Filter::LTE: ok = (v <= hi); break;
+                case M10Filter::GT: ok = (v > lo); break;
+                case M10Filter::GTE: ok = (v >= lo); break;
+                case M10Filter::LE: ok = (v <= hi); break;
+                case M10Filter::BETWEEN: ok = (v >= lo && v <= hi); break;
+                case M10Filter::IN: {
+                    for (int j = 0; j < fs[i].in_count && j < 16; ++j) if (v == fs[i].in_vals[j]) { ok = true; break; }
+                    break;
+                }
+                default: ok = false; break;
+            }
+        }
+        gseen[g] = true;
+        if (!ok) gpass[g] = false;
+    }
+    for (int g = 0; g < 8; ++g) if (gseen[g] && gpass[g]) return true;
+    return false;
+}
+__device__ inline bool m10_eval_and(const uint64_t* row_vals, const M10Filter* fs, int M){ return m10_eval_dnf(row_vals, fs, M); }
 
 __global__ void matrix_vector_topk_kernel(
     const float* __restrict__ d_vec, size_t nrows, size_t dim,
@@ -138,12 +208,12 @@ __global__ void matrix_vector_topk_kernel(
 __global__ void matrix_vector_topk_kernel_mand(
     const float* __restrict__ d_vec, const float* __restrict__ d_query,
     const int* d_mask_or_null,
-    const uint32_t* const* d_fcols_or_null, const M10Filter* d_fs_or_null, int fM,
+    const uint64_t* const* d_fcols_or_null, const M10Filter* d_fs_or_null, int fM,
     size_t nrows, size_t dim, int k, bool cosine,
     uint32_t* out_row_ids, float* out_scores, unsigned* out_n, unsigned cand_cap)
 {
     const int KMAX = 128;
-    if (fM > 4) return;
+    if (fM > 16) return;
     if (k <= 0) return;
     if (k > KMAX) k = KMAX;
 
@@ -156,8 +226,8 @@ __global__ void matrix_vector_topk_kernel_mand(
     for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < nrows; i += stride) {
         if (d_mask_or_null && !d_mask_or_null[i]) continue;
         if (d_fs_or_null && fM > 0) {
-            uint32_t rv[4];
-            int mm = fM > 4 ? 4 : fM;
+            uint64_t rv[16];
+            int mm = fM > 16 ? 16 : fM;
             for (int m = 0; m < mm; ++m) rv[m] = d_fcols_or_null[m][i];
             if (!m10_eval_and(rv, d_fs_or_null, fM)) continue;
         }
@@ -249,12 +319,12 @@ __global__ void matrix_vector_topk_kernel_mand(
 
 __global__ void matrix_vector_topk_kernel_fp16_fused(
     const __half* d_vecs, const float* d_query, const int* d_mask_or_null,
-    const uint32_t* const* d_fcols_or_null, const M10Filter* d_fs_or_null, int fM,
+    const uint64_t* const* d_fcols_or_null, const M10Filter* d_fs_or_null, int fM,
     size_t nrows, size_t dim, int k, bool cosine,
     uint32_t* out_row_ids, float* out_scores, unsigned* out_n, unsigned cand_cap)
 {
     const int KMAX = 128;
-    if (fM > 4) return;
+    if (fM > 16) return;
     if (k <= 0) return;
     if (k > KMAX) k = KMAX;
 
@@ -267,8 +337,8 @@ __global__ void matrix_vector_topk_kernel_fp16_fused(
     for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < nrows; i += stride) {
         if (d_mask_or_null && !d_mask_or_null[i]) continue;
         if (d_fs_or_null && fM > 0) {
-            uint32_t rv[4];
-            int mm = fM > 4 ? 4 : fM;
+            uint64_t rv[16];
+            int mm = fM > 16 ? 16 : fM;
             for (int m = 0; m < mm; ++m) rv[m] = d_fcols_or_null[m][i];
             if (!m10_eval_and(rv, d_fs_or_null, fM)) continue;
         }
@@ -356,12 +426,12 @@ __global__ void matrix_vector_topk_kernel_fp16_fused(
 
 __global__ void matrix_vector_topk_kernel_int8_fused(
     const signed char* d_vecs, const float* d_scales, float global_scale, const float* d_query, const int* d_mask_or_null,
-    const uint32_t* const* d_fcols_or_null, const M10Filter* d_fs_or_null, int fM,
+    const uint64_t* const* d_fcols_or_null, const M10Filter* d_fs_or_null, int fM,
     size_t nrows, size_t dim, int k, bool cosine,
     uint32_t* out_row_ids, float* out_scores, unsigned* out_n, unsigned cand_cap)
 {
     const int KMAX = 128;
-    if (fM > 4) return;
+    if (fM > 16) return;
     if (k <= 0) return;
     if (k > KMAX) k = KMAX;
 
@@ -374,8 +444,8 @@ __global__ void matrix_vector_topk_kernel_int8_fused(
     for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < nrows; i += stride) {
         if (d_mask_or_null && !d_mask_or_null[i]) continue;
         if (d_fs_or_null && fM > 0) {
-            uint32_t rv[4];
-            int mm = fM > 4 ? 4 : fM;
+            uint64_t rv[16];
+            int mm = fM > 16 ? 16 : fM;
             for (int m = 0; m < mm; ++m) rv[m] = d_fcols_or_null[m][i];
             if (!m10_eval_and(rv, d_fs_or_null, fM)) continue;
         }
@@ -492,18 +562,18 @@ inline void matrix_gpu_vector_topk_dev(const float* d_vec, size_t nrows, size_t 
 
 // M10 fused float M-AND wrapper (device outs, additive overload). fM<=4.
 inline void matrix_gpu_vector_topk_dev_mand(const float* d_vec, size_t nrows, size_t dim,
-                                       const uint32_t* const* h_fcols_or_null,
+                                       const uint64_t* const* h_fcols_or_null,
                                        const M10Filter* h_fs_or_null, int fM,
                                        const float* d_query,
                                        int k, bool cosine,
                                        uint32_t* d_out_ids, float* d_out_scores, unsigned* d_out_n) {
-    assert(fM <= 4);
+    assert(fM <= 16);
     if (k <= 0 || nrows == 0 || dim == 0) {
         if (d_out_n) { unsigned z = 0; CUDA_CHECK(cudaMemcpy(d_out_n, &z, sizeof(z), cudaMemcpyHostToDevice)); }
         return;
     }
     if (k > 128) k = 128;
-    if (fM > 4) fM = 4;
+    if (fM > 16) fM = 16;
     if (fM < 0) fM = 0;
     CUDA_CHECK(cudaMemset(d_out_n, 0, sizeof(unsigned)));
 
@@ -512,14 +582,14 @@ inline void matrix_gpu_vector_topk_dev_mand(const float* d_vec, size_t nrows, si
         cudaMalloc((void**)&d_fs, (size_t)fM * sizeof(M10Filter));
         cudaMemcpy(d_fs, h_fs_or_null, (size_t)fM * sizeof(M10Filter), cudaMemcpyHostToDevice);
     }
-    uint32_t** d_farr = nullptr;
-    std::vector<uint32_t*> d_cols;
+    uint64_t** d_farr = nullptr;
+    std::vector<uint64_t*> d_cols;
     if (h_fcols_or_null && fM > 0) {
         cudaMalloc((void**)&d_farr, (size_t)fM * sizeof(uint32_t*));
         for (int m = 0; m < fM; ++m) {
-            uint32_t* dc = nullptr;
-            cudaMalloc((void**)&dc, (size_t)nrows * sizeof(uint32_t));
-            cudaMemcpy(dc, h_fcols_or_null[m], (size_t)nrows * sizeof(uint32_t), cudaMemcpyHostToDevice);
+            uint64_t* dc = nullptr;
+            cudaMalloc((void**)&dc, (size_t)nrows * sizeof(uint64_t));
+            cudaMemcpy(dc, h_fcols_or_null[m], (size_t)nrows * sizeof(uint64_t), cudaMemcpyHostToDevice);
             d_cols.push_back(dc);
             cudaMemcpy(&d_farr[m], &dc, sizeof(uint32_t*), cudaMemcpyHostToDevice);
         }
@@ -530,7 +600,7 @@ inline void matrix_gpu_vector_topk_dev_mand(const float* d_vec, size_t nrows, si
     const int grid = blocks < 1024 ? blocks : 1024;
     const unsigned int cand_cap = (unsigned int)((size_t)grid * (size_t)k);
     matrix_vector_topk_kernel_mand<<<grid, TPB>>>(d_vec, d_query, nullptr,
-                                             (const uint32_t* const*)d_farr, d_fs, fM,
+                                             (const uint64_t* const*)d_farr, d_fs, fM,
                                              nrows, dim, k, cosine,
                                              d_out_ids, d_out_scores, d_out_n, cand_cap);
     CUDA_CHECK(cudaGetLastError());
@@ -543,19 +613,19 @@ inline void matrix_gpu_vector_topk_dev_mand(const float* d_vec, size_t nrows, si
 
 // Upload-free variant: caller owns device-resident fcols/fs (no per-call H2D).
 inline bool matrix_gpu_vector_topk_dev_mand_devfilt(const float* d_vec, size_t nrows, size_t dim,
-                                       const uint32_t* const* d_fcols,
+                                       const uint64_t* const* d_fcols,
                                        const M10Filter* d_fs, int fM,
                                        const float* d_query,
                                        int k, bool cosine,
                                        uint32_t* d_out_ids, float* d_out_scores, unsigned* d_out_n,
                                        const int* d_mask_or_null = nullptr) {
-    assert(fM <= 4);
+    assert(fM <= 16);
     if (k <= 0 || nrows == 0 || dim == 0) {
         if (d_out_n) { unsigned z = 0; if (cudaMemcpy(d_out_n, &z, sizeof(z), cudaMemcpyHostToDevice) != cudaSuccess) return false; }
         return true;
     }
     if (k > 128) k = 128;
-    if (fM > 4) fM = 4;
+    if (fM > 16) fM = 16;
     if (fM < 0) fM = 0;
     if (cudaMemset(d_out_n, 0, sizeof(unsigned)) != cudaSuccess) return false;
 
@@ -576,11 +646,11 @@ inline bool matrix_gpu_vector_topk_dev_mand_devfilt(const float* d_vec, size_t n
 __host__ __device__ inline float m10_dequant_f16(const __half h) { return __half2float(h); }
 
 
-__host__ inline void matrix_gpu_vector_topk_dev_fp16(const __half* d_vecs, const float* d_query, const int* d_mask_or_null, int N, int D, int K, VectorTopKHit* out, int* out_n, const uint32_t* const* h_fcols_or_null=nullptr, const M10Filter* h_fs_or_null=nullptr, int fM=0, size_t cap_out=0) {
+__host__ inline void matrix_gpu_vector_topk_dev_fp16(const __half* d_vecs, const float* d_query, const int* d_mask_or_null, int N, int D, int K, VectorTopKHit* out, int* out_n, const uint64_t* const* h_fcols_or_null=nullptr, const M10Filter* h_fs_or_null=nullptr, int fM=0, size_t cap_out=0) {
     if (out_n) *out_n = 0;
     if (N <= 0 || D <= 0 || K <= 0) return;
     if (K > 128) K = 128;
-    if (fM > 4) fM = 4;
+    if (fM > 16) fM = 16;
     if (fM < 0) fM = 0;
 
     M10Filter* d_fs = nullptr;
@@ -588,14 +658,14 @@ __host__ inline void matrix_gpu_vector_topk_dev_fp16(const __half* d_vecs, const
         cudaMalloc((void**)&d_fs, (size_t)fM * sizeof(M10Filter));
         cudaMemcpy(d_fs, h_fs_or_null, (size_t)fM * sizeof(M10Filter), cudaMemcpyHostToDevice);
     }
-    uint32_t** d_farr = nullptr;
-    std::vector<uint32_t*> d_cols;
+    uint64_t** d_farr = nullptr;
+    std::vector<uint64_t*> d_cols;
     if (h_fcols_or_null && fM > 0) {
         cudaMalloc((void**)&d_farr, (size_t)fM * sizeof(uint32_t*));
         for (int m = 0; m < fM; ++m) {
-            uint32_t* dc = nullptr;
-            cudaMalloc((void**)&dc, (size_t)N * sizeof(uint32_t));
-            cudaMemcpy(dc, h_fcols_or_null[m], (size_t)N * sizeof(uint32_t), cudaMemcpyHostToDevice);
+            uint64_t* dc = nullptr;
+            cudaMalloc((void**)&dc, (size_t)N * sizeof(uint64_t));
+            cudaMemcpy(dc, h_fcols_or_null[m], (size_t)N * sizeof(uint64_t), cudaMemcpyHostToDevice);
             d_cols.push_back(dc);
             cudaMemcpy(&d_farr[m], &dc, sizeof(uint32_t*), cudaMemcpyHostToDevice);
         }
@@ -610,7 +680,7 @@ __host__ inline void matrix_gpu_vector_topk_dev_fp16(const __half* d_vecs, const
     unsigned int zero = 0; cudaMemcpy(d_n, &zero, sizeof(zero), cudaMemcpyHostToDevice);
 
     matrix_vector_topk_kernel_fp16_fused<<<g, 256>>>(d_vecs, d_query, d_mask_or_null,
-        (const uint32_t* const*)d_farr, d_fs, fM, (size_t)N, (size_t)D, K, false,
+        (const uint64_t* const*)d_farr, d_fs, fM, (size_t)N, (size_t)D, K, false,
         d_ids, d_scores, d_n, (unsigned)cand);
     cudaDeviceSynchronize();
 
@@ -632,10 +702,10 @@ __host__ inline void matrix_gpu_vector_topk_dev_fp16(const __half* d_vecs, const
 }
 
 // Upload-free variant: caller owns device-resident fcols/fs (no per-call H2D).
-__host__ inline bool matrix_gpu_vector_topk_dev_fp16_devfilt(const __half* d_vecs, const float* d_query, const int* d_mask_or_null, const uint32_t* const* d_fcols, const M10Filter* d_fs, int fM, size_t N, size_t D, int K, VectorTopKHit* out, int* out_n, uint32_t* d_out_ids_pre=nullptr, float* d_out_scores_pre=nullptr, unsigned* d_out_n_pre=nullptr, bool download=true, size_t cap_out=0) {
+__host__ inline bool matrix_gpu_vector_topk_dev_fp16_devfilt(const __half* d_vecs, const float* d_query, const int* d_mask_or_null, const uint64_t* const* d_fcols, const M10Filter* d_fs, int fM, size_t N, size_t D, int K, VectorTopKHit* out, int* out_n, uint32_t* d_out_ids_pre=nullptr, float* d_out_scores_pre=nullptr, unsigned* d_out_n_pre=nullptr, bool download=true, size_t cap_out=0) {
     if (N <= 0 || D <= 0 || K <= 0) { if (out_n) *out_n = 0; return true; }
     if (K > 128) K = 128;
-    if (fM > 4) fM = 4;
+    if (fM > 16) fM = 16;
     if (fM < 0) fM = 0;
 
     const int grid0 = (int)(((size_t)N + 255) / 256); int g = grid0 < 1024 ? grid0 : 1024; if (g < 1) g = 1;
@@ -677,11 +747,11 @@ __host__ inline bool matrix_gpu_vector_topk_dev_fp16_devfilt(const __half* d_vec
     return true;
 }
 
-__host__ inline void matrix_gpu_vector_topk_dev_int8(const int8_t* d_vecs, const float* d_scales, float global_scale, const float* d_query, const int* d_mask_or_null, int N, int D, int K, VectorTopKHit* out, int* out_n, const uint32_t* const* h_fcols_or_null=nullptr, const M10Filter* h_fs_or_null=nullptr, int fM=0, size_t cap_out=0) {
+__host__ inline void matrix_gpu_vector_topk_dev_int8(const int8_t* d_vecs, const float* d_scales, float global_scale, const float* d_query, const int* d_mask_or_null, int N, int D, int K, VectorTopKHit* out, int* out_n, const uint64_t* const* h_fcols_or_null=nullptr, const M10Filter* h_fs_or_null=nullptr, int fM=0, size_t cap_out=0) {
     if (out_n) *out_n = 0;
     if (N <= 0 || D <= 0 || K <= 0) return;
     if (K > 128) K = 128;
-    if (fM > 4) fM = 4;
+    if (fM > 16) fM = 16;
     if (fM < 0) fM = 0;
 
     M10Filter* d_fs = nullptr;
@@ -689,14 +759,14 @@ __host__ inline void matrix_gpu_vector_topk_dev_int8(const int8_t* d_vecs, const
         cudaMalloc((void**)&d_fs, (size_t)fM * sizeof(M10Filter));
         cudaMemcpy(d_fs, h_fs_or_null, (size_t)fM * sizeof(M10Filter), cudaMemcpyHostToDevice);
     }
-    uint32_t** d_farr = nullptr;
-    std::vector<uint32_t*> d_cols;
+    uint64_t** d_farr = nullptr;
+    std::vector<uint64_t*> d_cols;
     if (h_fcols_or_null && fM > 0) {
         cudaMalloc((void**)&d_farr, (size_t)fM * sizeof(uint32_t*));
         for (int m = 0; m < fM; ++m) {
-            uint32_t* dc = nullptr;
-            cudaMalloc((void**)&dc, (size_t)N * sizeof(uint32_t));
-            cudaMemcpy(dc, h_fcols_or_null[m], (size_t)N * sizeof(uint32_t), cudaMemcpyHostToDevice);
+            uint64_t* dc = nullptr;
+            cudaMalloc((void**)&dc, (size_t)N * sizeof(uint64_t));
+            cudaMemcpy(dc, h_fcols_or_null[m], (size_t)N * sizeof(uint64_t), cudaMemcpyHostToDevice);
             d_cols.push_back(dc);
             cudaMemcpy(&d_farr[m], &dc, sizeof(uint32_t*), cudaMemcpyHostToDevice);
         }
@@ -711,7 +781,7 @@ __host__ inline void matrix_gpu_vector_topk_dev_int8(const int8_t* d_vecs, const
     unsigned int zero = 0; cudaMemcpy(d_n, &zero, sizeof(zero), cudaMemcpyHostToDevice);
 
     matrix_vector_topk_kernel_int8_fused<<<g, 256>>>(d_vecs, d_scales, global_scale, d_query, d_mask_or_null,
-        (const uint32_t* const*)d_farr, d_fs, fM, (size_t)N, (size_t)D, K, false,
+        (const uint64_t* const*)d_farr, d_fs, fM, (size_t)N, (size_t)D, K, false,
         d_ids, d_scores, d_n, (unsigned)cand);
     cudaDeviceSynchronize();
 
@@ -733,10 +803,10 @@ __host__ inline void matrix_gpu_vector_topk_dev_int8(const int8_t* d_vecs, const
 }
 
 // Upload-free variant: caller owns device-resident fcols/fs (no per-call H2D).
-__host__ inline bool matrix_gpu_vector_topk_dev_int8_devfilt(const int8_t* d_vecs, const float* d_scales, float global_scale, const float* d_query, const int* d_mask_or_null, const uint32_t* const* d_fcols, const M10Filter* d_fs, int fM, size_t N, size_t D, int K, VectorTopKHit* out, int* out_n, uint32_t* d_out_ids_pre=nullptr, float* d_out_scores_pre=nullptr, unsigned* d_out_n_pre=nullptr, bool download=true, size_t cap_out=0) {
+__host__ inline bool matrix_gpu_vector_topk_dev_int8_devfilt(const int8_t* d_vecs, const float* d_scales, float global_scale, const float* d_query, const int* d_mask_or_null, const uint64_t* const* d_fcols, const M10Filter* d_fs, int fM, size_t N, size_t D, int K, VectorTopKHit* out, int* out_n, uint32_t* d_out_ids_pre=nullptr, float* d_out_scores_pre=nullptr, unsigned* d_out_n_pre=nullptr, bool download=true, size_t cap_out=0) {
     if (N <= 0 || D <= 0 || K <= 0) { if (out_n) *out_n = 0; return true; }
     if (K > 128) K = 128;
-    if (fM > 4) fM = 4;
+    if (fM > 16) fM = 16;
     if (fM < 0) fM = 0;
 
     const int grid0 = (int)(((size_t)N + 255) / 256); int g = grid0 < 1024 ? grid0 : 1024; if (g < 1) g = 1;

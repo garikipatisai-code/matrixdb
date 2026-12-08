@@ -506,3 +506,10 @@ M21 0 N5000 B32/64 FP16/INT8 mult 11-18x batch ~10874-14778 vs serial ~772-839, 
 - debts: merge CPU-sort retained, ADC kernel dead, proxy vs path flag, mid-path leak debt, bench
 - gates: TENSOR/PQ QPS+recall, M20/M19/M15/C/IVF/B/U/VER/SMOKE 0
 - critics: code PASS-with-debt, security PASS-with-debt (F1 fixed + 1 bounded debt)
+
+## M22a-Filters (M22a done — expressive GPU vector filters)
+- u64 DNF: 16 preds/8 groups/9 ops/dtype-aware; GPU DNF + host grammar sites1-3 + canonical key + rerank.
+- delta helper+4 sites+3 lanes+fail-closed i64; widen base+delta+512MB OOM400; WGuard single-owner; cast gates; lanes v2.
+- M22 parity: OR/IN/i64/f64/8+preds/flat/IVF/batch/microbatch/delta; spill 0.
+- debts: CPU-merge/GPU-merge? (M22a N/A); PQ fallback; microbatch bypass doc fixed (key canonical); WGuard copyable; delta index guard; c_api OOM; error envelope solo.
+- Progress: M22a done, critics PASS-with-debt.

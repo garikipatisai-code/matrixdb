@@ -349,7 +349,7 @@ int mdb_vector_search(mdb_db_t db, mdb_table_t t, const float* query, int k, int
         hf.push_back(colptr);
         uint32_t elo = lo, ehi = hi;
         if (kind == 1 /*LE*/) { ehi = elo > ehi ? elo : ehi; elo = 0; }
-        hm.push_back(M10Filter{(M10Filter::Kind)kind, (uint32_t)f, elo, ehi});
+        hm.push_back(M10Filter{(M10Filter::Kind)kind, 0, 0, 0, (uint32_t)f, (uint64_t)elo, (uint64_t)ehi, {}, 0});
     }
 
     const int M = (int)hf.size();
