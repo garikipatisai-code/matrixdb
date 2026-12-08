@@ -51,3 +51,5 @@ cd /home/appusai/Documents/Projects/matrixdb && git add -- src/ivf_index.hpp htt
 | M21c | done | critics PASS-with-debt (code + security) | P2200 verified |
 | M22b | richer SQL engine + HTTP aggregate filters (cross-col/order/limit, LEFT/multi-key, parity) | done | PASS-with-debt x2 | aa53008 base; M22B_HTTP/CLI_SQL_OK/CLITEST 0 |
 | M23 | Prod hardening (TLS 1.2 fail-loud, RBAC 3-role+table ACL, secret-free audit, /ready+/metrics, shared_mutex+16-thread stress) | PASS (code PASS-with-debt / sec PASS) | P2200 verified; debts tracked (WGuard copyable, delta index guard, c_api OOM, solo err envelope, limit Inf UB, filter_groups strictness, PQ post-strip) |
+- M24a: done, critics PASS-with-debt x2
+- M24a: done, critics PASS-with-debt x2

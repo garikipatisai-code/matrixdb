@@ -541,3 +541,18 @@ M21 0 N5000 B32/64 FP16/INT8 mult 11-18x batch ~10874-14778 vs serial ~772-839, 
 - Regressions: all 0
 - Critics: code PASS-with-debt; sec PASS
 - Evidence: P2200 verified; prior 38c83cc baseline
+
+## M24a-MultiGPU
+- --gpus 0|auto|list + S default 1
+- shard layout: base+rows
+- parallel build_ivf/search/aggregate + global merge + per-shard k sufficiency
+- M24 2-shard parity: exact/filter/IVF/GROUP BY/cold0 N=10000 D=64
+- BUILD TLS/PLAIN 0 NO_SPILL sm_61
+- debt: serial fanout (leaf mutex)
+- debt: upsert_batch 400
+- debt: S>rows clamp
+- debt: INSERT_SKEW
+- debt: PER_SHARD_PQ
+- debt: CPU-merge/GPU-merge + ADC fallback carried
+- debt: bench batch asserts
+- debt: T21 shared-GPU flake w/ rerun-green evidence + diff-untouched note

@@ -22,8 +22,11 @@
 #include <csignal>
 #include <cstdlib>
 #include <cstring>
+#include <cerrno>
+#include <climits>
 #include <iostream>
 #include <string>
+#include <vector>
 #include <sys/stat.h>   // mkdir (M12 --wal dir)
 #include <chrono>       // sleep loop (--http wait)
 
@@ -43,9 +46,9 @@ static void on_signal(int) {
 }
 
 int main(int argc, char** argv) {
-    if (argc < 2) { std::cerr << "usage: matrixdbd <port> [--open <snapshot>] [--token <token>] [--http] [--wal <dir>] [--api-key <secret>] [--tls-cert <pem>] [--tls-key <pem>] [--rbac-file <json>] [--log-json]\n"; return 2; }
+    if (argc < 2) { std::cerr << "usage: matrixdbd <port> [--open <snapshot>] [--token <token>] [--http] [--wal <dir>] [--api-key <secret>] [--tls-cert <pem>] [--tls-key <pem>] [--rbac-file <json>] [--log-json] [--gpus <spec>]\n"; return 2; }
     const uint16_t port = static_cast<uint16_t>(std::strtoul(argv[1], nullptr, 10));
-    std::string snapshot, token, wal_dir, data_dir, api_key, tls_cert, tls_key, rbac_file;
+    std::string snapshot, token, wal_dir, data_dir, api_key, tls_cert, tls_key, rbac_file, gpus_spec;
     bool http_mode = false;
     bool log_json = false;
     for (int i = 2; i < argc; ++i) {
@@ -59,6 +62,7 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--tls-key")   == 0 && i + 1 < argc) tls_key   = argv[++i];
         else if (std::strcmp(argv[i], "--rbac-file") == 0 && i + 1 < argc) rbac_file = argv[++i];
         else if (std::strcmp(argv[i], "--log-json")  == 0) log_json = true;
+        else if (std::strcmp(argv[i], "--gpus")      == 0 && i + 1 < argc) gpus_spec = argv[++i];
         else { std::cerr << "matrixdbd: unknown option " << argv[i] << "\n"; return 2; }
     }
     if (tls_cert.empty() != tls_key.empty()) {
@@ -111,6 +115,64 @@ int main(int argc, char** argv) {
             }
         }
         srv.set_log_json(log_json);
+        // M24a Task1: parse --gpus spec -> device id list, then set on server.
+        {
+            std::vector<int> gpu_ids;
+            if (gpus_spec.empty()) {
+                gpu_ids = {0};
+            } else if (gpus_spec == "auto") {
+#if defined(MATRIX_USE_CUDA)
+                int dc = 0;
+                const cudaError_t derr = cudaGetDeviceCount(&dc);
+                if (derr != cudaSuccess || dc < 1) {
+                    std::cerr << "matrixdbd: --gpus auto: no CUDA device, defaulting to {0}\n";
+                    gpu_ids = {0};
+                } else {
+                    for (int gi = 0; gi < dc; ++gi) gpu_ids.push_back(gi);
+                }
+#else
+                std::cerr << "matrixdbd: --gpus auto: CUDA not compiled in, defaulting to {0}\n";
+                gpu_ids = {0};
+#endif
+            } else {
+                // comma-separated ids: "0,1,2"
+                const std::string& s = gpus_spec;
+                size_t start = 0;
+                while (start <= s.size()) {
+                    size_t comma = s.find(',', start);
+                    std::string tok = (comma == std::string::npos) ? s.substr(start) : s.substr(start, comma - start);
+                    if (tok.empty()) { std::cerr << "matrixdbd: --gpus: empty id in spec\n"; return 2; }
+                    char* endp = nullptr;
+                    errno = 0;
+                    long v = std::strtol(tok.c_str(), &endp, 10);
+                    if (endp == tok.c_str() || *endp != '\0' || v < 0 || errno == ERANGE || v > INT_MAX || v < INT_MIN) {
+                        std::cerr << "matrixdbd: --gpus: invalid id '" << tok << "'\n"; return 2;
+                    }
+                    gpu_ids.push_back(static_cast<int>(v));
+                    if (gpu_ids.size() > 64) { std::cerr << "matrixdbd: --gpus: too many ids (max 64)\n"; return 2; }
+                    if (comma == std::string::npos) break;
+                    start = comma + 1;
+                }
+                if (gpu_ids.empty()) { std::cerr << "matrixdbd: --gpus: no ids parsed\n"; return 2; }
+#if defined(MATRIX_USE_CUDA)
+                int dc = 0;
+                const cudaError_t derr = cudaGetDeviceCount(&dc);
+                if (derr == cudaSuccess && dc > 0) {
+                    for (int gid : gpu_ids) {
+                        if (gid >= dc) {
+                            std::cerr << "matrixdbd: --gpus: id " << gid << " >= device_count " << dc << "\n";
+                            return 2;
+                        }
+                    }
+                } else {
+                    std::cerr << "matrixdbd: --gpus: cannot validate ids (no CUDA device/count); defer to first cudaSetDevice (DEFER_VALIDATE)\n";
+                }
+#else
+                std::cerr << "matrixdbd: --gpus: cannot validate ids (CUDA not compiled in); defer to first cudaSetDevice (DEFER_VALIDATE)\n";
+#endif
+            }
+            srv.set_gpu_ids(gpu_ids); // SETTER_MISSING if not declared in http_server.hpp
+        }
         if (!srv.start(port)) {
             std::cerr << "matrixdbd: could not bind/listen on port " << port
                       << " (note: bind is blocked in the build sandbox — run this on a real host)\n";
