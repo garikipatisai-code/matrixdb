@@ -1,5 +1,7 @@
 # Benchmarks
 
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/garikipatisai-code/matrixdb/blob/main/examples/colab/benchmark_matrixdb.ipynb)
+
 Verified performance snapshots for MatrixDB. Raw run logs and full per-run notes live in [`docs/METRICS_LEDGER.md`](METRICS_LEDGER.md).
 
 ## Methodology

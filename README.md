@@ -1,5 +1,7 @@
 # MatrixDB
 
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/garikipatisai-code/matrixdb/blob/main/examples/colab/benchmark_matrixdb.ipynb)
+
 **GPU-Resident HTAP + Hybrid Vector Database in C++/CUDA**
 
 [![Version](https://img.shields.io/badge/version-0.1.0-blue.svg)](https://github.com/garikipatisai-code/matrixdb/releases)
