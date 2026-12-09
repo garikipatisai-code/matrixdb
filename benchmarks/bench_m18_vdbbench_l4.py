@@ -398,14 +398,17 @@ def search_batch_call(base, table, queries, k, quant, nprobe, tenant_eq=None, pr
 
 
 def search_batch_raw_call(base, table, queries, k, quant, nprobe, tenant_eq=None, price_lo=None, auth_token=None):
-    """Binary search_batch: 4B LE json_len + JSON + B*dim*float32; returns list of (ids,scores)."""
-    if not queries:
-        return []
+    """Binary search_batch: 4B LE json_len + JSON + B*dim*float32; returns (ids_2d, scores_2d) numpy arrays."""
+    arr = np.ascontiguousarray(queries, dtype="<f4")
+    if arr.size == 0:
+        return np.empty((0, int(k)), dtype=np.uint32), np.empty((0, int(k)), dtype=np.float32)
+    if arr.ndim != 2:
+        raise RuntimeError("search_batch_raw expected 2D queries, got shape %s" % (arr.shape,))
     if auth_token is None:
         auth_token = os.environ.get("MATRIXDB_AUTH_TOKEN")
-    dim = len(queries[0])
-    bcount = len(queries)
-    body = {"vec": "v", "batch": int(bcount), "dim": int(dim), "k": int(k),
+    bcount, dim = int(arr.shape[0]), int(arr.shape[1])
+    k_int = int(k)
+    body = {"vec": "v", "batch": bcount, "dim": dim, "k": k_int,
             "quant": quant, "cosine": True}
     if nprobe is not None and int(nprobe) > 0:
         body["nprobe"] = int(nprobe)
@@ -413,13 +416,6 @@ def search_batch_raw_call(base, table, queries, k, quant, nprobe, tenant_eq=None
     if fl:
         body["filters"] = fl
     jbytes = json.dumps(body).encode()
-    # Payload: contiguous float32 B*dim in row-major order
-    import array
-    arr = array.array("f")
-    for q in queries:
-        if len(q) != dim:
-            raise RuntimeError("search_batch_raw dim mismatch: %d vs %d" % (len(q), dim))
-        arr.extend(float(x) for x in q)
     payload = struct.pack("<I", len(jbytes)) + jbytes + arr.tobytes()
     req = urllib.request.Request(base + "/tables/%s/search_batch_raw" % table,
                                  data=payload, method="POST")
@@ -440,18 +436,12 @@ def search_batch_raw_call(base, table, queries, k, quant, nprobe, tenant_eq=None
     if not j.get("ok"):
         raise RuntimeError("search_batch_raw failed: %s" % str(j)[:300])
     off = 4 + rjlen
-    need = bcount * int(k) * 4
+    need = bcount * k_int * 4
     if len(raw) < off + need * 2:
         raise RuntimeError("search_batch_raw: truncated payload (have=%d need>=%d)" % (len(raw), off + need * 2))
-    ids_flat = struct.unpack("<%dI" % (bcount * int(k)), raw[off:off + need])
-    off += need
-    scores_flat = struct.unpack("<%df" % (bcount * int(k)), raw[off:off + need])
-    out = []
-    for bi in range(bcount):
-        s = bi * int(k)
-        e = s + int(k)
-        out.append((list(int(x) for x in ids_flat[s:e]), list(float(x) for x in scores_flat[s:e])))
-    return out
+    ids_arr = np.frombuffer(raw, dtype="<u4", count=bcount * k_int, offset=off).reshape(bcount, k_int)
+    scores_arr = np.frombuffer(raw, dtype="<f4", count=bcount * k_int, offset=off + need).reshape(bcount, k_int)
+    return ids_arr, scores_arr
 
 
 def map_ids_to_original(ids, ids_all):
@@ -497,6 +487,8 @@ def run_qps_batch(base, ing, queries, k, quant, nprobe, tenant_eq=None, price_lo
     lats, errs, idx = [], [], [0]
     lock = threading.Lock()
 
+    q_mat = np.ascontiguousarray(queries, dtype="<f4")
+
     def worker():
         while True:
             with lock:
@@ -504,7 +496,7 @@ def run_qps_batch(base, ing, queries, k, quant, nprobe, tenant_eq=None, price_lo
                     return
                 my = idx[0]; idx[0] += 1
             bidx = batches[my]
-            qs = [queries[i] for i in bidx]
+            qs = q_mat[bidx]
             t0 = time.perf_counter()
             try:
                 _res = search_batch_raw_call(base, ing["table"], qs, k, quant, nprobe,
