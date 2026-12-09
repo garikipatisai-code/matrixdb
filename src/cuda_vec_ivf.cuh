@@ -4,7 +4,7 @@
 
 __global__ void matrix_vector_topk_kernel_fp16_fused_ivf(
     const __half* d_vecs, const float* d_query, const int* d_mask_or_null,
-    const uint64_t* const* d_fcols_or_null, const M10Filter* d_fs_or_null, int fM,
+    const void* const* d_fcols_or_null, const M10Filter* d_fs_or_null, int fM,
     size_t nrows, size_t dim, int k, bool cosine,
     uint32_t* out_row_ids, float* out_scores, unsigned* out_n, unsigned cand_cap,
     const uint8_t* d_cluster_ok)
@@ -26,7 +26,12 @@ __global__ void matrix_vector_topk_kernel_fp16_fused_ivf(
         if (d_fs_or_null && fM > 0) {
             uint64_t rv[16];
             int mm = fM > 16 ? 16 : fM;
-            for (int m = 0; m < mm; ++m) rv[m] = d_fcols_or_null[m][i];
+            for (int m = 0; m < mm; ++m) {
+                if (d_fs_or_null[m].dtype == 0 || d_fs_or_null[m].dtype == 1)
+                    rv[m] = (uint64_t)((const uint32_t*)d_fcols_or_null[m])[i];
+                else
+                    rv[m] = ((const uint64_t*)d_fcols_or_null[m])[i];
+            }
             if (!m10_eval_dnf(rv, d_fs_or_null, fM)) continue;
         }
 
@@ -113,7 +118,7 @@ __global__ void matrix_vector_topk_kernel_fp16_fused_ivf(
 
 __global__ void matrix_vector_topk_kernel_int8_fused_ivf(
     const signed char* d_vecs, const float* d_scales, float global_scale, const float* d_query, const int* d_mask_or_null,
-    const uint64_t* const* d_fcols_or_null, const M10Filter* d_fs_or_null, int fM,
+    const void* const* d_fcols_or_null, const M10Filter* d_fs_or_null, int fM,
     size_t nrows, size_t dim, int k, bool cosine,
     uint32_t* out_row_ids, float* out_scores, unsigned* out_n, unsigned cand_cap,
     const uint8_t* d_cluster_ok)
@@ -135,7 +140,12 @@ __global__ void matrix_vector_topk_kernel_int8_fused_ivf(
         if (d_fs_or_null && fM > 0) {
             uint64_t rv[16];
             int mm = fM > 16 ? 16 : fM;
-            for (int m = 0; m < mm; ++m) rv[m] = d_fcols_or_null[m][i];
+            for (int m = 0; m < mm; ++m) {
+                if (d_fs_or_null[m].dtype == 0 || d_fs_or_null[m].dtype == 1)
+                    rv[m] = (uint64_t)((const uint32_t*)d_fcols_or_null[m])[i];
+                else
+                    rv[m] = ((const uint64_t*)d_fcols_or_null[m])[i];
+            }
             if (!m10_eval_dnf(rv, d_fs_or_null, fM)) continue;
         }
 
@@ -224,7 +234,7 @@ __global__ void matrix_vector_topk_kernel_int8_fused_ivf(
 
 
 
-__host__ inline void matrix_gpu_vector_topk_dev_fp16_ivf(const __half* d_vecs, const float* d_query, const int* d_mask_or_null, const uint64_t* const* d_fcols, const M10Filter* d_fs, int fM, size_t N, size_t D, int K, VectorTopKHit* out, int* out_n, uint32_t* d_out_ids_pre=nullptr, float* d_out_scores_pre=nullptr, unsigned* d_out_n_pre=nullptr, bool download=true, size_t cap_out=0, const uint8_t* d_cluster_ok=nullptr) {
+__host__ inline void matrix_gpu_vector_topk_dev_fp16_ivf(const __half* d_vecs, const float* d_query, const int* d_mask_or_null, const void* const* d_fcols, const M10Filter* d_fs, int fM, size_t N, size_t D, int K, VectorTopKHit* out, int* out_n, uint32_t* d_out_ids_pre=nullptr, float* d_out_scores_pre=nullptr, unsigned* d_out_n_pre=nullptr, bool download=true, size_t cap_out=0, const uint8_t* d_cluster_ok=nullptr) {
     if (out_n) *out_n = 0;
     if (N <= 0 || D <= 0 || K <= 0) return;
     if (K > 128) K = 128;
@@ -266,7 +276,7 @@ __host__ inline void matrix_gpu_vector_topk_dev_fp16_ivf(const __half* d_vecs, c
     if (!use_pre) { cudaFree(d_n); cudaFree(d_scores); cudaFree(d_ids); }
 }
 
-__host__ inline void matrix_gpu_vector_topk_dev_int8_ivf(const int8_t* d_vecs, const float* d_scales, float global_scale, const float* d_query, const int* d_mask_or_null, const uint64_t* const* d_fcols, const M10Filter* d_fs, int fM, size_t N, size_t D, int K, VectorTopKHit* out, int* out_n, uint32_t* d_out_ids_pre=nullptr, float* d_out_scores_pre=nullptr, unsigned* d_out_n_pre=nullptr, bool download=true, size_t cap_out=0, const uint8_t* d_cluster_ok=nullptr) {
+__host__ inline void matrix_gpu_vector_topk_dev_int8_ivf(const int8_t* d_vecs, const float* d_scales, float global_scale, const float* d_query, const int* d_mask_or_null, const void* const* d_fcols, const M10Filter* d_fs, int fM, size_t N, size_t D, int K, VectorTopKHit* out, int* out_n, uint32_t* d_out_ids_pre=nullptr, float* d_out_scores_pre=nullptr, unsigned* d_out_n_pre=nullptr, bool download=true, size_t cap_out=0, const uint8_t* d_cluster_ok=nullptr) {
     if (out_n) *out_n = 0;
     if (N <= 0 || D <= 0 || K <= 0) return;
     if (K > 128) K = 128;
@@ -311,7 +321,7 @@ __host__ inline void matrix_gpu_vector_topk_dev_int8_ivf(const int8_t* d_vecs, c
 
 __global__ void matrix_vector_topk_kernel_fp16_fused_clist(
     const __half* d_vecs, const float* d_query, const int* d_mask_or_null,
-    const uint64_t* const* d_fcols_or_null, const M10Filter* d_fs_or_null, int fM,
+    const void* const* d_fcols_or_null, const M10Filter* d_fs_or_null, int fM,
     size_t nrows, size_t dim, int k, bool cosine,
     uint32_t* out_row_ids, float* out_scores, unsigned* out_n, unsigned cand_cap,
     const uint32_t* d_probe_clusters, int nprobe, const uint32_t* d_ivf_off, const uint32_t* d_ivf_ids, const __half* d_ivf_vecs)
@@ -416,7 +426,12 @@ __global__ void matrix_vector_topk_kernel_fp16_fused_clist(
         if (pass && d_fs_or_null && fM > 0) {
             uint64_t rv[16];
             const int mm = fM > 16 ? 16 : fM;
-            for (int m = 0; m < mm; ++m) rv[m] = d_fcols_or_null[m][row];
+            for (int m = 0; m < mm; ++m) {
+                if (d_fs_or_null[m].dtype == 0 || d_fs_or_null[m].dtype == 1)
+                    rv[m] = (uint64_t)((const uint32_t*)d_fcols_or_null[m])[row];
+                else
+                    rv[m] = ((const uint64_t*)d_fcols_or_null[m])[row];
+            }
             if (!m10_eval_dnf(rv, d_fs_or_null, fM)) pass = false;
         }
         if (!pass) continue;
@@ -525,7 +540,7 @@ __global__ void matrix_vector_topk_kernel_fp16_fused_clist(
 
 __global__ void matrix_vector_topk_kernel_int8_fused_clist(
     const signed char* d_vecs, const float* d_scales, float global_scale, const float* d_query, const int* d_mask_or_null,
-    const uint64_t* const* d_fcols_or_null, const M10Filter* d_fs_or_null, int fM,
+    const void* const* d_fcols_or_null, const M10Filter* d_fs_or_null, int fM,
     size_t nrows, size_t dim, int k, bool cosine,
     uint32_t* out_row_ids, float* out_scores, unsigned* out_n, unsigned cand_cap,
     const uint32_t* d_probe_clusters, int nprobe, const uint32_t* d_ivf_off, const uint32_t* d_ivf_ids, const signed char* d_ivf_vecs, const float* d_ivf_scales)
@@ -630,7 +645,12 @@ __global__ void matrix_vector_topk_kernel_int8_fused_clist(
         if (pass && d_fs_or_null && fM > 0) {
             uint64_t rv[16];
             const int mm = fM > 16 ? 16 : fM;
-            for (int m = 0; m < mm; ++m) rv[m] = d_fcols_or_null[m][row];
+            for (int m = 0; m < mm; ++m) {
+                if (d_fs_or_null[m].dtype == 0 || d_fs_or_null[m].dtype == 1)
+                    rv[m] = (uint64_t)((const uint32_t*)d_fcols_or_null[m])[row];
+                else
+                    rv[m] = ((const uint64_t*)d_fcols_or_null[m])[row];
+            }
             if (!m10_eval_dnf(rv, d_fs_or_null, fM)) pass = false;
         }
         if (!pass) continue;
@@ -746,7 +766,7 @@ __global__ void matrix_vector_topk_kernel_int8_fused_clist(
 __host__ inline int m18_clist_grid(size_t N,int B){if(B<1)B=1;int g_max=(N+127)/128; if(g_max<1)g_max=1;int g=(1024+B-1)/B;if(g<8)g=8;if(g>64)g=64;if(g>g_max)g=g_max;return g;}
 
 
-__host__ inline bool matrix_gpu_vector_topk_dev_fp16_clist(const __half* d_vecs, const float* d_query, const int* d_mask_or_null, const uint64_t* const* d_fcols, const M10Filter* d_fs, int fM, size_t N, size_t D, int K, VectorTopKHit* out, int* out_n, uint32_t* d_out_ids_pre=nullptr, float* d_out_scores_pre=nullptr, unsigned* d_out_n_pre=nullptr, bool download=true, size_t cap_out=0, const uint32_t* d_probe_clusters=nullptr, int nprobe=0, const uint32_t* d_ivf_off=nullptr, const uint32_t* d_ivf_ids=nullptr, const __half* d_ivf_vecs_fp16=nullptr) {
+__host__ inline bool matrix_gpu_vector_topk_dev_fp16_clist(const __half* d_vecs, const float* d_query, const int* d_mask_or_null, const void* const* d_fcols, const M10Filter* d_fs, int fM, size_t N, size_t D, int K, VectorTopKHit* out, int* out_n, uint32_t* d_out_ids_pre=nullptr, float* d_out_scores_pre=nullptr, unsigned* d_out_n_pre=nullptr, bool download=true, size_t cap_out=0, const uint32_t* d_probe_clusters=nullptr, int nprobe=0, const uint32_t* d_ivf_off=nullptr, const uint32_t* d_ivf_ids=nullptr, const __half* d_ivf_vecs_fp16=nullptr) {
     if (N <= 0 || D <= 0 || K <= 0) { if (out_n) *out_n = 0; return true; }
     if (K > 128) K = 128;
     if (fM > 16) fM = 16;
@@ -808,7 +828,7 @@ __host__ inline bool matrix_gpu_vector_topk_dev_fp16_clist(const __half* d_vecs,
     return true;
 }
 
-__host__ inline bool matrix_gpu_vector_topk_dev_int8_clist(const int8_t* d_vecs, const float* d_scales, float global_scale, const float* d_query, const int* d_mask_or_null, const uint64_t* const* d_fcols, const M10Filter* d_fs, int fM, size_t N, size_t D, int K, VectorTopKHit* out, int* out_n, uint32_t* d_out_ids_pre=nullptr, float* d_out_scores_pre=nullptr, unsigned* d_out_n_pre=nullptr, bool download=true, size_t cap_out=0, const uint32_t* d_probe_clusters=nullptr, int nprobe=0, const uint32_t* d_ivf_off=nullptr, const uint32_t* d_ivf_ids=nullptr, const int8_t* d_ivf_vecs_int8=nullptr, const float* d_ivf_scales=nullptr) {
+__host__ inline bool matrix_gpu_vector_topk_dev_int8_clist(const int8_t* d_vecs, const float* d_scales, float global_scale, const float* d_query, const int* d_mask_or_null, const void* const* d_fcols, const M10Filter* d_fs, int fM, size_t N, size_t D, int K, VectorTopKHit* out, int* out_n, uint32_t* d_out_ids_pre=nullptr, float* d_out_scores_pre=nullptr, unsigned* d_out_n_pre=nullptr, bool download=true, size_t cap_out=0, const uint32_t* d_probe_clusters=nullptr, int nprobe=0, const uint32_t* d_ivf_off=nullptr, const uint32_t* d_ivf_ids=nullptr, const int8_t* d_ivf_vecs_int8=nullptr, const float* d_ivf_scales=nullptr) {
     if (N <= 0 || D <= 0 || K <= 0) { if (out_n) *out_n = 0; return true; }
     if (K > 128) K = 128;
     if (fM > 16) fM = 16;
@@ -879,7 +899,7 @@ __host__ inline bool matrix_gpu_vector_topk_dev_int8_clist(const int8_t* d_vecs,
 __global__ void matrix_vector_topk_kernel_fp16_fused_clist_batched(
     const __half* d_vecs, const float* d_queries, int B, int nprobe_pad,
     const int* d_mask_or_null,
-    const uint64_t* const* d_fcols_or_null, const M10Filter* d_fs_or_null, int fM,
+    const void* const* d_fcols_or_null, const M10Filter* d_fs_or_null, int fM,
     size_t nrows, size_t dim, int k, bool cosine,
     uint32_t* out_row_ids, float* out_scores, unsigned* out_n, unsigned cand_cap,
     const uint32_t* d_probe_all, int nprobe, const uint32_t* d_ivf_off, const uint32_t* d_ivf_ids, const __half* d_ivf_vecs)
@@ -991,7 +1011,12 @@ __global__ void matrix_vector_topk_kernel_fp16_fused_clist_batched(
         if (pass && d_fs_or_null && fM > 0) {
             uint64_t rv[16];
             const int mm = fM > 16 ? 16 : fM;
-            for (int m = 0; m < mm; ++m) rv[m] = d_fcols_or_null[m][row];
+            for (int m = 0; m < mm; ++m) {
+                if (d_fs_or_null[m].dtype == 0 || d_fs_or_null[m].dtype == 1)
+                    rv[m] = (uint64_t)((const uint32_t*)d_fcols_or_null[m])[row];
+                else
+                    rv[m] = ((const uint64_t*)d_fcols_or_null[m])[row];
+            }
             if (!m10_eval_dnf(rv, d_fs_or_null, fM)) pass = false;
         }
         if (!pass) continue;
@@ -1102,7 +1127,7 @@ __global__ void matrix_vector_topk_kernel_int8_fused_clist_batched(
     const signed char* d_vecs, const float* d_scales, float global_scale,
     const float* d_queries, int B, int nprobe_pad,
     const int* d_mask_or_null,
-    const uint64_t* const* d_fcols_or_null, const M10Filter* d_fs_or_null, int fM,
+    const void* const* d_fcols_or_null, const M10Filter* d_fs_or_null, int fM,
     size_t nrows, size_t dim, int k, bool cosine,
     uint32_t* out_row_ids, float* out_scores, unsigned* out_n, unsigned cand_cap,
     const uint32_t* d_probe_all, int nprobe, const uint32_t* d_ivf_off, const uint32_t* d_ivf_ids, const signed char* d_ivf_vecs, const float* d_ivf_scales)
@@ -1215,7 +1240,12 @@ __global__ void matrix_vector_topk_kernel_int8_fused_clist_batched(
         if (pass && d_fs_or_null && fM > 0) {
             uint64_t rv[16];
             const int mm = fM > 16 ? 16 : fM;
-            for (int m = 0; m < mm; ++m) rv[m] = d_fcols_or_null[m][row];
+            for (int m = 0; m < mm; ++m) {
+                if (d_fs_or_null[m].dtype == 0 || d_fs_or_null[m].dtype == 1)
+                    rv[m] = (uint64_t)((const uint32_t*)d_fcols_or_null[m])[row];
+                else
+                    rv[m] = ((const uint64_t*)d_fcols_or_null[m])[row];
+            }
             if (!m10_eval_dnf(rv, d_fs_or_null, fM)) pass = false;
         }
         if (!pass) continue;
@@ -1329,7 +1359,7 @@ __global__ void matrix_vector_topk_kernel_int8_fused_clist_batched(
 
 __host__ inline bool matrix_gpu_vector_topk_dev_fp16_clist_batched(
     const __half* d_vecs, const float* d_queries, int B, int nprobe_pad,
-    const int* d_mask_or_null, const uint64_t* const* d_fcols, const M10Filter* d_fs, int fM,
+    const int* d_mask_or_null, const void* const* d_fcols, const M10Filter* d_fs, int fM,
     size_t N, size_t D, int K, VectorTopKHit* out, int* out_n,
     uint32_t* d_out_ids_pre=nullptr, float* d_out_scores_pre=nullptr, unsigned* d_out_n_pre=nullptr,
     bool download=true, size_t cap_out=0,
@@ -1414,7 +1444,7 @@ __host__ inline bool matrix_gpu_vector_topk_dev_fp16_clist_batched(
 __host__ inline bool matrix_gpu_vector_topk_dev_int8_clist_batched(
     const int8_t* d_vecs, const float* d_scales, float global_scale,
     const float* d_queries, int B, int nprobe_pad,
-    const int* d_mask_or_null, const uint64_t* const* d_fcols, const M10Filter* d_fs, int fM,
+    const int* d_mask_or_null, const void* const* d_fcols, const M10Filter* d_fs, int fM,
     size_t N, size_t D, int K, VectorTopKHit* out, int* out_n,
     uint32_t* d_out_ids_pre=nullptr, float* d_out_scores_pre=nullptr, unsigned* d_out_n_pre=nullptr,
     bool download=true, size_t cap_out=0,
@@ -1600,6 +1630,29 @@ __global__ void m21_dequant_int8_to_fp16_kernel(
         const size_t r = idx / (size_t)dim;
         const float sc = scales ? scales[r] : 1.0f;
         dst[idx] = __float2half(sc * (float)src[idx]);
+    }
+}
+
+__global__ void m21_f32_to_fp16_kernel(const float* src, __half* dst, size_t n)
+{
+    const size_t stride = (size_t)gridDim.x * (size_t)blockDim.x;
+    for (size_t idx = (size_t)blockIdx.x * (size_t)blockDim.x + (size_t)threadIdx.x;
+         idx < n; idx += stride) {
+        dst[idx] = __float2half(src[idx]);
+    }
+}
+
+__global__ void m21_gather_q_fp16_kernel(const __half* d_q_all, const int* d_qids,
+    int m_c, int dim, __half* d_qc)
+{
+    const size_t total = (size_t)m_c * (size_t)dim;
+    const size_t stride = (size_t)gridDim.x * (size_t)blockDim.x;
+    for (size_t idx = (size_t)blockIdx.x * (size_t)blockDim.x + (size_t)threadIdx.x;
+         idx < total; idx += stride) {
+        const int row = (int)(idx / (size_t)dim);
+        const int col = (int)(idx % (size_t)dim);
+        const int q = d_qids[row];
+        d_qc[idx] = d_q_all[(size_t)q * (size_t)dim + (size_t)col];
     }
 }
 

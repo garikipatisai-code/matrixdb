@@ -75,6 +75,7 @@ struct M12Table {
     DeltaBuffer delta_;               // M20 B1a: append-only delta (no rebuild)
     std::vector<char> tomb_;          // M20 B1a: tombstone bitmap (1=deleted)
     void* d_tomb_ = nullptr;          // M20 B1a: device tombstone mirror (1 byte/row)
+    size_t tomb_count_ = 0;           // M20 G1: live tombstone count (avoids empty() sync on hot path)
     // M18 IVF-Flat (additive). Centroids/ids/offsets live on DEVICE.
     bool ivf_built = false;
     int ivf_nlist = 0;
@@ -830,6 +831,7 @@ private:
         table->delta_.clearOnCompact();
         table->delta_.base_rows = 0;
         table->tomb_.clear();
+        table->tomb_count_ = 0;
 #if defined(MATRIX_USE_CUDA)
         if (table->d_tomb_) { cudaFree(table->d_tomb_); table->d_tomb_ = nullptr; }
         if (table->ivf_centroids_d) { cudaFree(table->ivf_centroids_d); table->ivf_centroids_d = nullptr; }
@@ -1241,6 +1243,7 @@ if (true) { if (mw->comp && colp->size_bytes()/rows==4) mw->comp->compact_once((
         table->delta_.nrows_ = 0;
         table->delta_.base_rows = new_rows;
         table->tomb_.assign(new_rows, 0);
+        table->tomb_count_ = 0;
 #if defined(MATRIX_USE_CUDA)
         if (table->d_tomb_) { cudaFree(table->d_tomb_); table->d_tomb_ = nullptr; }
         if (new_rows > 0) {
@@ -1775,6 +1778,7 @@ if (true) { if (mw->comp && colp->size_bytes()/rows==4) mw->comp->compact_once((
             table->delta_.clearOnCompact();
             table->delta_.base_rows = total2;
             table->tomb_.assign((size_t)total2, 0);
+            table->tomb_count_ = 0;
             #if defined(MATRIX_USE_CUDA)
             if (table->d_tomb_) { cudaFree(table->d_tomb_); table->d_tomb_ = nullptr; }
             if (table->ivf_centroids_d) { cudaFree(table->ivf_centroids_d); table->ivf_centroids_d = nullptr; }
@@ -1820,6 +1824,7 @@ if (true) { if (mw->comp && colp->size_bytes()/rows==4) mw->comp->compact_once((
                 }
             }
             table->tomb_.clear();
+            table->tomb_count_ = 0;
 #if defined(MATRIX_USE_CUDA)
             if (table->d_tomb_) { cudaFree(table->d_tomb_); table->d_tomb_ = nullptr; }
 #endif
@@ -2118,6 +2123,7 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
         table->delta_.clearOnCompact();
         table->delta_.base_rows = total;
         table->tomb_.assign((size_t)total, 0);
+        table->tomb_count_ = 0;
 #if defined(MATRIX_USE_CUDA)
         if (table->d_tomb_) { cudaFree(table->d_tomb_); table->d_tomb_ = nullptr; }
         if (table->ivf_built) {
@@ -3062,10 +3068,10 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
     std::string run_batched_core(M12Table& table, VectorColumn* vec, size_t dim, size_t rows,
                                  const std::vector<std::vector<float>>& queries_in, int k,
                                  const std::string& quant, bool cosine, int nprobe_req,
-                                 const std::vector<const uint64_t*>& fptrs,
+                                 const std::vector<const void*>& fptrs,
                                  const std::vector<M10Filter>& fs,
                                  const std::vector<std::string>& fnames,
-                                 const uint64_t* const* d_fptrs, const M10Filter* d_fs, int fM,
+                                 const void* const* d_fptrs, const M10Filter* d_fs, int fM,
                                  int* d_mask,
                                  std::vector<std::vector<std::pair<float,uint32_t>>>& out_hits,
                                  double& total_gpu_ms_out,
@@ -3244,13 +3250,14 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
                     }
                     float* d_tk_s = nullptr;
                     uint32_t* d_tk_i = nullptr;
-                    int* d_qids_c = nullptr;
+                    int* d_all_qids = nullptr;
+                    __half* d_q_all_fp16 = nullptr;
                     cudaError_t _ae = cudaMalloc(&d_tk_s, (size_t)B * (size_t)k * sizeof(float));
                     if (_ae == cudaSuccess) _ae = cudaMalloc(&d_tk_i, (size_t)B * (size_t)k * sizeof(uint32_t));
-                    if (_ae == cudaSuccess) _ae = cudaMalloc(&d_qids_c, (size_t)B * sizeof(int));
+                    if (_ae == cudaSuccess) _ae = cudaMalloc(&d_q_all_fp16, (size_t)B * (size_t)ivfD * sizeof(__half));
                     if (_ae != cudaSuccess) {
                         // fail-loud OOM: free partials, do not fall back
-                        cudaFree(d_qids_c); cudaFree(d_tk_i); cudaFree(d_tk_s);
+                        cudaFree(d_q_all_fp16); cudaFree(d_tk_i); cudaFree(d_tk_s);
                         return "batched_core: tensor alloc failed OOM 400";
                     }
                     if (!_fallback) {
@@ -3262,28 +3269,52 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
                             if (_me != cudaSuccess) _fallback = true;
                         }
                     }
+                    // Convert ALL B×D queries to FP16 once (d_queries is contiguous float B*ivfD)
+                    if (!_fallback) {
+                        size_t _qn = (size_t)B * (size_t)ivfD;
+                        int _qblocks = (int)((_qn + 255) / 256);
+                        if (_qblocks > 1024) _qblocks = 1024;
+                        if (_qblocks < 1) _qblocks = 1;
+                        m21_f32_to_fp16_kernel<<<_qblocks, 256>>>(d_queries, d_q_all_fp16, _qn);
+                        cudaError_t _qce = cudaGetLastError();
+                        if (_qce != cudaSuccess) _fallback = true;
+                    }
+                    // Flatten cluster_qids into ONE contiguous array + offsets (one H2D)
+                    std::vector<int> h_all_qids;
+                    std::vector<int> h_qoff((size_t)nlist + 1, 0);
+                    if (!_fallback) {
+                        size_t _total_q = 0;
+                        for (int _cc = 0; _cc < nlist; ++_cc) _total_q += cluster_qids[(size_t)_cc].size();
+                        h_all_qids.resize(_total_q);
+                        size_t _p = 0;
+                        for (int _cc = 0; _cc < nlist; ++_cc) {
+                            h_qoff[(size_t)_cc] = (int)_p;
+                            const auto& _qv = cluster_qids[(size_t)_cc];
+                            if (!_qv.empty()) {
+                                std::memcpy(h_all_qids.data() + _p, _qv.data(), _qv.size() * sizeof(int));
+                                _p += _qv.size();
+                            }
+                        }
+                        h_qoff[(size_t)nlist] = (int)_p;
+                        cudaError_t _aqe = cudaMalloc(&d_all_qids, h_all_qids.size() * sizeof(int));
+                        if (_aqe != cudaSuccess) { _fallback = true; d_all_qids = nullptr; }
+                        else if (!h_all_qids.empty()) {
+                            cudaError_t _aqc = cudaMemcpy(d_all_qids, h_all_qids.data(), h_all_qids.size() * sizeof(int), cudaMemcpyHostToDevice);
+                            if (_aqc != cudaSuccess) _fallback = true;
+                        }
+                    }
                     bool _tr = (getenv("M24_TENSOR_TRACE")!=nullptr);
                     for (int c = 0; c < nlist && !_fallback; ++c) {
-                        const auto& qids = cluster_qids[(size_t)c];
-                        if (qids.empty()) continue;
-                        int m_c = (int)qids.size();
+                        int qoff = h_qoff[(size_t)c];
+                        int m_c = h_qoff[(size_t)c + 1] - qoff;
+                        if (m_c <= 0) continue;
                         uint32_t s = h_off[(size_t)c];
                         uint32_t e = h_off[(size_t)c + 1];
                         int n_c = (int)(e - s);
                         if (n_c <= 0) continue;
                         if(_tr && c<3){fprintf(stderr,"TENSOR c=%d m_c=%d n_c=%d K=%d B=%d\n",c,m_c,n_c,ivfD,B);fflush(stderr);}
 
-                        // pack queries FP16
-                        std::vector<__half> h_qpack((size_t)m_c * (size_t)ivfD);
-                        for (int qi_idx = 0; qi_idx < m_c; ++qi_idx) {
-                            int qi = qids[qi_idx];
-                            for (int d = 0; d < ivfD; ++d) {
-                                h_qpack[(size_t)qi_idx * (size_t)ivfD + (size_t)d] = __float2half(queries[(size_t)qi][(size_t)d]);
-                            }
-                        }
-
                         // cluster FP16 pointer (zero-copy for FP16; GPU-resident dequant for INT8)
-                        const size_t bytes_q = (size_t)m_c * (size_t)ivfD * sizeof(__half);
                         const __half* d_cl_use = nullptr;
                         if (_is_fp16) {
                             d_cl_use = (const __half*)_cc.fp16 + (size_t)s * (size_t)ivfD;
@@ -3299,9 +3330,16 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
                             if (_dqe != cudaSuccess) { _fallback = true; break; }
                             d_cl_use = d_cl;
                         }
-                        if(_tr && c<3){fprintf(stderr,"TENSOR pre-qc c=%d\n",c);fflush(stderr);}
-                        cudaError_t _cqp = cudaMemcpy(d_qc, h_qpack.data(), bytes_q, cudaMemcpyHostToDevice);
-                        if (_cqp != cudaSuccess) return std::string("batched_core: tensor H2D q failed err=") + std::to_string((int)_cqp);
+                        // Gather queries for this cluster on GPU (no host pack, no H2D per cluster)
+                        {
+                            size_t _gn = (size_t)m_c * (size_t)ivfD;
+                            int _gblocks = (int)((_gn + 255) / 256);
+                            if (_gblocks > 1024) _gblocks = 1024;
+                            if (_gblocks < 1) _gblocks = 1;
+                            m21_gather_q_fp16_kernel<<<_gblocks, 256>>>(d_q_all_fp16, d_all_qids + qoff, m_c, ivfD, d_qc);
+                            cudaError_t _gqe = cudaGetLastError();
+                            if (_gqe != cudaSuccess) { _fallback = true; break; }
+                        }
 
                         {
                             std::lock_guard<std::mutex> _lg(cublas_mu_);
@@ -3321,12 +3359,9 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
                             if (_gs != CUBLAS_STATUS_SUCCESS) return std::string("batched_core: tensor cublasGemmEx failed st=") + std::to_string((int)_gs);
                         }
 
-                        // H2D qids only; ivf_ids_d stays on GPU (M21c)
-                        if(_tr && c<3){fprintf(stderr,"TENSOR pre-qids c=%d\n",c);fflush(stderr);}
-                        cudaError_t _qids = cudaMemcpy(d_qids_c, qids.data(), (size_t)m_c * sizeof(int), cudaMemcpyHostToDevice);
-                        if (_qids != cudaSuccess) { _fallback = true; break; }
+                        // qids already on device (d_all_qids+qoff); ivf_ids_d stays on GPU (M21c)
                         if(_tr && c<3){fprintf(stderr,"TENSOR pre-merge c=%d\n",c);fflush(stderr);}
-                        m21_tensor_topk_merge_kernel<<<m_c, 128>>>(d_scc, table.ivf_ids_d + s, d_qids_c, n_c, m_c, k, d_tk_s, d_tk_i);
+                        m21_tensor_topk_merge_kernel<<<m_c, 128>>>(d_scc, table.ivf_ids_d + s, d_all_qids + qoff, n_c, m_c, k, d_tk_s, d_tk_i);
                         cudaError_t _le = cudaGetLastError();
                         if (_le != cudaSuccess) { _fallback = true; break; } // fallback: per-cluster kernel launch failed; fall through to clist path
                     }
@@ -3403,10 +3438,10 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
 
                     const auto t1 = std::chrono::high_resolution_clock::now();
                     total_gpu_ms_out = std::chrono::duration<double, std::milli>(t1 - t0).count();
-                    cudaFree(d_qids_c); cudaFree(d_tk_i); cudaFree(d_tk_s);
+                    cudaFree(d_all_qids); cudaFree(d_q_all_fp16); cudaFree(d_tk_i); cudaFree(d_tk_s);
                     return "";
                     }
-                    cudaFree(d_qids_c); cudaFree(d_tk_i); cudaFree(d_tk_s);
+                    cudaFree(d_all_qids); cudaFree(d_q_all_fp16); cudaFree(d_tk_i); cudaFree(d_tk_s);
                 }
             }
             // fall through to existing clist_batched path below
@@ -3482,7 +3517,7 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
             if (quant == "fp16") {
                 if (!matrix_gpu_vector_topk_dev_fp16_clist_batched(
                     (const __half*)vec->device_fp16(), d_queries, B, np,
-                    d_mask, (const uint64_t* const*)d_fptrs, d_fs, fM,
+                    d_mask, (const void* const*)d_fptrs, d_fs, fM,
                     rows, dim, k, out.data(), out_n.data(),
                     nullptr, nullptr, nullptr, true, cand,
                     d_probe_all, np, table.ivf_off_d, table.ivf_ids_d)) {
@@ -3492,7 +3527,7 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
                 if (!matrix_gpu_vector_topk_dev_int8_clist_batched(
                     (const int8_t*)vec->device_int8(), vec->scale(), vec->global_scale(),
                     d_queries, B, np,
-                    d_mask, (const uint64_t* const*)d_fptrs, d_fs, fM,
+                    d_mask, (const void* const*)d_fptrs, d_fs, fM,
                     rows, dim, k, out.data(), out_n.data(),
                     nullptr, nullptr, nullptr, true, cand,
                     d_probe_all, np, table.ivf_off_d, table.ivf_ids_d)) {
@@ -3733,10 +3768,10 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
     std::string run_one_search(M12Table& table, VectorColumn* vec, size_t dim, size_t rows,
                                std::vector<float> query, int k, const std::string& quant,
                                bool cosine, int nprobe_req,
-                               const std::vector<const uint64_t*>& fptrs,
+                               const std::vector<const void*>& fptrs,
                                const std::vector<M10Filter>& fs,
                                const std::vector<std::string>& fnames,
-                               const uint64_t* const* d_fptrs, const M10Filter* d_fs, int fM,
+                               const void* const* d_fptrs, const M10Filter* d_fs, int fM,
                                int* d_mask,
                                std::vector<std::pair<float,uint32_t>>& hits,
                                double& gpu_ms_out,
@@ -3871,15 +3906,15 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
             std::vector<VectorTopKHit> out(cand); int on = 0;
             if (quant == "fp16") {
                 if (use_ivf) {
-                    if (!matrix_gpu_vector_topk_dev_fp16_clist((const __half*)vec->device_fp16(), d_query, d_mask, (const uint64_t* const*)d_fptrs, d_fs, fM, rows, dim, k, out.data(), &on, nullptr, nullptr, nullptr, true, cand, d_probe_clusters, np, table.ivf_off_d, table.ivf_ids_d)) { cleanup_all(); return "vector_search: fp16_clist cudaMalloc/cudaMemcpy failed"; }
+                    if (!matrix_gpu_vector_topk_dev_fp16_clist((const __half*)vec->device_fp16(), d_query, d_mask, (const void* const*)d_fptrs, d_fs, fM, rows, dim, k, out.data(), &on, nullptr, nullptr, nullptr, true, cand, d_probe_clusters, np, table.ivf_off_d, table.ivf_ids_d)) { cleanup_all(); return "vector_search: fp16_clist cudaMalloc/cudaMemcpy failed"; }
                 } else {
-                    if (!matrix_gpu_vector_topk_dev_fp16_devfilt((const __half*)vec->device_fp16(), d_query, d_mask, (const uint64_t* const*)d_fptrs, d_fs, fM, rows, dim, k, out.data(), &on, nullptr, nullptr, nullptr, true, cand)) { cleanup_all(); return "vector_search: fp16_devfilt cudaMalloc/cudaMemcpy failed"; }
+                    if (!matrix_gpu_vector_topk_dev_fp16_devfilt((const __half*)vec->device_fp16(), d_query, d_mask, (const void* const*)d_fptrs, d_fs, fM, rows, dim, k, out.data(), &on, nullptr, nullptr, nullptr, true, cand)) { cleanup_all(); return "vector_search: fp16_devfilt cudaMalloc/cudaMemcpy failed"; }
                 }
             } else {
                 if (use_ivf) {
-                    if (!matrix_gpu_vector_topk_dev_int8_clist((const int8_t*)vec->device_int8(), vec->scale(), vec->global_scale(), d_query, d_mask, (const uint64_t* const*)d_fptrs, d_fs, fM, rows, dim, k, out.data(), &on, nullptr, nullptr, nullptr, true, cand, d_probe_clusters, np, table.ivf_off_d, table.ivf_ids_d)) { cleanup_all(); return "vector_search: int8_clist cudaMalloc/cudaMemcpy failed"; }
+                    if (!matrix_gpu_vector_topk_dev_int8_clist((const int8_t*)vec->device_int8(), vec->scale(), vec->global_scale(), d_query, d_mask, (const void* const*)d_fptrs, d_fs, fM, rows, dim, k, out.data(), &on, nullptr, nullptr, nullptr, true, cand, d_probe_clusters, np, table.ivf_off_d, table.ivf_ids_d)) { cleanup_all(); return "vector_search: int8_clist cudaMalloc/cudaMemcpy failed"; }
                 } else {
-                    if (!matrix_gpu_vector_topk_dev_int8_devfilt((const int8_t*)vec->device_int8(), vec->scale(), vec->global_scale(), d_query, d_mask, (const uint64_t* const*)d_fptrs, d_fs, fM, rows, dim, k, out.data(), &on, nullptr, nullptr, nullptr, true, cand)) { cleanup_all(); return "vector_search: int8_devfilt cudaMalloc/cudaMemcpy failed"; }
+                    if (!matrix_gpu_vector_topk_dev_int8_devfilt((const int8_t*)vec->device_int8(), vec->scale(), vec->global_scale(), d_query, d_mask, (const void* const*)d_fptrs, d_fs, fM, rows, dim, k, out.data(), &on, nullptr, nullptr, nullptr, true, cand)) { cleanup_all(); return "vector_search: int8_devfilt cudaMalloc/cudaMemcpy failed"; }
                 }
             }
             hits.reserve((size_t)on);
@@ -3887,7 +3922,7 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
         } else {
             // d_ids/d_scores/d_n carved from pool (no per-request alloc)
             if (!matrix_gpu_vector_topk_dev_mand_devfilt(vec->device_ptr(), rows, dim,
-                                                    (const uint64_t* const*)d_fptrs, d_fs, fM,
+                                                    (const void* const*)d_fptrs, d_fs, fM,
                                                     d_query, k, false, d_ids, d_scores, d_n, d_mask)) {
                 /* pooled */ cleanup_all();
                 return "vector_search: mand_devfilt cudaMalloc/cudaMemcpy failed";
@@ -4329,7 +4364,7 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
                         qnorms.push_back(std::move(qq));
                     }
                     // filters
-                    std::vector<const uint64_t*> fptrs; std::vector<uint64_t*> widened_cols;
+                    std::vector<const void*> fptrs;
                     WGuard _wg;
                     std::vector<M10Filter> fs;
                     std::vector<std::string> fnames;
@@ -4360,40 +4395,42 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
                         else return "bad filter op";
                         if ((int)fs.size() >= 16) return "too many filters";
                         M10Filter mf{}; mf.group_id = gid;
-                        const uint64_t* colptr = nullptr;
+                        const void* colptr = nullptr;
                         uint8_t dtype = 0;
                         auto dit = table->dicts.find(col);
                         auto mit = table->meta.find(col);
                         if (dit != table->dicts.end()) {
                             dtype = 0;
-                            const uint32_t* _src = (const uint32_t*)dit->second->codes.device_ptr();
-                            const size_t _base_n = (table->delta_.nrows_ > 0) ? (size_t)table->delta_.base_rows : (size_t)table->rows;
-                            const size_t _n = table->rows;
-                            if ((_wg.v.size() + 1) * _n * sizeof(uint64_t) > (512ULL<<20)) return "filter: pool cap exceeded";
-                            uint64_t* _dst = nullptr;
-                            cudaError_t _cew = cudaMalloc((void**)&_dst, _n * sizeof(uint64_t));
-                            if (_cew != cudaSuccess) return "OOM 400";
-                            std::vector<uint32_t> _h32(_base_n);
-                            _cew = cudaMemcpy(_h32.data(), _src, _base_n * sizeof(uint32_t), cudaMemcpyDeviceToHost);
-                            if (_cew != cudaSuccess) { cudaFree(_dst); return "cudaMemcpy failed"; }
-                            std::vector<uint64_t> _h64(_n);
-                            for (size_t _i = 0; _i < _base_n; ++_i) _h64[_i] = _h32[_i];
-                            if (table->delta_.nrows_ > 0 && !table->delta_.col_order.empty()) {
-                                size_t _coff = (size_t)-1;
-                                for (size_t _ci = 0; _ci < table->delta_.col_order.size(); ++_ci) if (table->delta_.col_order[_ci] == col) { _coff = _ci; break; }
-                                if (_coff != (size_t)-1) {
-                                    const size_t _stride = table->delta_.col_order.size();
-                                    for (size_t _di = 0; _di < table->delta_.nrows_; ++_di) {
-                                        size_t _off = _di * _stride + _coff;
-                                        uint32_t _v = (_off < table->delta_.u32meta.size()) ? table->delta_.u32meta[_off] : 0u;
-                                        _h64[_base_n + _di] = _v;
+                            if (table->delta_.nrows_ == 0) {
+                                colptr = (const void*)dit->second->codes.device_ptr();
+                            } else {
+                                const uint32_t* _src = (const uint32_t*)dit->second->codes.device_ptr();
+                                const size_t _base_n = (size_t)table->delta_.base_rows;
+                                const size_t _n = table->rows;
+                                if ((_wg.v.size() + 1) * _n * sizeof(uint32_t) > (512ULL<<20)) return "filter: pool cap exceeded";
+                                uint32_t* _dst = nullptr;
+                                cudaError_t _cew = cudaMalloc((void**)&_dst, _n * sizeof(uint32_t));
+                                if (_cew != cudaSuccess) return "OOM 400";
+                                std::vector<uint32_t> _h(_n);
+                                _cew = cudaMemcpy(_h.data(), _src, _base_n * sizeof(uint32_t), cudaMemcpyDeviceToHost);
+                                if (_cew != cudaSuccess) { cudaFree(_dst); return "cudaMemcpy failed"; }
+                                if (!table->delta_.col_order.empty()) {
+                                    size_t _coff = (size_t)-1;
+                                    for (size_t _ci = 0; _ci < table->delta_.col_order.size(); ++_ci) if (table->delta_.col_order[_ci] == col) { _coff = _ci; break; }
+                                    if (_coff != (size_t)-1) {
+                                        const size_t _stride = table->delta_.col_order.size();
+                                        for (size_t _di = 0; _di < table->delta_.nrows_; ++_di) {
+                                            size_t _off = _di * _stride + _coff;
+                                            uint32_t _v = (_off < table->delta_.u32meta.size()) ? table->delta_.u32meta[_off] : 0u;
+                                            _h[_base_n + _di] = _v;
+                                        }
                                     }
                                 }
+                                _cew = cudaMemcpy(_dst, _h.data(), _n * sizeof(uint32_t), cudaMemcpyHostToDevice);
+                                if (_cew != cudaSuccess) { cudaFree(_dst); return "cudaMemcpy failed"; }
+                                colptr = (const void*)_dst;
+                                _wg.v.push_back(_dst);
                             }
-                            _cew = cudaMemcpy(_dst, _h64.data(), _n * sizeof(uint64_t), cudaMemcpyHostToDevice);
-                            if (_cew != cudaSuccess) { cudaFree(_dst); return "cudaMemcpy failed"; }
-                            colptr = (const uint64_t*)_dst;
-                            widened_cols.push_back(_dst); _wg.v.push_back(_dst);
                             if (kind == M10Filter::EQ || kind == M10Filter::NEQ) {
                                 const JVal* vv = getj(f, "value", "val");
                                 const uint32_t code = dit->second->id_of(jstr(vv));
@@ -4424,34 +4461,36 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
                             uint8_t md = (mdt != table->meta_dtype.end()) ? mdt->second : 0;
                             if (md == 0) {
                                 dtype = 0;
-                                const uint32_t* _src = (const uint32_t*)table->meta[col]->device_ptr();
-                                const size_t _base_n = (table->delta_.nrows_ > 0) ? (size_t)table->delta_.base_rows : (size_t)table->rows;
-                                const size_t _n = table->rows;
-                                if ((_wg.v.size() + 1) * _n * sizeof(uint64_t) > (512ULL<<20)) return "filter: pool cap exceeded";
-                                uint64_t* _dst = nullptr;
-                                cudaError_t _cew = cudaMalloc((void**)&_dst, _n * sizeof(uint64_t));
-                                if (_cew != cudaSuccess) return "OOM 400";
-                                std::vector<uint32_t> _h32(_base_n);
-                                _cew = cudaMemcpy(_h32.data(), _src, _base_n * sizeof(uint32_t), cudaMemcpyDeviceToHost);
-                                if (_cew != cudaSuccess) { cudaFree(_dst); return "cudaMemcpy failed"; }
-                                std::vector<uint64_t> _h64(_n);
-                                for (size_t _i = 0; _i < _base_n; ++_i) _h64[_i] = _h32[_i];
-                                if (table->delta_.nrows_ > 0 && !table->delta_.col_order.empty()) {
-                                    size_t _coff = (size_t)-1;
-                                    for (size_t _ci = 0; _ci < table->delta_.col_order.size(); ++_ci) if (table->delta_.col_order[_ci] == col) { _coff = _ci; break; }
-                                    if (_coff != (size_t)-1) {
-                                        const size_t _stride = table->delta_.col_order.size();
-                                        for (size_t _di = 0; _di < table->delta_.nrows_; ++_di) {
-                                            size_t _off = _di * _stride + _coff;
-                                            uint32_t _v = (_off < table->delta_.u32meta.size()) ? table->delta_.u32meta[_off] : 0u;
-                                            _h64[_base_n + _di] = _v;
+                                if (table->delta_.nrows_ == 0) {
+                                    colptr = (const void*)table->meta[col]->device_ptr();
+                                } else {
+                                    const uint32_t* _src = (const uint32_t*)table->meta[col]->device_ptr();
+                                    const size_t _base_n = (size_t)table->delta_.base_rows;
+                                    const size_t _n = table->rows;
+                                    if ((_wg.v.size() + 1) * _n * sizeof(uint32_t) > (512ULL<<20)) return "filter: pool cap exceeded";
+                                    uint32_t* _dst = nullptr;
+                                    cudaError_t _cew = cudaMalloc((void**)&_dst, _n * sizeof(uint32_t));
+                                    if (_cew != cudaSuccess) return "OOM 400";
+                                    std::vector<uint32_t> _h(_n);
+                                    _cew = cudaMemcpy(_h.data(), _src, _base_n * sizeof(uint32_t), cudaMemcpyDeviceToHost);
+                                    if (_cew != cudaSuccess) { cudaFree(_dst); return "cudaMemcpy failed"; }
+                                    if (!table->delta_.col_order.empty()) {
+                                        size_t _coff = (size_t)-1;
+                                        for (size_t _ci = 0; _ci < table->delta_.col_order.size(); ++_ci) if (table->delta_.col_order[_ci] == col) { _coff = _ci; break; }
+                                        if (_coff != (size_t)-1) {
+                                            const size_t _stride = table->delta_.col_order.size();
+                                            for (size_t _di = 0; _di < table->delta_.nrows_; ++_di) {
+                                                size_t _off = _di * _stride + _coff;
+                                                uint32_t _v = (_off < table->delta_.u32meta.size()) ? table->delta_.u32meta[_off] : 0u;
+                                                _h[_base_n + _di] = _v;
+                                            }
                                         }
                                     }
+                                    _cew = cudaMemcpy(_dst, _h.data(), _n * sizeof(uint32_t), cudaMemcpyHostToDevice);
+                                    if (_cew != cudaSuccess) { cudaFree(_dst); return "cudaMemcpy failed"; }
+                                    colptr = (const void*)_dst;
+                                    _wg.v.push_back(_dst);
                                 }
-                                _cew = cudaMemcpy(_dst, _h64.data(), _n * sizeof(uint64_t), cudaMemcpyHostToDevice);
-                                if (_cew != cudaSuccess) { cudaFree(_dst); return "cudaMemcpy failed"; }
-                                colptr = (const uint64_t*)_dst;
-                                widened_cols.push_back(_dst); _wg.v.push_back(_dst);
                                 if (kind == M10Filter::EQ || kind == M10Filter::NEQ) {
                                     const JVal* vv = getj(f, "value", "val");
                                     uint32_t v = 0; if (!j_u32(vv, v)) return "bad filter value";
@@ -4485,9 +4524,9 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
                                     }
                                 } else return "bad filter kind";
                             } else if (md == 2) {
-                                if (table->delta_.nrows_ > 0) return fail(400, "i64/f64 filter with live delta: compact first");
+                                if (table->delta_.nrows_ > 0) return "i64/f64 filter with live delta: compact first";
                                 dtype = 2;
-                                colptr = (const uint64_t*)table->meta[col]->device_ptr();
+                                colptr = (const void*)table->meta[col]->device_ptr();
                                 auto to_i64 = [&](const JVal* v) -> uint64_t { if (!v || v->t != JVal::NUM || !isfinite(v->num)) { fail(400, "bad number"); throw std::runtime_error("bad number"); } if (v->num < (double)INT64_MIN || v->num > (double)INT64_MAX || v->num != std::floor(v->num)) { fail(400, "bad number"); throw std::runtime_error("bad number"); } return (uint64_t)(int64_t)v->num; };
                                 if (kind == M10Filter::EQ || kind == M10Filter::NEQ) {
                                     const JVal* vv = getj(f, "value", "val");
@@ -4514,9 +4553,9 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
                                     for (size_t j = 0; j < vv->a.size(); ++j) mf.in_vals[j] = to_i64(&vv->a[j]);
                                 } else return "bad filter kind";
                             } else if (md == 3) {
-                                if (table->delta_.nrows_ > 0) return fail(400, "i64/f64 filter with live delta: compact first");
+                                if (table->delta_.nrows_ > 0) return "i64/f64 filter with live delta: compact first";
                                 dtype = 3;
-                                colptr = (const uint64_t*)table->meta[col]->device_ptr();
+                                colptr = (const void*)table->meta[col]->device_ptr();
                                 auto to_f64 = [&](const JVal* v) -> uint64_t { if (!v || v->t != JVal::NUM || !isfinite(v->num)) { fail(400, "bad number"); throw std::runtime_error("bad number"); } double d = v->num; uint64_t u; std::memcpy(&u, &d, sizeof(u)); return u; };
                                 if (kind == M10Filter::EQ || kind == M10Filter::NEQ) {
                                     const JVal* vv = getj(f, "value", "val");
@@ -4589,14 +4628,14 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
                     const size_t rows = table->rows;
                     const int fM = (int)fptrs.size();
                     int* d_mask = nullptr;
-                    if (!table->tomb_.empty()) {
+                    if (table->tomb_count_ > 0) {
                         if (!sync_tombstone_mask_locked(*table, &d_mask)) { MBResult e = make_err(400, "cudaMalloc failed"); for (auto& r : results) r = e; return; }
                     }
-                    uint64_t** d_fptrs = nullptr; M10Filter* d_fs = nullptr;
+                    void** d_fptrs = nullptr; M10Filter* d_fs = nullptr;
                     if (fM > 0) {
-                        cudaError_t ce = cudaMalloc(&d_fptrs, (size_t)fM * sizeof(uint64_t*));
+                        cudaError_t ce = cudaMalloc(&d_fptrs, (size_t)fM * sizeof(void*));
                         if (ce != cudaSuccess) { if (d_mask) cudaFree(d_mask); MBResult e = make_err(400, "cudaMalloc failed"); for (auto& r : results) r = e; return; }
-                        ce = cudaMemcpy(d_fptrs, fptrs.data(), (size_t)fM * sizeof(uint64_t*), cudaMemcpyHostToDevice);
+                        ce = cudaMemcpy(d_fptrs, fptrs.data(), (size_t)fM * sizeof(void*), cudaMemcpyHostToDevice);
                         if (ce != cudaSuccess) { cudaFree(d_fptrs); if (d_mask) cudaFree(d_mask); MBResult e = make_err(400, "cudaMemcpy failed"); for (auto& r : results) r = e; return; }
                         ce = cudaMalloc(&d_fs, (size_t)fM * sizeof(M10Filter));
                         if (ce != cudaSuccess) { cudaFree(d_fptrs); if (d_mask) cudaFree(d_mask); MBResult e = make_err(400, "cudaMalloc failed"); for (auto& r : results) r = e; return; }
@@ -4608,7 +4647,7 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
                     int nprobe_out = 0; bool use_ivf_out = false;
                     // qnorms already cosine-normalized; pass cosine=false to avoid double-normalize.
                     std::string serr = run_batched_core(*table, vec, dim, rows, qnorms, k0, quant, false, nprobe_req,
-                                                        fptrs, fs, fnames, (const uint64_t* const*)d_fptrs, d_fs, fM, d_mask,
+                                                        fptrs, fs, fnames, (const void* const*)d_fptrs, d_fs, fM, d_mask,
                                                         batched_hits, total_gpu_ms, nprobe_out, use_ivf_out, rerank_k0);
                     if (!serr.empty()) {
                         MBResult e = make_err(400, serr.c_str());
@@ -4760,7 +4799,7 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
                 for (float& v : query) v = (float)(v / nrm);
         }
          // filters (legacy <=4) + filter_groups (<=8 groups, total <=16): resolve each pred.
-         std::vector<const uint64_t*> fptrs; std::vector<uint64_t*> widened_cols;
+         std::vector<const void*> fptrs;
          WGuard _wg;
          std::vector<M10Filter> fs;
          std::vector<std::string> fnames;
@@ -4791,40 +4830,42 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
              else return fail(400, "bad filter op");
              if ((int)fs.size() >= 16) return fail(400, "too many filters");
              M10Filter mf{}; mf.group_id = gid;
-             const uint64_t* colptr = nullptr;
+             const void* colptr = nullptr;
              uint8_t dtype = 0;
              auto dit = table->dicts.find(col);
              auto mit = table->meta.find(col);
              if (dit != table->dicts.end()) {
                  dtype = 0;
-                 const uint32_t* _src = (const uint32_t*)dit->second->codes.device_ptr();
-                 const size_t _base_n = (table->delta_.nrows_ > 0) ? (size_t)table->delta_.base_rows : (size_t)table->rows;
-                 const size_t _n = table->rows;
-                 if ((_wg.v.size() + 1) * _n * sizeof(uint64_t) > (512ULL<<20)) return fail(400, "filter: pool cap exceeded");
-                 uint64_t* _dst = nullptr;
-                 cudaError_t _cew = cudaMalloc((void**)&_dst, _n * sizeof(uint64_t));
-                 if (_cew != cudaSuccess) return fail(400, "OOM 400");
-                 std::vector<uint32_t> _h32(_base_n);
-                 _cew = cudaMemcpy(_h32.data(), _src, _base_n * sizeof(uint32_t), cudaMemcpyDeviceToHost);
-                 if (_cew != cudaSuccess) { cudaFree(_dst); return fail(400, "cudaMemcpy failed"); }
-                 std::vector<uint64_t> _h64(_n);
-                 for (size_t _i = 0; _i < _base_n; ++_i) _h64[_i] = _h32[_i];
-                 if (table->delta_.nrows_ > 0 && !table->delta_.col_order.empty()) {
-                     size_t _coff = (size_t)-1;
-                     for (size_t _ci = 0; _ci < table->delta_.col_order.size(); ++_ci) if (table->delta_.col_order[_ci] == col) { _coff = _ci; break; }
-                     if (_coff != (size_t)-1) {
-                         const size_t _stride = table->delta_.col_order.size();
-                         for (size_t _di = 0; _di < table->delta_.nrows_; ++_di) {
-                             size_t _off = _di * _stride + _coff;
-                             uint32_t _v = (_off < table->delta_.u32meta.size()) ? table->delta_.u32meta[_off] : 0u;
-                             _h64[_base_n + _di] = _v;
+                 if (table->delta_.nrows_ == 0) {
+                     colptr = (const void*)dit->second->codes.device_ptr();
+                 } else {
+                     const uint32_t* _src = (const uint32_t*)dit->second->codes.device_ptr();
+                     const size_t _base_n = (size_t)table->delta_.base_rows;
+                     const size_t _n = table->rows;
+                     if ((_wg.v.size() + 1) * _n * sizeof(uint32_t) > (512ULL<<20)) return fail(400, "filter: pool cap exceeded");
+                     uint32_t* _dst = nullptr;
+                     cudaError_t _cew = cudaMalloc((void**)&_dst, _n * sizeof(uint32_t));
+                     if (_cew != cudaSuccess) return fail(400, "OOM 400");
+                     std::vector<uint32_t> _h(_n);
+                     _cew = cudaMemcpy(_h.data(), _src, _base_n * sizeof(uint32_t), cudaMemcpyDeviceToHost);
+                     if (_cew != cudaSuccess) { cudaFree(_dst); return fail(400, "cudaMemcpy failed"); }
+                     if (!table->delta_.col_order.empty()) {
+                         size_t _coff = (size_t)-1;
+                         for (size_t _ci = 0; _ci < table->delta_.col_order.size(); ++_ci) if (table->delta_.col_order[_ci] == col) { _coff = _ci; break; }
+                         if (_coff != (size_t)-1) {
+                             const size_t _stride = table->delta_.col_order.size();
+                             for (size_t _di = 0; _di < table->delta_.nrows_; ++_di) {
+                                 size_t _off = _di * _stride + _coff;
+                                 uint32_t _v = (_off < table->delta_.u32meta.size()) ? table->delta_.u32meta[_off] : 0u;
+                                 _h[_base_n + _di] = _v;
+                             }
                          }
                      }
+                     _cew = cudaMemcpy(_dst, _h.data(), _n * sizeof(uint32_t), cudaMemcpyHostToDevice);
+                     if (_cew != cudaSuccess) { cudaFree(_dst); return fail(400, "cudaMemcpy failed"); }
+                     colptr = (const void*)_dst;
+                     _wg.v.push_back(_dst);
                  }
-                 _cew = cudaMemcpy(_dst, _h64.data(), _n * sizeof(uint64_t), cudaMemcpyHostToDevice);
-                 if (_cew != cudaSuccess) { cudaFree(_dst); return fail(400, "cudaMemcpy failed"); }
-                 colptr = (const uint64_t*)_dst;
-                 widened_cols.push_back(_dst); _wg.v.push_back(_dst);
                  if (kind == M10Filter::EQ || kind == M10Filter::NEQ) {
                      const JVal* vv = getj(f, "value", "val");
                      const uint32_t code = dit->second->id_of(jstr(vv));
@@ -4855,34 +4896,36 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
                  uint8_t md = (mdt != table->meta_dtype.end()) ? mdt->second : 0;
                  if (md == 0) {
                      dtype = 0;
-                     const uint32_t* _src = (const uint32_t*)table->meta[col]->device_ptr();
-                     const size_t _base_n = (table->delta_.nrows_ > 0) ? (size_t)table->delta_.base_rows : (size_t)table->rows;
-                     const size_t _n = table->rows;
-                     if ((_wg.v.size() + 1) * _n * sizeof(uint64_t) > (512ULL<<20)) return fail(400, "filter: pool cap exceeded");
-                     uint64_t* _dst = nullptr;
-                     cudaError_t _cew = cudaMalloc((void**)&_dst, _n * sizeof(uint64_t));
-                     if (_cew != cudaSuccess) return fail(400, "OOM 400");
-                     std::vector<uint32_t> _h32(_base_n);
-                     _cew = cudaMemcpy(_h32.data(), _src, _base_n * sizeof(uint32_t), cudaMemcpyDeviceToHost);
-                     if (_cew != cudaSuccess) { cudaFree(_dst); return fail(400, "cudaMemcpy failed"); }
-                     std::vector<uint64_t> _h64(_n);
-                     for (size_t _i = 0; _i < _base_n; ++_i) _h64[_i] = _h32[_i];
-                     if (table->delta_.nrows_ > 0 && !table->delta_.col_order.empty()) {
-                         size_t _coff = (size_t)-1;
-                         for (size_t _ci = 0; _ci < table->delta_.col_order.size(); ++_ci) if (table->delta_.col_order[_ci] == col) { _coff = _ci; break; }
-                         if (_coff != (size_t)-1) {
-                             const size_t _stride = table->delta_.col_order.size();
-                             for (size_t _di = 0; _di < table->delta_.nrows_; ++_di) {
-                                 size_t _off = _di * _stride + _coff;
-                                 uint32_t _v = (_off < table->delta_.u32meta.size()) ? table->delta_.u32meta[_off] : 0u;
-                                 _h64[_base_n + _di] = _v;
+                     if (table->delta_.nrows_ == 0) {
+                         colptr = (const void*)table->meta[col]->device_ptr();
+                     } else {
+                         const uint32_t* _src = (const uint32_t*)table->meta[col]->device_ptr();
+                         const size_t _base_n = (size_t)table->delta_.base_rows;
+                         const size_t _n = table->rows;
+                         if ((_wg.v.size() + 1) * _n * sizeof(uint32_t) > (512ULL<<20)) return fail(400, "filter: pool cap exceeded");
+                         uint32_t* _dst = nullptr;
+                         cudaError_t _cew = cudaMalloc((void**)&_dst, _n * sizeof(uint32_t));
+                         if (_cew != cudaSuccess) return fail(400, "OOM 400");
+                         std::vector<uint32_t> _h(_n);
+                         _cew = cudaMemcpy(_h.data(), _src, _base_n * sizeof(uint32_t), cudaMemcpyDeviceToHost);
+                         if (_cew != cudaSuccess) { cudaFree(_dst); return fail(400, "cudaMemcpy failed"); }
+                         if (!table->delta_.col_order.empty()) {
+                             size_t _coff = (size_t)-1;
+                             for (size_t _ci = 0; _ci < table->delta_.col_order.size(); ++_ci) if (table->delta_.col_order[_ci] == col) { _coff = _ci; break; }
+                             if (_coff != (size_t)-1) {
+                                 const size_t _stride = table->delta_.col_order.size();
+                                 for (size_t _di = 0; _di < table->delta_.nrows_; ++_di) {
+                                     size_t _off = _di * _stride + _coff;
+                                     uint32_t _v = (_off < table->delta_.u32meta.size()) ? table->delta_.u32meta[_off] : 0u;
+                                     _h[_base_n + _di] = _v;
+                                 }
                              }
                          }
+                         _cew = cudaMemcpy(_dst, _h.data(), _n * sizeof(uint32_t), cudaMemcpyHostToDevice);
+                         if (_cew != cudaSuccess) { cudaFree(_dst); return fail(400, "cudaMemcpy failed"); }
+                         colptr = (const void*)_dst;
+                         _wg.v.push_back(_dst);
                      }
-                     _cew = cudaMemcpy(_dst, _h64.data(), _n * sizeof(uint64_t), cudaMemcpyHostToDevice);
-                     if (_cew != cudaSuccess) { cudaFree(_dst); return fail(400, "cudaMemcpy failed"); }
-                     colptr = (const uint64_t*)_dst;
-                     widened_cols.push_back(_dst); _wg.v.push_back(_dst);
                      if (kind == M10Filter::EQ || kind == M10Filter::NEQ) {
                          const JVal* vv = getj(f, "value", "val");
                          uint32_t v = 0; if (!j_u32(vv, v)) return fail(400, "bad filter value");
@@ -4918,7 +4961,7 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
                  } else if (md == 2) {
                      if (table->delta_.nrows_ > 0) return fail(400, "i64/f64 filter with live delta: compact first");
                      dtype = 2;
-                     colptr = (const uint64_t*)table->meta[col]->device_ptr();
+                     colptr = (const void*)table->meta[col]->device_ptr();
                      auto to_i64 = [&](const JVal* v) -> uint64_t { if (!v || v->t != JVal::NUM || !isfinite(v->num)) { fail(400, "bad number"); throw std::runtime_error("bad number"); } if (v->num < (double)INT64_MIN || v->num > (double)INT64_MAX || v->num != std::floor(v->num)) { fail(400, "bad number"); throw std::runtime_error("bad number"); } return (uint64_t)(int64_t)v->num; };
                      if (kind == M10Filter::EQ || kind == M10Filter::NEQ) {
                          const JVal* vv = getj(f, "value", "val");
@@ -4947,7 +4990,7 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
                  } else if (md == 3) {
                      if (table->delta_.nrows_ > 0) return fail(400, "i64/f64 filter with live delta: compact first");
                      dtype = 3;
-                     colptr = (const uint64_t*)table->meta[col]->device_ptr();
+                     colptr = (const void*)table->meta[col]->device_ptr();
                      auto to_f64 = [&](const JVal* v) -> uint64_t { if (!v || v->t != JVal::NUM || !isfinite(v->num)) { fail(400, "bad number"); throw std::runtime_error("bad number"); } double d = v->num; uint64_t u; std::memcpy(&u, &d, sizeof(u)); return u; };
                      if (kind == M10Filter::EQ || kind == M10Filter::NEQ) {
                          const JVal* vv = getj(f, "value", "val");
@@ -5023,7 +5066,7 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
         const size_t rows = table->rows;
         const int fM = (int)fptrs.size();
         int* d_mask = nullptr;
-        if (!table->tomb_.empty()) {
+        if (table->tomb_count_ > 0) {
             if (!sync_tombstone_mask_locked(*table, &d_mask)) return fail(400, "cudaMalloc failed");
         }
         uint64_t** d_fptrs = nullptr; M10Filter* d_fs = nullptr;
@@ -5040,7 +5083,7 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
         std::vector<std::pair<float, uint32_t>> hits;
         double gpu_ms = 0.0;
         std::string serr = run_one_search(*table, vec, dim, rows, query, k, quant, cosine, nprobe_req,
-                                          fptrs, fs, fnames, (const uint64_t* const*)d_fptrs, d_fs, fM, d_mask, hits, gpu_ms, rerank_k0);
+                                          fptrs, fs, fnames, (const void* const*)d_fptrs, d_fs, fM, d_mask, hits, gpu_ms, rerank_k0);
         if (d_mask) cudaFree(d_mask);
         if (fM > 0) { cudaFree(d_fptrs); cudaFree(d_fs); }
         if (!serr.empty()) return fail(400, serr.c_str());
@@ -5248,7 +5291,7 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
                 return fail(400, "metric mismatch");
         }
          // filters (legacy <=4) + filter_groups (<=8 groups, total <=16): resolve each pred.
-         std::vector<const uint64_t*> fptrs; std::vector<uint64_t*> widened_cols;
+         std::vector<const void*> fptrs;
          WGuard _wg;
          std::vector<M10Filter> fs;
          std::vector<std::string> fnames;
@@ -5279,40 +5322,42 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
              else return fail(400, "bad filter op");
              if ((int)fs.size() >= 16) return fail(400, "too many filters");
              M10Filter mf{}; mf.group_id = gid;
-             const uint64_t* colptr = nullptr;
+             const void* colptr = nullptr;
              uint8_t dtype = 0;
              auto dit = table->dicts.find(col);
              auto mit = table->meta.find(col);
              if (dit != table->dicts.end()) {
                  dtype = 0;
-                 const uint32_t* _src = (const uint32_t*)dit->second->codes.device_ptr();
-                 const size_t _base_n = (table->delta_.nrows_ > 0) ? (size_t)table->delta_.base_rows : (size_t)table->rows;
-                 const size_t _n = table->rows;
-                 if ((_wg.v.size() + 1) * _n * sizeof(uint64_t) > (512ULL<<20)) return fail(400, "filter: pool cap exceeded");
-                 uint64_t* _dst = nullptr;
-                 cudaError_t _cew = cudaMalloc((void**)&_dst, _n * sizeof(uint64_t));
-                 if (_cew != cudaSuccess) return fail(400, "OOM 400");
-                 std::vector<uint32_t> _h32(_base_n);
-                 _cew = cudaMemcpy(_h32.data(), _src, _base_n * sizeof(uint32_t), cudaMemcpyDeviceToHost);
-                 if (_cew != cudaSuccess) { cudaFree(_dst); return fail(400, "cudaMemcpy failed"); }
-                 std::vector<uint64_t> _h64(_n);
-                 for (size_t _i = 0; _i < _base_n; ++_i) _h64[_i] = _h32[_i];
-                 if (table->delta_.nrows_ > 0 && !table->delta_.col_order.empty()) {
-                     size_t _coff = (size_t)-1;
-                     for (size_t _ci = 0; _ci < table->delta_.col_order.size(); ++_ci) if (table->delta_.col_order[_ci] == col) { _coff = _ci; break; }
-                     if (_coff != (size_t)-1) {
-                         const size_t _stride = table->delta_.col_order.size();
-                         for (size_t _di = 0; _di < table->delta_.nrows_; ++_di) {
-                             size_t _off = _di * _stride + _coff;
-                             uint32_t _v = (_off < table->delta_.u32meta.size()) ? table->delta_.u32meta[_off] : 0u;
-                             _h64[_base_n + _di] = _v;
+                 if (table->delta_.nrows_ == 0) {
+                     colptr = (const void*)dit->second->codes.device_ptr();
+                 } else {
+                     const uint32_t* _src = (const uint32_t*)dit->second->codes.device_ptr();
+                     const size_t _base_n = (size_t)table->delta_.base_rows;
+                     const size_t _n = table->rows;
+                     if ((_wg.v.size() + 1) * _n * sizeof(uint32_t) > (512ULL<<20)) return fail(400, "filter: pool cap exceeded");
+                     uint32_t* _dst = nullptr;
+                     cudaError_t _cew = cudaMalloc((void**)&_dst, _n * sizeof(uint32_t));
+                     if (_cew != cudaSuccess) return fail(400, "OOM 400");
+                     std::vector<uint32_t> _h(_n);
+                     _cew = cudaMemcpy(_h.data(), _src, _base_n * sizeof(uint32_t), cudaMemcpyDeviceToHost);
+                     if (_cew != cudaSuccess) { cudaFree(_dst); return fail(400, "cudaMemcpy failed"); }
+                     if (!table->delta_.col_order.empty()) {
+                         size_t _coff = (size_t)-1;
+                         for (size_t _ci = 0; _ci < table->delta_.col_order.size(); ++_ci) if (table->delta_.col_order[_ci] == col) { _coff = _ci; break; }
+                         if (_coff != (size_t)-1) {
+                             const size_t _stride = table->delta_.col_order.size();
+                             for (size_t _di = 0; _di < table->delta_.nrows_; ++_di) {
+                                 size_t _off = _di * _stride + _coff;
+                                 uint32_t _v = (_off < table->delta_.u32meta.size()) ? table->delta_.u32meta[_off] : 0u;
+                                 _h[_base_n + _di] = _v;
+                             }
                          }
                      }
+                     _cew = cudaMemcpy(_dst, _h.data(), _n * sizeof(uint32_t), cudaMemcpyHostToDevice);
+                     if (_cew != cudaSuccess) { cudaFree(_dst); return fail(400, "cudaMemcpy failed"); }
+                     colptr = (const void*)_dst;
+                     _wg.v.push_back(_dst);
                  }
-                 _cew = cudaMemcpy(_dst, _h64.data(), _n * sizeof(uint64_t), cudaMemcpyHostToDevice);
-                 if (_cew != cudaSuccess) { cudaFree(_dst); return fail(400, "cudaMemcpy failed"); }
-                 colptr = (const uint64_t*)_dst;
-                 widened_cols.push_back(_dst); _wg.v.push_back(_dst);
                  if (kind == M10Filter::EQ || kind == M10Filter::NEQ) {
                      const JVal* vv = getj(f, "value", "val");
                      const uint32_t code = dit->second->id_of(jstr(vv));
@@ -5343,34 +5388,36 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
                  uint8_t md = (mdt != table->meta_dtype.end()) ? mdt->second : 0;
                  if (md == 0) {
                      dtype = 0;
-                     const uint32_t* _src = (const uint32_t*)table->meta[col]->device_ptr();
-                     const size_t _base_n = (table->delta_.nrows_ > 0) ? (size_t)table->delta_.base_rows : (size_t)table->rows;
-                     const size_t _n = table->rows;
-                     if ((_wg.v.size() + 1) * _n * sizeof(uint64_t) > (512ULL<<20)) return fail(400, "filter: pool cap exceeded");
-                     uint64_t* _dst = nullptr;
-                     cudaError_t _cew = cudaMalloc((void**)&_dst, _n * sizeof(uint64_t));
-                     if (_cew != cudaSuccess) return fail(400, "OOM 400");
-                     std::vector<uint32_t> _h32(_base_n);
-                     _cew = cudaMemcpy(_h32.data(), _src, _base_n * sizeof(uint32_t), cudaMemcpyDeviceToHost);
-                     if (_cew != cudaSuccess) { cudaFree(_dst); return fail(400, "cudaMemcpy failed"); }
-                     std::vector<uint64_t> _h64(_n);
-                     for (size_t _i = 0; _i < _base_n; ++_i) _h64[_i] = _h32[_i];
-                     if (table->delta_.nrows_ > 0 && !table->delta_.col_order.empty()) {
-                         size_t _coff = (size_t)-1;
-                         for (size_t _ci = 0; _ci < table->delta_.col_order.size(); ++_ci) if (table->delta_.col_order[_ci] == col) { _coff = _ci; break; }
-                         if (_coff != (size_t)-1) {
-                             const size_t _stride = table->delta_.col_order.size();
-                             for (size_t _di = 0; _di < table->delta_.nrows_; ++_di) {
-                                 size_t _off = _di * _stride + _coff;
-                                 uint32_t _v = (_off < table->delta_.u32meta.size()) ? table->delta_.u32meta[_off] : 0u;
-                                 _h64[_base_n + _di] = _v;
+                     if (table->delta_.nrows_ == 0) {
+                         colptr = (const void*)table->meta[col]->device_ptr();
+                     } else {
+                         const uint32_t* _src = (const uint32_t*)table->meta[col]->device_ptr();
+                         const size_t _base_n = (size_t)table->delta_.base_rows;
+                         const size_t _n = table->rows;
+                         if ((_wg.v.size() + 1) * _n * sizeof(uint32_t) > (512ULL<<20)) return fail(400, "filter: pool cap exceeded");
+                         uint32_t* _dst = nullptr;
+                         cudaError_t _cew = cudaMalloc((void**)&_dst, _n * sizeof(uint32_t));
+                         if (_cew != cudaSuccess) return fail(400, "OOM 400");
+                         std::vector<uint32_t> _h(_n);
+                         _cew = cudaMemcpy(_h.data(), _src, _base_n * sizeof(uint32_t), cudaMemcpyDeviceToHost);
+                         if (_cew != cudaSuccess) { cudaFree(_dst); return fail(400, "cudaMemcpy failed"); }
+                         if (!table->delta_.col_order.empty()) {
+                             size_t _coff = (size_t)-1;
+                             for (size_t _ci = 0; _ci < table->delta_.col_order.size(); ++_ci) if (table->delta_.col_order[_ci] == col) { _coff = _ci; break; }
+                             if (_coff != (size_t)-1) {
+                                 const size_t _stride = table->delta_.col_order.size();
+                                 for (size_t _di = 0; _di < table->delta_.nrows_; ++_di) {
+                                     size_t _off = _di * _stride + _coff;
+                                     uint32_t _v = (_off < table->delta_.u32meta.size()) ? table->delta_.u32meta[_off] : 0u;
+                                     _h[_base_n + _di] = _v;
+                                 }
                              }
                          }
+                         _cew = cudaMemcpy(_dst, _h.data(), _n * sizeof(uint32_t), cudaMemcpyHostToDevice);
+                         if (_cew != cudaSuccess) { cudaFree(_dst); return fail(400, "cudaMemcpy failed"); }
+                         colptr = (const void*)_dst;
+                         _wg.v.push_back(_dst);
                      }
-                     _cew = cudaMemcpy(_dst, _h64.data(), _n * sizeof(uint64_t), cudaMemcpyHostToDevice);
-                     if (_cew != cudaSuccess) { cudaFree(_dst); return fail(400, "cudaMemcpy failed"); }
-                     colptr = (const uint64_t*)_dst;
-                     widened_cols.push_back(_dst); _wg.v.push_back(_dst);
                      if (kind == M10Filter::EQ || kind == M10Filter::NEQ) {
                          const JVal* vv = getj(f, "value", "val");
                          uint32_t v = 0; if (!j_u32(vv, v)) return fail(400, "bad filter value");
@@ -5406,7 +5453,7 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
                  } else if (md == 2) {
                      if (table->delta_.nrows_ > 0) return fail(400, "i64/f64 filter with live delta: compact first");
                      dtype = 2;
-                     colptr = (const uint64_t*)table->meta[col]->device_ptr();
+                     colptr = (const void*)table->meta[col]->device_ptr();
                      auto to_i64 = [&](const JVal* v) -> uint64_t { if (!v || v->t != JVal::NUM || !isfinite(v->num)) { fail(400, "bad number"); throw std::runtime_error("bad number"); } if (v->num < (double)INT64_MIN || v->num > (double)INT64_MAX || v->num != std::floor(v->num)) { fail(400, "bad number"); throw std::runtime_error("bad number"); } return (uint64_t)(int64_t)v->num; };
                      if (kind == M10Filter::EQ || kind == M10Filter::NEQ) {
                          const JVal* vv = getj(f, "value", "val");
@@ -5435,7 +5482,7 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
                  } else if (md == 3) {
                      if (table->delta_.nrows_ > 0) return fail(400, "i64/f64 filter with live delta: compact first");
                      dtype = 3;
-                     colptr = (const uint64_t*)table->meta[col]->device_ptr();
+                     colptr = (const void*)table->meta[col]->device_ptr();
                      auto to_f64 = [&](const JVal* v) -> uint64_t { if (!v || v->t != JVal::NUM || !isfinite(v->num)) { fail(400, "bad number"); throw std::runtime_error("bad number"); } double d = v->num; uint64_t u; std::memcpy(&u, &d, sizeof(u)); return u; };
                      if (kind == M10Filter::EQ || kind == M10Filter::NEQ) {
                          const JVal* vv = getj(f, "value", "val");
@@ -5523,7 +5570,7 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
         const size_t rows = table->rows;
         const int fM = (int)fptrs.size();
         int* d_mask = nullptr;
-        if (!table->tomb_.empty()) {
+        if (table->tomb_count_ > 0) {
             if (!sync_tombstone_mask_locked(*table, &d_mask)) return fail(400, "cudaMalloc failed");
         }
         uint64_t** d_fptrs = nullptr; M10Filter* d_fs = nullptr;
@@ -5541,7 +5588,7 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
         double total_gpu_ms = 0.0;
         int nprobe_out = 0; bool use_ivf_out = false;
         std::string serr = run_batched_core(*table, vec, dim, rows, queries, k, quant, cosine, nprobe_req,
-                                            fptrs, fs, fnames, (const uint64_t* const*)d_fptrs, d_fs, fM, d_mask,
+                                            fptrs, fs, fnames, (const void* const*)d_fptrs, d_fs, fM, d_mask,
                                             batched_hits, total_gpu_ms, nprobe_out, use_ivf_out, rerank_k);
         if (!serr.empty()) {
             if (d_mask) cudaFree(d_mask);
@@ -5626,7 +5673,10 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
             return fail(400, "row out of range");
         const uint64_t row = (uint64_t)rowd;
         if (table->tomb_.size() < (size_t)table->rows) table->tomb_.resize((size_t)table->rows, 0);
-        table->tomb_[(size_t)row] = 1;
+        if (table->tomb_[(size_t)row] == 0) {
+            table->tomb_[(size_t)row] = 1;
+            table->tomb_count_++;
+        }
 #if defined(MATRIX_USE_CUDA)
         if (table->d_tomb_) {
             unsigned char one = 1;
@@ -6149,6 +6199,8 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
                     t->tomb_.assign(tb.begin(), tb.end());
                     if (t->tomb_.size() < (size_t)t->rows)
                         t->tomb_.resize((size_t)t->rows, 0);
+                    t->tomb_count_ = 0;
+                    for (size_t _ti = 0; _ti < t->tomb_.size(); ++_ti) if (t->tomb_[_ti]) ++t->tomb_count_;
                 }
             }
             uint32_t colIndex = 0;
@@ -6438,7 +6490,11 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
                                 t->delta_.col_order = std::move(_col_order);
                                 t->delta_.col_meta_n = (size_t)_col_meta_n;
                                 if (t->tomb_.size() < (size_t)t->rows) t->tomb_.resize((size_t)t->rows, 0);
-                                for (size_t _i = 0; _i < _nrows; ++_i) t->tomb_[_base + _i] = _tb[_i];
+                                for (size_t _i = 0; _i < _nrows; ++_i) {
+                                    size_t _ti = _base + _i;
+                                    if (_tb[_i] && _ti < t->tomb_.size() && t->tomb_[_ti] == 0) t->tomb_count_++;
+                                    if (_ti < t->tomb_.size()) t->tomb_[_ti] = _tb[_i];
+                                }
                                 if (t->d_tomb_) { cudaFree(t->d_tomb_); t->d_tomb_ = nullptr; }
                                 t->d_tomb_ = _nd;
                                 _nd = nullptr;

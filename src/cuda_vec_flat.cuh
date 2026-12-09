@@ -208,7 +208,7 @@ __global__ void matrix_vector_topk_kernel(
 __global__ void matrix_vector_topk_kernel_mand(
     const float* __restrict__ d_vec, const float* __restrict__ d_query,
     const int* d_mask_or_null,
-    const uint64_t* const* d_fcols_or_null, const M10Filter* d_fs_or_null, int fM,
+    const void* const* d_fcols_or_null, const M10Filter* d_fs_or_null, int fM,
     size_t nrows, size_t dim, int k, bool cosine,
     uint32_t* out_row_ids, float* out_scores, unsigned* out_n, unsigned cand_cap)
 {
@@ -228,7 +228,12 @@ __global__ void matrix_vector_topk_kernel_mand(
         if (d_fs_or_null && fM > 0) {
             uint64_t rv[16];
             int mm = fM > 16 ? 16 : fM;
-            for (int m = 0; m < mm; ++m) rv[m] = d_fcols_or_null[m][i];
+            for (int m = 0; m < mm; ++m) {
+                if (d_fs_or_null[m].dtype == 0 || d_fs_or_null[m].dtype == 1)
+                    rv[m] = (uint64_t)((const uint32_t*)d_fcols_or_null[m])[i];
+                else
+                    rv[m] = ((const uint64_t*)d_fcols_or_null[m])[i];
+            }
             if (!m10_eval_and(rv, d_fs_or_null, fM)) continue;
         }
 
@@ -319,7 +324,7 @@ __global__ void matrix_vector_topk_kernel_mand(
 
 __global__ void matrix_vector_topk_kernel_fp16_fused(
     const __half* d_vecs, const float* d_query, const int* d_mask_or_null,
-    const uint64_t* const* d_fcols_or_null, const M10Filter* d_fs_or_null, int fM,
+    const void* const* d_fcols_or_null, const M10Filter* d_fs_or_null, int fM,
     size_t nrows, size_t dim, int k, bool cosine,
     uint32_t* out_row_ids, float* out_scores, unsigned* out_n, unsigned cand_cap)
 {
@@ -339,7 +344,12 @@ __global__ void matrix_vector_topk_kernel_fp16_fused(
         if (d_fs_or_null && fM > 0) {
             uint64_t rv[16];
             int mm = fM > 16 ? 16 : fM;
-            for (int m = 0; m < mm; ++m) rv[m] = d_fcols_or_null[m][i];
+            for (int m = 0; m < mm; ++m) {
+                if (d_fs_or_null[m].dtype == 0 || d_fs_or_null[m].dtype == 1)
+                    rv[m] = (uint64_t)((const uint32_t*)d_fcols_or_null[m])[i];
+                else
+                    rv[m] = ((const uint64_t*)d_fcols_or_null[m])[i];
+            }
             if (!m10_eval_and(rv, d_fs_or_null, fM)) continue;
         }
 
@@ -426,7 +436,7 @@ __global__ void matrix_vector_topk_kernel_fp16_fused(
 
 __global__ void matrix_vector_topk_kernel_int8_fused(
     const signed char* d_vecs, const float* d_scales, float global_scale, const float* d_query, const int* d_mask_or_null,
-    const uint64_t* const* d_fcols_or_null, const M10Filter* d_fs_or_null, int fM,
+    const void* const* d_fcols_or_null, const M10Filter* d_fs_or_null, int fM,
     size_t nrows, size_t dim, int k, bool cosine,
     uint32_t* out_row_ids, float* out_scores, unsigned* out_n, unsigned cand_cap)
 {
@@ -446,7 +456,12 @@ __global__ void matrix_vector_topk_kernel_int8_fused(
         if (d_fs_or_null && fM > 0) {
             uint64_t rv[16];
             int mm = fM > 16 ? 16 : fM;
-            for (int m = 0; m < mm; ++m) rv[m] = d_fcols_or_null[m][i];
+            for (int m = 0; m < mm; ++m) {
+                if (d_fs_or_null[m].dtype == 0 || d_fs_or_null[m].dtype == 1)
+                    rv[m] = (uint64_t)((const uint32_t*)d_fcols_or_null[m])[i];
+                else
+                    rv[m] = ((const uint64_t*)d_fcols_or_null[m])[i];
+            }
             if (!m10_eval_and(rv, d_fs_or_null, fM)) continue;
         }
 
@@ -562,7 +577,7 @@ inline void matrix_gpu_vector_topk_dev(const float* d_vec, size_t nrows, size_t 
 
 // M10 fused float M-AND wrapper (device outs, additive overload). fM<=4.
 inline void matrix_gpu_vector_topk_dev_mand(const float* d_vec, size_t nrows, size_t dim,
-                                       const uint64_t* const* h_fcols_or_null,
+                                       const void* const* h_fcols_or_null,
                                        const M10Filter* h_fs_or_null, int fM,
                                        const float* d_query,
                                        int k, bool cosine,
@@ -582,16 +597,16 @@ inline void matrix_gpu_vector_topk_dev_mand(const float* d_vec, size_t nrows, si
         cudaMalloc((void**)&d_fs, (size_t)fM * sizeof(M10Filter));
         cudaMemcpy(d_fs, h_fs_or_null, (size_t)fM * sizeof(M10Filter), cudaMemcpyHostToDevice);
     }
-    uint64_t** d_farr = nullptr;
+    void** d_farr = nullptr;
     std::vector<uint64_t*> d_cols;
     if (h_fcols_or_null && fM > 0) {
-        cudaMalloc((void**)&d_farr, (size_t)fM * sizeof(uint32_t*));
+        cudaMalloc((void**)&d_farr, (size_t)fM * sizeof(void*));
         for (int m = 0; m < fM; ++m) {
             uint64_t* dc = nullptr;
             cudaMalloc((void**)&dc, (size_t)nrows * sizeof(uint64_t));
             cudaMemcpy(dc, h_fcols_or_null[m], (size_t)nrows * sizeof(uint64_t), cudaMemcpyHostToDevice);
             d_cols.push_back(dc);
-            cudaMemcpy(&d_farr[m], &dc, sizeof(uint32_t*), cudaMemcpyHostToDevice);
+            cudaMemcpy(&d_farr[m], &dc, sizeof(void*), cudaMemcpyHostToDevice);
         }
     }
 
@@ -600,7 +615,7 @@ inline void matrix_gpu_vector_topk_dev_mand(const float* d_vec, size_t nrows, si
     const int grid = blocks < 1024 ? blocks : 1024;
     const unsigned int cand_cap = (unsigned int)((size_t)grid * (size_t)k);
     matrix_vector_topk_kernel_mand<<<grid, TPB>>>(d_vec, d_query, nullptr,
-                                             (const uint64_t* const*)d_farr, d_fs, fM,
+                                             (const void* const*)d_farr, d_fs, fM,
                                              nrows, dim, k, cosine,
                                              d_out_ids, d_out_scores, d_out_n, cand_cap);
     CUDA_CHECK(cudaGetLastError());
@@ -613,7 +628,7 @@ inline void matrix_gpu_vector_topk_dev_mand(const float* d_vec, size_t nrows, si
 
 // Upload-free variant: caller owns device-resident fcols/fs (no per-call H2D).
 inline bool matrix_gpu_vector_topk_dev_mand_devfilt(const float* d_vec, size_t nrows, size_t dim,
-                                       const uint64_t* const* d_fcols,
+                                       const void* const* d_fcols,
                                        const M10Filter* d_fs, int fM,
                                        const float* d_query,
                                        int k, bool cosine,
@@ -646,7 +661,7 @@ inline bool matrix_gpu_vector_topk_dev_mand_devfilt(const float* d_vec, size_t n
 __host__ __device__ inline float m10_dequant_f16(const __half h) { return __half2float(h); }
 
 
-__host__ inline void matrix_gpu_vector_topk_dev_fp16(const __half* d_vecs, const float* d_query, const int* d_mask_or_null, int N, int D, int K, VectorTopKHit* out, int* out_n, const uint64_t* const* h_fcols_or_null=nullptr, const M10Filter* h_fs_or_null=nullptr, int fM=0, size_t cap_out=0) {
+__host__ inline void matrix_gpu_vector_topk_dev_fp16(const __half* d_vecs, const float* d_query, const int* d_mask_or_null, int N, int D, int K, VectorTopKHit* out, int* out_n, const void* const* h_fcols_or_null=nullptr, const M10Filter* h_fs_or_null=nullptr, int fM=0, size_t cap_out=0) {
     if (out_n) *out_n = 0;
     if (N <= 0 || D <= 0 || K <= 0) return;
     if (K > 128) K = 128;
@@ -658,16 +673,16 @@ __host__ inline void matrix_gpu_vector_topk_dev_fp16(const __half* d_vecs, const
         cudaMalloc((void**)&d_fs, (size_t)fM * sizeof(M10Filter));
         cudaMemcpy(d_fs, h_fs_or_null, (size_t)fM * sizeof(M10Filter), cudaMemcpyHostToDevice);
     }
-    uint64_t** d_farr = nullptr;
-    std::vector<uint64_t*> d_cols;
+    void** d_farr = nullptr;
+    std::vector<void*> d_cols;
     if (h_fcols_or_null && fM > 0) {
-        cudaMalloc((void**)&d_farr, (size_t)fM * sizeof(uint32_t*));
+        cudaMalloc((void**)&d_farr, (size_t)fM * sizeof(void*));
         for (int m = 0; m < fM; ++m) {
             uint64_t* dc = nullptr;
             cudaMalloc((void**)&dc, (size_t)N * sizeof(uint64_t));
             cudaMemcpy(dc, h_fcols_or_null[m], (size_t)N * sizeof(uint64_t), cudaMemcpyHostToDevice);
             d_cols.push_back(dc);
-            cudaMemcpy(&d_farr[m], &dc, sizeof(uint32_t*), cudaMemcpyHostToDevice);
+            cudaMemcpy(&d_farr[m], &dc, sizeof(void*), cudaMemcpyHostToDevice);
         }
     }
 
@@ -680,7 +695,7 @@ __host__ inline void matrix_gpu_vector_topk_dev_fp16(const __half* d_vecs, const
     unsigned int zero = 0; cudaMemcpy(d_n, &zero, sizeof(zero), cudaMemcpyHostToDevice);
 
     matrix_vector_topk_kernel_fp16_fused<<<g, 256>>>(d_vecs, d_query, d_mask_or_null,
-        (const uint64_t* const*)d_farr, d_fs, fM, (size_t)N, (size_t)D, K, false,
+        (const void* const*)d_farr, d_fs, fM, (size_t)N, (size_t)D, K, false,
         d_ids, d_scores, d_n, (unsigned)cand);
     cudaDeviceSynchronize();
 
@@ -702,7 +717,7 @@ __host__ inline void matrix_gpu_vector_topk_dev_fp16(const __half* d_vecs, const
 }
 
 // Upload-free variant: caller owns device-resident fcols/fs (no per-call H2D).
-__host__ inline bool matrix_gpu_vector_topk_dev_fp16_devfilt(const __half* d_vecs, const float* d_query, const int* d_mask_or_null, const uint64_t* const* d_fcols, const M10Filter* d_fs, int fM, size_t N, size_t D, int K, VectorTopKHit* out, int* out_n, uint32_t* d_out_ids_pre=nullptr, float* d_out_scores_pre=nullptr, unsigned* d_out_n_pre=nullptr, bool download=true, size_t cap_out=0) {
+__host__ inline bool matrix_gpu_vector_topk_dev_fp16_devfilt(const __half* d_vecs, const float* d_query, const int* d_mask_or_null, const void* const* d_fcols, const M10Filter* d_fs, int fM, size_t N, size_t D, int K, VectorTopKHit* out, int* out_n, uint32_t* d_out_ids_pre=nullptr, float* d_out_scores_pre=nullptr, unsigned* d_out_n_pre=nullptr, bool download=true, size_t cap_out=0) {
     if (N <= 0 || D <= 0 || K <= 0) { if (out_n) *out_n = 0; return true; }
     if (K > 128) K = 128;
     if (fM > 16) fM = 16;
@@ -747,7 +762,7 @@ __host__ inline bool matrix_gpu_vector_topk_dev_fp16_devfilt(const __half* d_vec
     return true;
 }
 
-__host__ inline void matrix_gpu_vector_topk_dev_int8(const int8_t* d_vecs, const float* d_scales, float global_scale, const float* d_query, const int* d_mask_or_null, int N, int D, int K, VectorTopKHit* out, int* out_n, const uint64_t* const* h_fcols_or_null=nullptr, const M10Filter* h_fs_or_null=nullptr, int fM=0, size_t cap_out=0) {
+__host__ inline void matrix_gpu_vector_topk_dev_int8(const int8_t* d_vecs, const float* d_scales, float global_scale, const float* d_query, const int* d_mask_or_null, int N, int D, int K, VectorTopKHit* out, int* out_n, const void* const* h_fcols_or_null=nullptr, const M10Filter* h_fs_or_null=nullptr, int fM=0, size_t cap_out=0) {
     if (out_n) *out_n = 0;
     if (N <= 0 || D <= 0 || K <= 0) return;
     if (K > 128) K = 128;
@@ -759,16 +774,16 @@ __host__ inline void matrix_gpu_vector_topk_dev_int8(const int8_t* d_vecs, const
         cudaMalloc((void**)&d_fs, (size_t)fM * sizeof(M10Filter));
         cudaMemcpy(d_fs, h_fs_or_null, (size_t)fM * sizeof(M10Filter), cudaMemcpyHostToDevice);
     }
-    uint64_t** d_farr = nullptr;
-    std::vector<uint64_t*> d_cols;
+    void** d_farr = nullptr;
+    std::vector<void*> d_cols;
     if (h_fcols_or_null && fM > 0) {
-        cudaMalloc((void**)&d_farr, (size_t)fM * sizeof(uint32_t*));
+        cudaMalloc((void**)&d_farr, (size_t)fM * sizeof(void*));
         for (int m = 0; m < fM; ++m) {
             uint64_t* dc = nullptr;
             cudaMalloc((void**)&dc, (size_t)N * sizeof(uint64_t));
             cudaMemcpy(dc, h_fcols_or_null[m], (size_t)N * sizeof(uint64_t), cudaMemcpyHostToDevice);
             d_cols.push_back(dc);
-            cudaMemcpy(&d_farr[m], &dc, sizeof(uint32_t*), cudaMemcpyHostToDevice);
+            cudaMemcpy(&d_farr[m], &dc, sizeof(void*), cudaMemcpyHostToDevice);
         }
     }
 
@@ -781,7 +796,7 @@ __host__ inline void matrix_gpu_vector_topk_dev_int8(const int8_t* d_vecs, const
     unsigned int zero = 0; cudaMemcpy(d_n, &zero, sizeof(zero), cudaMemcpyHostToDevice);
 
     matrix_vector_topk_kernel_int8_fused<<<g, 256>>>(d_vecs, d_scales, global_scale, d_query, d_mask_or_null,
-        (const uint64_t* const*)d_farr, d_fs, fM, (size_t)N, (size_t)D, K, false,
+        (const void* const*)d_farr, d_fs, fM, (size_t)N, (size_t)D, K, false,
         d_ids, d_scores, d_n, (unsigned)cand);
     cudaDeviceSynchronize();
 
@@ -803,7 +818,7 @@ __host__ inline void matrix_gpu_vector_topk_dev_int8(const int8_t* d_vecs, const
 }
 
 // Upload-free variant: caller owns device-resident fcols/fs (no per-call H2D).
-__host__ inline bool matrix_gpu_vector_topk_dev_int8_devfilt(const int8_t* d_vecs, const float* d_scales, float global_scale, const float* d_query, const int* d_mask_or_null, const uint64_t* const* d_fcols, const M10Filter* d_fs, int fM, size_t N, size_t D, int K, VectorTopKHit* out, int* out_n, uint32_t* d_out_ids_pre=nullptr, float* d_out_scores_pre=nullptr, unsigned* d_out_n_pre=nullptr, bool download=true, size_t cap_out=0) {
+__host__ inline bool matrix_gpu_vector_topk_dev_int8_devfilt(const int8_t* d_vecs, const float* d_scales, float global_scale, const float* d_query, const int* d_mask_or_null, const void* const* d_fcols, const M10Filter* d_fs, int fM, size_t N, size_t D, int K, VectorTopKHit* out, int* out_n, uint32_t* d_out_ids_pre=nullptr, float* d_out_scores_pre=nullptr, unsigned* d_out_n_pre=nullptr, bool download=true, size_t cap_out=0) {
     if (N <= 0 || D <= 0 || K <= 0) { if (out_n) *out_n = 0; return true; }
     if (K > 128) K = 128;
     if (fM > 16) fM = 16;

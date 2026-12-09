@@ -171,6 +171,24 @@ __global__ void ivf_gather_int8(const int8_t* src, const float* scales_src, cons
     scales_dst[pos] = scales_src ? scales_src[row] : 1.0f;
 }
 
+__global__ void ivf_strided_sample_kernel(const float* src_fp32, const __half* src_fp16,
+                                          const int8_t* src_i8, const float* src_sc,
+                                          float* dst, int S, int D, size_t rows, int dtype_i) {
+    size_t tid = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    size_t total = (size_t)S * (size_t)D;
+    for (size_t idx = tid; idx < total; idx += (size_t)blockDim.x * gridDim.x) {
+        int j = (int)(idx / (size_t)D);
+        int d = (int)(idx % (size_t)D);
+        size_t src_row = (size_t)j * rows / (size_t)S;
+        size_t si = src_row * (size_t)D + (size_t)d;
+        float v;
+        if (dtype_i == 0)      v = src_fp32[si];
+        else if (dtype_i == 1) v = __half2float(src_fp16[si]);
+        else                   v = (src_sc ? src_sc[src_row] : 1.0f) * (float)src_i8[si];
+        dst[idx] = v;
+    }
+}
+
 bool m18_build_ivf(M12Table& t, int nlist, std::string& err, cublasHandle_t handle, std::mutex* cublas_mu) {
     // free existing IVF bufs first
     if (t.ivf_centroids_d) { cudaFree(t.ivf_centroids_d); t.ivf_centroids_d = nullptr; }
@@ -242,42 +260,15 @@ bool m18_build_ivf(M12Table& t, int nlist, std::string& err, cublasHandle_t hand
     M18_CKCUDA(cudaMalloc(&sums_d, (size_t)N * D * sizeof(float)));
     M18_CKCUDA(cudaMalloc(&counts_d, (size_t)N * sizeof(uint32_t)));
 
-    // sample: STRIDED gather over full rows (step = rows/S) so ordered/clustered
-    // tables cover all regions (contiguous first-S missed late clusters -> 0.73 recall).
-    // Host-side one-row D2H + dequant to avoid materializing full FP32 on device;
-    // total D2H = S*D*elem_bytes (<= ~50MB FP16, 16384 tiny transfers, one-time build).
+    // sample: STRIDED gather over full rows on GPU (no host alloc, no D2H/H2D per row).
     {
-        std::vector<float> h_samp((size_t)S * (size_t)D);
-        if (dtype_i == 0) {
-            std::vector<float> h_row((size_t)D);
-            for (int j = 0; j < S; ++j) {
-                int src_row = (int)((size_t)j * (size_t)rows / (size_t)S);
-                M18_CKCUDA(cudaMemcpy(h_row.data(), src_fp32 + (size_t)src_row * D,
-                                      (size_t)D * sizeof(float), cudaMemcpyDeviceToHost));
-                std::memcpy(h_samp.data() + (size_t)j * D, h_row.data(), (size_t)D * sizeof(float));
-            }
-        } else if (dtype_i == 1) {
-            std::vector<__half> h_row((size_t)D);
-            for (int j = 0; j < S; ++j) {
-                int src_row = (int)((size_t)j * (size_t)rows / (size_t)S);
-                M18_CKCUDA(cudaMemcpy(h_row.data(), src_fp16 + (size_t)src_row * D,
-                                      (size_t)D * sizeof(__half), cudaMemcpyDeviceToHost));
-                float* dst = h_samp.data() + (size_t)j * D;
-                for (int d = 0; d < D; ++d) dst[d] = __half2float(h_row[(size_t)d]);
-            }
-        } else { // INT8
-            std::vector<int8_t> h_row((size_t)D);
-            for (int j = 0; j < S; ++j) {
-                int src_row = (int)((size_t)j * (size_t)rows / (size_t)S);
-                M18_CKCUDA(cudaMemcpy(h_row.data(), src_i8 + (size_t)src_row * D,
-                                      (size_t)D * sizeof(int8_t), cudaMemcpyDeviceToHost));
-                float sc = 1.0f;
-                M18_CKCUDA(cudaMemcpy(&sc, src_sc + src_row, sizeof(float), cudaMemcpyDeviceToHost));
-                float* dst = h_samp.data() + (size_t)j * D;
-                for (int d = 0; d < D; ++d) dst[d] = sc * (float)h_row[(size_t)d];
-            }
-        }
-        M18_CKCUDA(cudaMemcpy(batch_d, h_samp.data(), (size_t)S * (size_t)D * sizeof(float), cudaMemcpyHostToDevice));
+        size_t total = (size_t)S * (size_t)D;
+        int tpb = 256;
+        int blocks = (int)std::min((size_t)((total + tpb - 1) / tpb), (size_t)65535);
+        ivf_strided_sample_kernel<<<blocks, tpb>>>(src_fp32, src_fp16, src_i8, src_sc,
+                                                   batch_d, S, D, (size_t)rows, dtype_i);
+        M18_CKCUDA(cudaGetLastError());
+        M18_CKCUDA(cudaDeviceSynchronize());
     }
     // init centroids = strided rows from scratch (device-to-device)
     for (int j = 0; j < N; ++j) {
