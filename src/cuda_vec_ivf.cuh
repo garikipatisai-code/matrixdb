@@ -1505,51 +1505,81 @@ __global__ void m21_ivf_pq_adc_kernel(
     const int KMAX = 128;
     if (K <= 0) return;
     if (K > KMAX) K = KMAX;
-    if (n_c <= 0 || m <= 0) return;
+    if (n_c <= 0 || m <= 0 || blockDim.x > 256) return;
     if (!codes || !adc || !out_s || !out_i || !out_n) return;
 
     __shared__ float s_s[128];
     __shared__ uint32_t s_i[128];
     __shared__ int s_n;
-    __shared__ int s_lock;
+    __shared__ float s_worst_s;
+    __shared__ int s_worst_p;
+    __shared__ float s_cand_s[256];
+    __shared__ uint32_t s_cand_i[256];
+    __shared__ uint8_t s_hit[256];
 
     if (threadIdx.x == 0) {
         s_n = 0;
-        s_lock = 0;
+        s_worst_s = INFINITY;
+        s_worst_p = 0;
         for (int t = 0; t < KMAX; ++t) { s_s[t] = INFINITY; s_i[t] = 0xFFFFFFFFu; }
     }
     __syncthreads();
 
     const int stride = (int)((size_t)gridDim.x * (size_t)blockDim.x);
-    for (int i = (int)((size_t)blockIdx.x * (size_t)blockDim.x + (size_t)threadIdx.x);
-         i < n_c; i += stride) {
-        const uint8_t* code = codes + (size_t)i * (size_t)m;
-        float dist = 0.0f;
-        for (int mi = 0; mi < m; ++mi) {
-            const uint8_t c = code[mi];
-            dist += adc[(size_t)mi * 256u + (size_t)c];
-        }
-        uint32_t row = ids ? ids[i] : (uint32_t)i;
-
-        while (atomicCAS(&s_lock, 0, 1) != 0) { }
-        int pos = -1;
-        if (s_n < K) {
-            pos = s_n++;
-        } else {
-            int worst = 0;
-            for (int t = 1; t < s_n; ++t) {
-                if (s_s[worst] < s_s[t]) worst = t;
+    for (int base = (int)((size_t)blockIdx.x * (size_t)blockDim.x);
+         base < n_c; base += stride) {
+        const int i = base + (int)threadIdx.x;
+        bool hit = false;
+        float dist = INFINITY;
+        uint32_t row = 0xFFFFFFFFu;
+        if (i < n_c) {
+            const uint8_t* code = codes + (size_t)i * (size_t)m;
+            dist = 0.0f;
+            for (int mi = 0; mi < m; ++mi) {
+                const uint8_t c = code[mi];
+                dist += adc[(size_t)mi * 256u + (size_t)c];
             }
-            if (dist < s_s[worst]) pos = worst;
+            row = ids ? ids[i] : (uint32_t)i;
+            hit = (s_n < K) || (dist < s_worst_s);
         }
-        if (pos >= 0) {
-            s_s[pos] = dist;
-            s_i[pos] = row;
+
+        if (__syncthreads_or(hit)) {
+            s_hit[threadIdx.x] = hit ? 1u : 0u;
+            if (hit) {
+                s_cand_s[threadIdx.x] = dist;
+                s_cand_i[threadIdx.x] = row;
+            }
+            __syncthreads();
+
+            if (threadIdx.x == 0) {
+                const int bdim = (int)blockDim.x;
+                for (int t = 0; t < bdim; ++t) {
+                    if (!s_hit[t]) continue;
+                    const float cd = s_cand_s[t];
+                    const uint32_t cr = s_cand_i[t];
+                    int pos = -1;
+                    if (s_n < K) {
+                        pos = s_n++;
+                    } else if (cd < s_worst_s) {
+                        pos = s_worst_p;
+                    }
+                    if (pos >= 0) {
+                        s_s[pos] = cd;
+                        s_i[pos] = cr;
+                        if (s_n == K) {
+                            int worst = 0;
+                            for (int u = 1; u < K; ++u) {
+                                if (s_s[worst] < s_s[u]) worst = u;
+                            }
+                            s_worst_p = worst;
+                            s_worst_s = s_s[worst];
+                        }
+                    }
+                }
+            }
+            __syncthreads();
         }
-        __threadfence_block();
-        atomicExch(&s_lock, 0);
     }
-    __syncthreads();
 
     if (threadIdx.x == 0) {
         for (int j = 0; j < s_n; ++j) {
@@ -1560,12 +1590,25 @@ __global__ void m21_ivf_pq_adc_kernel(
     }
 }
 
+__global__ void m21_dequant_int8_to_fp16_kernel(
+    const int8_t* src, const float* scales, int n_c, int dim, __half* dst)
+{
+    const size_t total = (size_t)n_c * (size_t)dim;
+    const size_t stride = (size_t)gridDim.x * (size_t)blockDim.x;
+    for (size_t idx = (size_t)blockIdx.x * (size_t)blockDim.x + (size_t)threadIdx.x;
+         idx < total; idx += stride) {
+        const size_t r = idx / (size_t)dim;
+        const float sc = scales ? scales[r] : 1.0f;
+        dst[idx] = __float2half(sc * (float)src[idx]);
+    }
+}
+
 __global__ void m21_tensor_topk_merge_kernel(
     const float* d_scores, const uint32_t* d_ids_c, const int* d_qids,
     int n_c, int m_c, int K, float* d_tk_s, uint32_t* d_tk_i)
 {
     const int KMAX = 128;
-    if (K <= 0) return;
+    if (K <= 0 || blockDim.x > 256) return;
     if (K > KMAX) K = KMAX;
     const int j = (int)blockIdx.x;
     if (j >= m_c) return;
@@ -1573,35 +1616,74 @@ __global__ void m21_tensor_topk_merge_kernel(
 
     __shared__ float s_s[128];
     __shared__ uint32_t s_i[128];
-    __shared__ int s_lock;
+    __shared__ float s_cand_s[256];
+    __shared__ uint32_t s_cand_i[256];
+    __shared__ uint8_t s_hit[256];
+    __shared__ float s_min_s;
+    __shared__ uint32_t s_min_i;
+    __shared__ int s_minp;
 
-    if (threadIdx.x == 0) s_lock = 0;
     for (int t = threadIdx.x; t < K; t += blockDim.x) {
         s_s[t] = d_tk_s[(size_t)q * (size_t)K + (size_t)t];
         s_i[t] = d_tk_i[(size_t)q * (size_t)K + (size_t)t];
     }
     __syncthreads();
 
-    for (int i = threadIdx.x; i < n_c; i += blockDim.x) {
-        const float sc = d_scores[(size_t)i + (size_t)j * (size_t)n_c];
-        const uint32_t id = d_ids_c[i];
-
-        while (atomicCAS(&s_lock, 0, 1) != 0) { }
+    if (threadIdx.x == 0) {
         int minp = 0;
         for (int t = 1; t < K; ++t) {
             if (matrix_vec_hit_better_dev(s_s[minp], s_i[minp], s_s[t], s_i[t])) minp = t;
         }
-        if (matrix_vec_hit_better_dev(sc, id, s_s[minp], s_i[minp])) {
-            s_s[minp] = sc;
-            s_i[minp] = id;
-        }
-        __threadfence_block();
-        atomicExch(&s_lock, 0);
+        s_minp = minp;
+        s_min_s = s_s[minp];
+        s_min_i = s_i[minp];
     }
     __syncthreads();
 
-    if (threadIdx.x < K) {
-        d_tk_s[(size_t)q * (size_t)K + (size_t)threadIdx.x] = s_s[threadIdx.x];
-        d_tk_i[(size_t)q * (size_t)K + (size_t)threadIdx.x] = s_i[threadIdx.x];
+    for (int base = 0; base < n_c; base += (int)blockDim.x) {
+        const int i = base + (int)threadIdx.x;
+        bool hit = false;
+        float sc = -INFINITY;
+        uint32_t id = 0xFFFFFFFFu;
+        if (i < n_c) {
+            sc = d_scores[(size_t)i + (size_t)j * (size_t)n_c];
+            id = d_ids_c[i];
+            hit = matrix_vec_hit_better_dev(sc, id, s_min_s, s_min_i);
+        }
+
+        if (__syncthreads_or(hit)) {
+            s_hit[threadIdx.x] = hit ? 1u : 0u;
+            if (hit) {
+                s_cand_s[threadIdx.x] = sc;
+                s_cand_i[threadIdx.x] = id;
+            }
+            __syncthreads();
+
+            if (threadIdx.x == 0) {
+                const int bdim = (int)blockDim.x;
+                for (int t = 0; t < bdim; ++t) {
+                    if (!s_hit[t]) continue;
+                    const float cs = s_cand_s[t];
+                    const uint32_t ci = s_cand_i[t];
+                    if (matrix_vec_hit_better_dev(cs, ci, s_min_s, s_min_i)) {
+                        s_s[s_minp] = cs;
+                        s_i[s_minp] = ci;
+                        int minp = 0;
+                        for (int u = 1; u < K; ++u) {
+                            if (matrix_vec_hit_better_dev(s_s[minp], s_i[minp], s_s[u], s_i[u])) minp = u;
+                        }
+                        s_minp = minp;
+                        s_min_s = s_s[minp];
+                        s_min_i = s_i[minp];
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    for (int t = threadIdx.x; t < K; t += blockDim.x) {
+        d_tk_s[(size_t)q * (size_t)K + (size_t)t] = s_s[t];
+        d_tk_i[(size_t)q * (size_t)K + (size_t)t] = s_i[t];
     }
 }

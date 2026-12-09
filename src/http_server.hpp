@@ -3202,14 +3202,10 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
                         }
                     }
 
-                    // read offsets + ids
+                    // read offsets (ivf_ids_d stays 100% on GPU)
                     std::vector<uint32_t> h_off((size_t)nlist + 1, 0);
                     if (cudaMemcpy(h_off.data(), table.ivf_off_d, ((size_t)nlist + 1) * sizeof(uint32_t), cudaMemcpyDeviceToHost) != cudaSuccess) {
                         return "batched_core: tensor read off failed";
-                    }
-                    std::vector<uint32_t> h_ids((size_t)rows, 0);
-                    if (rows > 0 && cudaMemcpy(h_ids.data(), table.ivf_ids_d, (size_t)rows * sizeof(uint32_t), cudaMemcpyDeviceToHost) != cudaSuccess) {
-                        return "batched_core: tensor read ids failed";
                     }
 
                     // topK host buffers
@@ -3249,14 +3245,12 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
                     float* d_tk_s = nullptr;
                     uint32_t* d_tk_i = nullptr;
                     int* d_qids_c = nullptr;
-                    uint32_t* d_ids_c = nullptr;
                     cudaError_t _ae = cudaMalloc(&d_tk_s, (size_t)B * (size_t)k * sizeof(float));
                     if (_ae == cudaSuccess) _ae = cudaMalloc(&d_tk_i, (size_t)B * (size_t)k * sizeof(uint32_t));
                     if (_ae == cudaSuccess) _ae = cudaMalloc(&d_qids_c, (size_t)B * sizeof(int));
-                    if (_ae == cudaSuccess) _ae = cudaMalloc(&d_ids_c, (size_t)_max_n_c * sizeof(uint32_t));
                     if (_ae != cudaSuccess) {
                         // fail-loud OOM: free partials, do not fall back
-                        cudaFree(d_ids_c); cudaFree(d_qids_c); cudaFree(d_tk_i); cudaFree(d_tk_s);
+                        cudaFree(d_qids_c); cudaFree(d_tk_i); cudaFree(d_tk_s);
                         return "batched_core: tensor alloc failed OOM 400";
                     }
                     if (!_fallback) {
@@ -3288,41 +3282,22 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
                             }
                         }
 
-                        // dequant cluster to FP16 scratch (host) if int8 (D2H-staged)
-                        std::vector<__half> h_cl;
-                        if (!_is_fp16) {
-                            h_cl.resize((size_t)n_c * (size_t)ivfD);
-                            std::vector<int8_t> h_ci8((size_t)n_c * (size_t)ivfD);
-                            std::vector<float> h_csc((size_t)n_c);
-                            if (_cc.int8) {
-                                cudaError_t _e1 = cudaMemcpy(h_ci8.data(), static_cast<const int8_t*>(_cc.int8) + (size_t)s * (size_t)ivfD, n_c * ivfD, cudaMemcpyDeviceToHost);
-                                if (_e1 != cudaSuccess) { _fallback = true; break; }
-                            }
-                            if (_cc.scales) {
-                                cudaError_t _e2 = cudaMemcpy(h_csc.data(), static_cast<float*>(_cc.scales) + s, (size_t)n_c * sizeof(float), cudaMemcpyDeviceToHost);
-                                if (_e2 != cudaSuccess) { _fallback = true; break; }
-                            }
-                            for (int a = 0; a < n_c; ++a) {
-                                float sc = _cc.scales ? h_csc[(size_t)a] : 1.0f;
-                                for (int d = 0; d < ivfD; ++d) {
-                                    int8_t v = _cc.int8 ? h_ci8[(size_t)a * (size_t)ivfD + (size_t)d] : (int8_t)0;
-                                    h_cl[(size_t)a * (size_t)ivfD + (size_t)d] = __float2half(sc * (float)v);
-                                }
-                            }
-                        }
-
-                        // pool alloc (hoisted: use carved buffers with per-cluster sub extents)
-                        const size_t bytes_cl = (size_t)n_c * (size_t)ivfD * sizeof(__half);
+                        // cluster FP16 pointer (zero-copy for FP16; GPU-resident dequant for INT8)
                         const size_t bytes_q = (size_t)m_c * (size_t)ivfD * sizeof(__half);
-                        if(_tr && c<3){fprintf(stderr,"TENSOR pre-pool c=%d (hoisted)\n",c);fflush(stderr);}
-                        if(_tr && c<3){fprintf(stderr,"TENSOR pre-cl c=%d\n",c);fflush(stderr);}
+                        const __half* d_cl_use = nullptr;
                         if (_is_fp16) {
-                            const __half* src = (const __half*)_cc.fp16 + (size_t)s * (size_t)ivfD;
-                            cudaError_t _ccp = cudaMemcpy(d_cl, src, bytes_cl, cudaMemcpyDeviceToDevice);
-                            if (_ccp != cudaSuccess) return std::string("batched_core: tensor D2D cl failed err=") + std::to_string((int)_ccp);
+                            d_cl_use = (const __half*)_cc.fp16 + (size_t)s * (size_t)ivfD;
                         } else {
-                            cudaError_t _ccp = cudaMemcpy(d_cl, h_cl.data(), bytes_cl, cudaMemcpyHostToDevice);
-                            if (_ccp != cudaSuccess) return std::string("batched_core: tensor H2D cl failed err=") + std::to_string((int)_ccp);
+                            int dq_blocks = (int)(((size_t)n_c * (size_t)ivfD + 255) / 256);
+                            if (dq_blocks > 1024) dq_blocks = 1024;
+                            if (dq_blocks < 1) dq_blocks = 1;
+                            m21_dequant_int8_to_fp16_kernel<<<dq_blocks, 256>>>(
+                                static_cast<const int8_t*>(_cc.int8) + (size_t)s * (size_t)ivfD,
+                                _cc.scales ? static_cast<const float*>(_cc.scales) + s : nullptr,
+                                n_c, ivfD, d_cl);
+                            cudaError_t _dqe = cudaGetLastError();
+                            if (_dqe != cudaSuccess) { _fallback = true; break; }
+                            d_cl_use = d_cl;
                         }
                         if(_tr && c<3){fprintf(stderr,"TENSOR pre-qc c=%d\n",c);fflush(stderr);}
                         cudaError_t _cqp = cudaMemcpy(d_qc, h_qpack.data(), bytes_q, cudaMemcpyHostToDevice);
@@ -3337,7 +3312,7 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
                             cublasStatus_t _gs = cublasGemmEx(cublas_h_, CUBLAS_OP_T, CUBLAS_OP_N,
                                         n_c, m_c, ivfD,
                                         &_a,
-                                        d_cl, CUDA_R_16F, ivfD,
+                                        d_cl_use, CUDA_R_16F, ivfD,
                                         d_qc, CUDA_R_16F, ivfD,
                                         &_b,
                                         d_scc, CUDA_R_32F, n_c,
@@ -3346,14 +3321,12 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
                             if (_gs != CUBLAS_STATUS_SUCCESS) return std::string("batched_core: tensor cublasGemmEx failed st=") + std::to_string((int)_gs);
                         }
 
-                        // H2D qids + ids slice (M21c)
+                        // H2D qids only; ivf_ids_d stays on GPU (M21c)
                         if(_tr && c<3){fprintf(stderr,"TENSOR pre-qids c=%d\n",c);fflush(stderr);}
                         cudaError_t _qids = cudaMemcpy(d_qids_c, qids.data(), (size_t)m_c * sizeof(int), cudaMemcpyHostToDevice);
                         if (_qids != cudaSuccess) { _fallback = true; break; }
-                        cudaError_t _ids = cudaMemcpy(d_ids_c, h_ids.data() + s, (size_t)n_c * sizeof(uint32_t), cudaMemcpyHostToDevice);
-                        if (_ids != cudaSuccess) { _fallback = true; break; }
                         if(_tr && c<3){fprintf(stderr,"TENSOR pre-merge c=%d\n",c);fflush(stderr);}
-                        m21_tensor_topk_merge_kernel<<<m_c, 128>>>(d_scc, d_ids_c, d_qids_c, n_c, m_c, k, d_tk_s, d_tk_i);
+                        m21_tensor_topk_merge_kernel<<<m_c, 128>>>(d_scc, table.ivf_ids_d + s, d_qids_c, n_c, m_c, k, d_tk_s, d_tk_i);
                         cudaError_t _le = cudaGetLastError();
                         if (_le != cudaSuccess) { _fallback = true; break; } // fallback: per-cluster kernel launch failed; fall through to clist path
                     }
@@ -3430,10 +3403,10 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
 
                     const auto t1 = std::chrono::high_resolution_clock::now();
                     total_gpu_ms_out = std::chrono::duration<double, std::milli>(t1 - t0).count();
-                    cudaFree(d_ids_c); cudaFree(d_qids_c); cudaFree(d_tk_i); cudaFree(d_tk_s);
+                    cudaFree(d_qids_c); cudaFree(d_tk_i); cudaFree(d_tk_s);
                     return "";
                     }
-                    cudaFree(d_ids_c); cudaFree(d_qids_c); cudaFree(d_tk_i); cudaFree(d_tk_s);
+                    cudaFree(d_qids_c); cudaFree(d_tk_i); cudaFree(d_tk_s);
                 }
             }
             // fall through to existing clist_batched path below

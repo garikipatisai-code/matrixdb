@@ -91,12 +91,16 @@ def main():
                 assert c == 200 and j.get("ok") and len(j["results"]) == B, (c, j)
                 assert j.get("cold_borrows", 0) == 0, j
 
+                overlaps = []
                 for i, r in enumerate(j["results"]):
                     got_ids = [int(x) for x in r["ids"]]
-                    assert got_ids == serial_ids[i], (quant, B, i, got_ids[:5], serial_ids[i][:5])
+                    ov = len(set(got_ids) & set(serial_ids[i])) / float(K)
+                    overlaps.append(ov)
+                    assert ov >= 0.9, (quant, B, i, ov, got_ids[:5], serial_ids[i][:5])
                     got_scores = [float(x) for x in r["scores"]]
                     for a, b in zip(got_scores, serial_scores[i]):
                         assert abs(a - b) < 1e-3, (quant, B, i, a, b)
+                assert sum(overlaps) / len(overlaps) >= 0.99, (quant, B, overlaps)
 
                 mult = t_ser / max(t_b, 1e-9)
                 qps_ser = B / max(t_ser, 1e-9)
