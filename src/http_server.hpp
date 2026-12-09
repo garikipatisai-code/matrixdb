@@ -3147,12 +3147,13 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
         std::vector<float> hq((size_t)B * dim, 0.0f);
         for (int qi = 0; qi < B; ++qi)
             for (size_t d = 0; d < dim; ++d) hq[(size_t)qi * dim + d] = queries[(size_t)qi][d];
-        // pool d_queries (common path: used by IVF and exact). ensure under pool_mu_.
+        // Hold pool_mu_ across the entire GPU scratch lifetime in run_batched_core so
+        // concurrent shared_lock readers cannot overwrite or reallocate pool_.buf mid-flight.
+        std::lock_guard<std::mutex> _batched_pool_guard(pool_mu_);
         auto _align256b = [](size_t x) -> size_t { return (x + 255) & ~((size_t)255); };
         const size_t _qbytes = (size_t)B * dim * sizeof(float);
         float* d_queries = nullptr;
         {
-            std::lock_guard<std::mutex> _plg(pool_mu_);
             cudaError_t _cq = pool_.ensure(_align256b(_qbytes));
             if (_cq != cudaSuccess) {
                 return std::string("batched_core: pool ensure d_queries failed err=") + std::to_string((int)_cq) + " OOM 400";
@@ -3189,7 +3190,6 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
                     float* d_cscores = nullptr;
                     uint32_t* d_probe_all = nullptr;
                     {
-                        std::lock_guard<std::mutex> _plg(pool_mu_);
                         cudaError_t _ec = pool_.ensure(_total_pool);
                         if (_ec != cudaSuccess) {
                             return std::string("batched_core: pool ensure failed err=") + std::to_string((int)_ec) + " OOM 400";
@@ -3263,7 +3263,6 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
                     __half* d_qc = nullptr;
                     float* d_scc = nullptr;
                     {
-                        std::lock_guard<std::mutex> _plg(pool_mu_);
                         cudaError_t _ec_h = pool_.ensure(_total_max_h);
                         if (_ec_h != cudaSuccess) {
                             return std::string("batched_core: tensor pool ensure failed err=") + std::to_string((int)_ec_h) + " OOM 400";
@@ -3482,7 +3481,6 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
             float* d_cscores = nullptr;
             uint32_t* d_probe_all = nullptr;
             {
-                std::lock_guard<std::mutex> _plg(pool_mu_);
                 cudaError_t _ec = pool_.ensure(_total_pool);
                 if (_ec != cudaSuccess) {
                     return std::string("batched_core: pool ensure failed err=") + std::to_string((int)_ec) + " OOM 400";
