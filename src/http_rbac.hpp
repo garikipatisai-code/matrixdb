@@ -119,7 +119,7 @@ struct Rbac {
     const std::string action = route_action(path);
     auto is_reader = [&](const std::string& a) {
       return (method == "GET" && (a == "/health" || a == "/ready" || a == "/metrics" || a == "/tables")) ||
-             (method == "POST" && (a == "vector_search" || a == "search_batch" || a == "aggregate"));
+             (method == "POST" && (a == "vector_search" || a == "search_batch" || a == "search_batch_raw" || a == "aggregate"));
     };
     auto is_writer_extra = [&](const std::string& a) {
       return method == "POST" && (a == "load_raw" || a == "load_chunk" || a == "insert" ||

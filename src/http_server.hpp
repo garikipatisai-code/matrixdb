@@ -307,10 +307,17 @@ private:
                     std::fprintf(stderr, "{\"ts_ms\":%lld,\"method\":\"%s\",\"path\":\"%s\",\"status\":%d,\"latency_ms\":%lld,\"role\":\"%s\",\"table\":\"%s\"}\n",
                                  ts_ms, req.method.c_str(), req.path.c_str(), status, latency_ms, role_s, route_table.c_str());
                 }
+                const bool is_search_batch_raw = (req.path.size() >= 17 && req.path.rfind("/search_batch_raw") == req.path.size() - 17);
                 if (req.path == "/metrics" && status == 200) {
                     char hdr[256];
                     std::snprintf(hdr, sizeof(hdr),
                         "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: %zu\r\nConnection: %s\r\n\r\n",
+                        body.size(), keep_alive ? "keep-alive" : "close");
+                    resp = std::string(hdr) + body;
+                } else if (is_search_batch_raw && status == 200) {
+                    char hdr[256];
+                    std::snprintf(hdr, sizeof(hdr),
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: %zu\r\nConnection: %s\r\n\r\n",
                         body.size(), keep_alive ? "keep-alive" : "close");
                     resp = std::string(hdr) + body;
                 } else if (status == 403) {
@@ -439,6 +446,11 @@ private:
             if (action == "search_batch") {
                 if (req.method != "POST") { status = 405; return http_error_json("method not allowed"); }
                 return search_batch(tname, req.body, status);
+            }
+            // G1 T1c: POST /tables/{name}/search_batch_raw (binary envelope)
+            if (action == "search_batch_raw") {
+                if (req.method != "POST") { status = 405; return http_error_json("method not allowed"); }
+                return search_batch_raw(tname, req.body, status);
             }
             // M15B: POST /tables/{name}/delete  {"row":N}
             if (action == "delete") {
@@ -2306,23 +2318,36 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
             if (it == tables_.end()) return fail(404, "no such table");
             table = it->second;
         }
-        std::unique_lock<std::shared_mutex> tlk(table->mu);  // M23 T4: conservative exclusive
+        // T2: shared_lock clean-read fast-path; upgrade to unique only when compaction needed.
+        std::shared_lock<std::shared_mutex> slk(table->mu);
+        std::unique_lock<std::shared_mutex> ulk;
 #if defined(MATRIX_USE_CUDA)
-        // D4: fold dirty u32 meta columns on-device before the scan (zero HOST borrow).
+        bool _needs_compact = false;
         for (auto& kv : table->meta_wal) {
-            auto& mw = *kv.second;
-            if (!mw.comp) continue;
+            auto& mw = *kv.second; if (!mw.comp) continue;
             auto colit = table->meta.find(kv.first);
-            if (colit != table->meta.end()) {
-                if (colit->second->delta_count() > 0) {
-                    auto r = (mw.comp && colit->second->size_bytes()/table->rows==4) ? mw.comp->compact_once((uint32_t*)colit->second->device_ptr(), table->rows) : decltype(mw.comp->compact_once((uint32_t*)colit->second->device_ptr(), table->rows)){};
-                    if (!r.ok) return fail(500, ("compaction failed: " + r.error).c_str());
-                }
-            } else {
-                auto dit = table->dicts.find(kv.first);
-                if (dit != table->dicts.end() && dit->second->codes.delta_count() > 0) {
-                    auto r = (mw.comp && dit->second->codes.size_bytes()/table->rows==4) ? mw.comp->compact_once((uint32_t*)dit->second->codes.device_ptr(), table->rows) : decltype(mw.comp->compact_once((uint32_t*)dit->second->codes.device_ptr(), table->rows)){};
-                    if (!r.ok) return fail(500, ("compaction failed: " + r.error).c_str());
+            if (colit != table->meta.end()) { if (colit->second->delta_count() > 0) { _needs_compact = true; break; } }
+            else { auto dit = table->dicts.find(kv.first); if (dit != table->dicts.end() && dit->second->codes.delta_count() > 0) { _needs_compact = true; break; } }
+        }
+        if (_needs_compact) {
+            slk.unlock();
+            ulk = std::unique_lock<std::shared_mutex>(table->mu);
+            // D4: fold dirty u32 meta columns on-device before the scan (zero HOST borrow).
+            for (auto& kv : table->meta_wal) {
+                auto& mw = *kv.second;
+                if (!mw.comp) continue;
+                auto colit = table->meta.find(kv.first);
+                if (colit != table->meta.end()) {
+                    if (colit->second->delta_count() > 0) {
+                        auto r = (mw.comp && colit->second->size_bytes()/table->rows==4) ? mw.comp->compact_once((uint32_t*)colit->second->device_ptr(), table->rows) : decltype(mw.comp->compact_once((uint32_t*)colit->second->device_ptr(), table->rows)){};
+                        if (!r.ok) return fail(500, ("compaction failed: " + r.error).c_str());
+                    }
+                } else {
+                    auto dit = table->dicts.find(kv.first);
+                    if (dit != table->dicts.end() && dit->second->codes.delta_count() > 0) {
+                        auto r = (mw.comp && dit->second->codes.size_bytes()/table->rows==4) ? mw.comp->compact_once((uint32_t*)dit->second->codes.device_ptr(), table->rows) : decltype(mw.comp->compact_once((uint32_t*)dit->second->codes.device_ptr(), table->rows)){};
+                        if (!r.ok) return fail(500, ("compaction failed: " + r.error).c_str());
+                    }
                 }
             }
         }
@@ -4295,22 +4320,35 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
                         }
                         table = it->second;
                     }
-                    std::unique_lock<std::shared_mutex> tlk(table->mu);  // M23 T4: conservative exclusive
+                    // T2: shared_lock clean-read fast-path; upgrade to unique only when compaction needed.
+                    std::shared_lock<std::shared_mutex> slk_mb(table->mu);
+                    std::unique_lock<std::shared_mutex> ulk_mb;
                     // D4: fold dirty u32 meta columns on-device before the scan.
+                    bool _needs_compact_mb = false;
                     for (auto& kv : table->meta_wal) {
-                        auto& mw = *kv.second;
-                        if (!mw.comp) continue;
+                        auto& mw = *kv.second; if (!mw.comp) continue;
                         auto colit = table->meta.find(kv.first);
-                        if (colit != table->meta.end()) {
-                            if (colit->second->delta_count() > 0) {
-                                auto rr = (mw.comp && colit->second->size_bytes()/table->rows==4) ? mw.comp->compact_once((uint32_t*)colit->second->device_ptr(), table->rows) : decltype(mw.comp->compact_once((uint32_t*)colit->second->device_ptr(), table->rows)){};
-                                if (!rr.ok) { MBResult e = make_err(500, ("compaction failed: " + rr.error).c_str()); for (auto& r : results) r = e; return; }
-                            }
-                        } else {
-                            auto dit = table->dicts.find(kv.first);
-                            if (dit != table->dicts.end() && dit->second->codes.delta_count() > 0) {
-                                auto rr = (mw.comp && dit->second->codes.size_bytes()/table->rows==4) ? mw.comp->compact_once((uint32_t*)dit->second->codes.device_ptr(), table->rows) : decltype(mw.comp->compact_once((uint32_t*)dit->second->codes.device_ptr(), table->rows)){};
-                                if (!rr.ok) { MBResult e = make_err(500, ("compaction failed: " + rr.error).c_str()); for (auto& r : results) r = e; return; }
+                        if (colit != table->meta.end()) { if (colit->second->delta_count() > 0) { _needs_compact_mb = true; break; } }
+                        else { auto dit = table->dicts.find(kv.first); if (dit != table->dicts.end() && dit->second->codes.delta_count() > 0) { _needs_compact_mb = true; break; } }
+                    }
+                    if (_needs_compact_mb) {
+                        slk_mb.unlock();
+                        ulk_mb = std::unique_lock<std::shared_mutex>(table->mu);
+                        for (auto& kv : table->meta_wal) {
+                            auto& mw = *kv.second;
+                            if (!mw.comp) continue;
+                            auto colit = table->meta.find(kv.first);
+                            if (colit != table->meta.end()) {
+                                if (colit->second->delta_count() > 0) {
+                                    auto rr = (mw.comp && colit->second->size_bytes()/table->rows==4) ? mw.comp->compact_once((uint32_t*)colit->second->device_ptr(), table->rows) : decltype(mw.comp->compact_once((uint32_t*)colit->second->device_ptr(), table->rows)){};
+                                    if (!rr.ok) { MBResult e = make_err(500, ("compaction failed: " + rr.error).c_str()); for (auto& r : results) r = e; return; }
+                                }
+                            } else {
+                                auto dit = table->dicts.find(kv.first);
+                                if (dit != table->dicts.end() && dit->second->codes.delta_count() > 0) {
+                                    auto rr = (mw.comp && dit->second->codes.size_bytes()/table->rows==4) ? mw.comp->compact_once((uint32_t*)dit->second->codes.device_ptr(), table->rows) : decltype(mw.comp->compact_once((uint32_t*)dit->second->codes.device_ptr(), table->rows)){};
+                                    if (!rr.ok) { MBResult e = make_err(500, ("compaction failed: " + rr.error).c_str()); for (auto& r : results) r = e; return; }
+                                }
                             }
                         }
                     }
@@ -4715,23 +4753,36 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
             if (it == tables_.end()) return fail(404, "no such table");
             table = it->second;
         }
-        std::unique_lock<std::shared_mutex> tlk(table->mu);  // M23 T4: conservative exclusive
+        // T2: shared_lock clean-read fast-path; upgrade to unique only when compaction needed.
+        std::shared_lock<std::shared_mutex> slk(table->mu);
+        std::unique_lock<std::shared_mutex> ulk;
 #if defined(MATRIX_USE_CUDA)
-        // D4: fold dirty u32 meta columns on-device before the scan (zero HOST borrow).
+        bool _needs_compact = false;
         for (auto& kv : table->meta_wal) {
-            auto& mw = *kv.second;
-            if (!mw.comp) continue;
+            auto& mw = *kv.second; if (!mw.comp) continue;
             auto colit = table->meta.find(kv.first);
-            if (colit != table->meta.end()) {
-                if (colit->second->delta_count() > 0) {
-                    auto r = (mw.comp && colit->second->size_bytes()/table->rows==4) ? mw.comp->compact_once((uint32_t*)colit->second->device_ptr(), table->rows) : decltype(mw.comp->compact_once((uint32_t*)colit->second->device_ptr(), table->rows)){};
-                    if (!r.ok) return fail(500, ("compaction failed: " + r.error).c_str());
-                }
-            } else {
-                auto dit = table->dicts.find(kv.first);
-                if (dit != table->dicts.end() && dit->second->codes.delta_count() > 0) {
-                    auto r = (mw.comp && dit->second->codes.size_bytes()/table->rows==4) ? mw.comp->compact_once((uint32_t*)dit->second->codes.device_ptr(), table->rows) : decltype(mw.comp->compact_once((uint32_t*)dit->second->codes.device_ptr(), table->rows)){};
-                    if (!r.ok) return fail(500, ("compaction failed: " + r.error).c_str());
+            if (colit != table->meta.end()) { if (colit->second->delta_count() > 0) { _needs_compact = true; break; } }
+            else { auto dit = table->dicts.find(kv.first); if (dit != table->dicts.end() && dit->second->codes.delta_count() > 0) { _needs_compact = true; break; } }
+        }
+        if (_needs_compact) {
+            slk.unlock();
+            ulk = std::unique_lock<std::shared_mutex>(table->mu);
+            // D4: fold dirty u32 meta columns on-device before the scan (zero HOST borrow).
+            for (auto& kv : table->meta_wal) {
+                auto& mw = *kv.second;
+                if (!mw.comp) continue;
+                auto colit = table->meta.find(kv.first);
+                if (colit != table->meta.end()) {
+                    if (colit->second->delta_count() > 0) {
+                        auto r = (mw.comp && colit->second->size_bytes()/table->rows==4) ? mw.comp->compact_once((uint32_t*)colit->second->device_ptr(), table->rows) : decltype(mw.comp->compact_once((uint32_t*)colit->second->device_ptr(), table->rows)){};
+                        if (!r.ok) return fail(500, ("compaction failed: " + r.error).c_str());
+                    }
+                } else {
+                    auto dit = table->dicts.find(kv.first);
+                    if (dit != table->dicts.end() && dit->second->codes.delta_count() > 0) {
+                        auto r = (mw.comp && dit->second->codes.size_bytes()/table->rows==4) ? mw.comp->compact_once((uint32_t*)dit->second->codes.device_ptr(), table->rows) : decltype(mw.comp->compact_once((uint32_t*)dit->second->codes.device_ptr(), table->rows)){};
+                        if (!r.ok) return fail(500, ("compaction failed: " + r.error).c_str());
+                    }
                 }
             }
         }
@@ -5214,23 +5265,36 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
             if (it == tables_.end()) return fail(404, "no such table");
             table = it->second;
         }
-        std::unique_lock<std::shared_mutex> tlk(table->mu);  // M23 T4: conservative exclusive
+        // T2: shared_lock clean-read fast-path; upgrade to unique only when compaction needed.
+        std::shared_lock<std::shared_mutex> slk(table->mu);
+        std::unique_lock<std::shared_mutex> ulk;
 #if defined(MATRIX_USE_CUDA)
-        // D4: fold dirty u32 meta columns on-device before the scan (zero HOST borrow).
+        bool _needs_compact = false;
         for (auto& kv : table->meta_wal) {
-            auto& mw = *kv.second;
-            if (!mw.comp) continue;
+            auto& mw = *kv.second; if (!mw.comp) continue;
             auto colit = table->meta.find(kv.first);
-            if (colit != table->meta.end()) {
-                if (colit->second->delta_count() > 0) {
-                    auto r = (mw.comp && colit->second->size_bytes()/table->rows==4) ? mw.comp->compact_once((uint32_t*)colit->second->device_ptr(), table->rows) : decltype(mw.comp->compact_once((uint32_t*)colit->second->device_ptr(), table->rows)){};
-                    if (!r.ok) return fail(500, ("compaction failed: " + r.error).c_str());
-                }
-            } else {
-                auto dit = table->dicts.find(kv.first);
-                if (dit != table->dicts.end() && dit->second->codes.delta_count() > 0) {
-                    auto r = (mw.comp && dit->second->codes.size_bytes()/table->rows==4) ? mw.comp->compact_once((uint32_t*)dit->second->codes.device_ptr(), table->rows) : decltype(mw.comp->compact_once((uint32_t*)dit->second->codes.device_ptr(), table->rows)){};
-                    if (!r.ok) return fail(500, ("compaction failed: " + r.error).c_str());
+            if (colit != table->meta.end()) { if (colit->second->delta_count() > 0) { _needs_compact = true; break; } }
+            else { auto dit = table->dicts.find(kv.first); if (dit != table->dicts.end() && dit->second->codes.delta_count() > 0) { _needs_compact = true; break; } }
+        }
+        if (_needs_compact) {
+            slk.unlock();
+            ulk = std::unique_lock<std::shared_mutex>(table->mu);
+            // D4: fold dirty u32 meta columns on-device before the scan (zero HOST borrow).
+            for (auto& kv : table->meta_wal) {
+                auto& mw = *kv.second;
+                if (!mw.comp) continue;
+                auto colit = table->meta.find(kv.first);
+                if (colit != table->meta.end()) {
+                    if (colit->second->delta_count() > 0) {
+                        auto r = (mw.comp && colit->second->size_bytes()/table->rows==4) ? mw.comp->compact_once((uint32_t*)colit->second->device_ptr(), table->rows) : decltype(mw.comp->compact_once((uint32_t*)colit->second->device_ptr(), table->rows)){};
+                        if (!r.ok) return fail(500, ("compaction failed: " + r.error).c_str());
+                    }
+                } else {
+                    auto dit = table->dicts.find(kv.first);
+                    if (dit != table->dicts.end() && dit->second->codes.delta_count() > 0) {
+                        auto r = (mw.comp && dit->second->codes.size_bytes()/table->rows==4) ? mw.comp->compact_once((uint32_t*)dit->second->codes.device_ptr(), table->rows) : decltype(mw.comp->compact_once((uint32_t*)dit->second->codes.device_ptr(), table->rows)){};
+                        if (!r.ok) return fail(500, ("compaction failed: " + r.error).c_str());
+                    }
                 }
             }
         }
@@ -5610,6 +5674,459 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
         out += "],\"gpu_ms\":"; { char b[32]; std::snprintf(b, sizeof(b), "%g", total_gpu_ms); out += b; }
         out += ",\"cold_borrows\":" + std::to_string(cold_borrows);
         out += "}";
+        status = 200;
+        return out;
+#else
+        (void)body;
+        return fail(400, "cuda required");
+#endif
+    }
+
+    // G1 T1c: POST /tables/{name}/search_batch_raw
+    // Binary envelope: [4B LE json_len][JSON header][raw float32 queries B*dim*4]
+    // Response: [4B LE json_len][JSON {ok,B,k,gpu_ms,cold_borrows,counts[]}][B*k*4 uint32 ids][B*k*4 float32 scores]
+    // Zero ASCII float parsing/formatting.
+    std::string search_batch_raw(const std::string& name, const std::string& body, int& status) {
+        auto fail = [&](int st, const char* msg) -> std::string { status = st; return http_error_json(msg); };
+        if (body.size() < 4) return fail(400, "envelope too short");
+        uint32_t json_len = (uint32_t)(unsigned char)body[0] |
+                            ((uint32_t)(unsigned char)body[1] << 8) |
+                            ((uint32_t)(unsigned char)body[2] << 16) |
+                            ((uint32_t)(unsigned char)body[3] << 24);
+        const long long kJsonCap = 1024LL * 1024LL;
+        if ((long long)json_len > kJsonCap) return fail(413, "json too large");
+        if ((size_t)4 + (size_t)json_len > body.size()) return fail(400, "truncated json");
+        JVal root;
+        if (!jparse(body.data() + 4, json_len, root) || root.t != JVal::OBJ) return fail(400, "bad json");
+        const size_t raw_off = (size_t)4 + (size_t)json_len;
+        const size_t raw_len = body.size() - raw_off;
+
+        const JVal* vecv = jget(root, "vec");
+        const std::string vecname = vecv ? jstr(vecv) : std::string();
+        if (vecname.empty()) return fail(400, "missing vec");
+        const JVal* bv = jget(root, "batch");
+        const JVal* dv = jget(root, "dim");
+        const JVal* kv = jget(root, "k");
+        if (!bv || bv->t != JVal::NUM || !dv || dv->t != JVal::NUM || !kv || kv->t != JVal::NUM) return fail(400, "missing batch/dim/k");
+        const double bd = jnum(bv), dd = jnum(dv), kd = jnum(kv);
+        if (!std::isfinite(bd) || !std::isfinite(dd) || !std::isfinite(kd)) return fail(400, "bad batch/dim/k");
+        if (bd != std::floor(bd) || dd != std::floor(dd) || kd != std::floor(kd)) return fail(400, "bad batch/dim/k");
+        if (bd < 1.0 || bd > 512.0) return fail(400, "batch size must be 1..512");
+        if (dd < 1.0 || dd > 65536.0) return fail(400, "bad dim");
+        if (kd < 1.0 || kd > 128.0) return fail(400, "k must be 1..128");
+        const size_t B = (size_t)bd;
+        const size_t dim_in = (size_t)dd;
+        const int k = (int)kd;
+        // overflow-checked expected raw size
+        const size_t expect_raw = B * dim_in * 4u;
+        if (dim_in == 0 || B > (SIZE_MAX / dim_in) || (B * dim_in) > (SIZE_MAX / 4u)) return fail(400, "batch*dim overflow");
+        if (expect_raw != raw_len) return fail(400, "raw_len mismatch");
+
+        std::shared_ptr<M12Table> table;
+        {
+            std::lock_guard<std::mutex> lk(tables_mu_);
+            auto it = tables_.find(name);
+            if (it == tables_.end()) return fail(404, "no such table");
+            table = it->second;
+        }
+        // T2: shared_lock clean-read fast-path; upgrade to unique only when compaction needed.
+        std::shared_lock<std::shared_mutex> slk(table->mu);
+        std::unique_lock<std::shared_mutex> ulk;
+#if defined(MATRIX_USE_CUDA)
+        bool _needs_compact = false;
+        for (auto& kv : table->meta_wal) {
+            auto& mw = *kv.second; if (!mw.comp) continue;
+            auto colit = table->meta.find(kv.first);
+            if (colit != table->meta.end()) { if (colit->second->delta_count() > 0) { _needs_compact = true; break; } }
+            else { auto dit = table->dicts.find(kv.first); if (dit != table->dicts.end() && dit->second->codes.delta_count() > 0) { _needs_compact = true; break; } }
+        }
+        if (_needs_compact) {
+            slk.unlock();
+            ulk = std::unique_lock<std::shared_mutex>(table->mu);
+            // D4: fold dirty u32 meta columns on-device before the scan (zero HOST borrow).
+            for (auto& kv : table->meta_wal) {
+                auto& mw = *kv.second;
+                if (!mw.comp) continue;
+                auto colit = table->meta.find(kv.first);
+                if (colit != table->meta.end()) {
+                    if (colit->second->delta_count() > 0) {
+                        auto r = (mw.comp && colit->second->size_bytes()/table->rows==4) ? mw.comp->compact_once((uint32_t*)colit->second->device_ptr(), table->rows) : decltype(mw.comp->compact_once((uint32_t*)colit->second->device_ptr(), table->rows)){};
+                        if (!r.ok) return fail(500, ("compaction failed: " + r.error).c_str());
+                    }
+                } else {
+                    auto dit = table->dicts.find(kv.first);
+                    if (dit != table->dicts.end() && dit->second->codes.delta_count() > 0) {
+                        auto r = (mw.comp && dit->second->codes.size_bytes()/table->rows==4) ? mw.comp->compact_once((uint32_t*)dit->second->codes.device_ptr(), table->rows) : decltype(mw.comp->compact_once((uint32_t*)dit->second->codes.device_ptr(), table->rows)){};
+                        if (!r.ok) return fail(500, ("compaction failed: " + r.error).c_str());
+                    }
+                }
+            }
+        }
+        auto vit = table->vecs.find(vecname);
+        if (vit == table->vecs.end()) return fail(400, "no such vector column");
+        VectorColumn* vec = vit->second.get();
+        const size_t dim = vec->dim();
+        if (dim_in != dim) return fail(400, "query dim mismatch");
+
+        const JVal* rkv = jget(root, "rerank_k");
+        int rerank_k = k;
+        if (rkv && rkv->t == JVal::NUM) {
+            double rd = jnum(rkv);
+            if (std::isfinite(rd) && rd >= 0.0) {
+                rerank_k = (int)rd;
+                if (rerank_k < 1) rerank_k = k;
+                if (rerank_k > 256) rerank_k = 256;
+            }
+        }
+        std::string quant = jstr(jget(root, "quant"));
+        if (quant.empty()) {
+            switch (vec->dtype()) {
+                case VectorColumn::DType::FP16: quant = "fp16"; break;
+                case VectorColumn::DType::INT8: quant = "int8"; break;
+                default:                        quant = "fp32"; break;
+            }
+        }
+        if (quant != "fp32" && quant != "fp16" && quant != "int8") return fail(400, "unknown quant");
+        if (quant == "fp16" && vec->dtype() != VectorColumn::DType::FP16) return fail(400, "quant dtype mismatch");
+        if (quant == "int8" && vec->dtype() != VectorColumn::DType::INT8) return fail(400, "quant dtype mismatch");
+        const JVal* npv = jget(root, "nprobe");
+        int nprobe_req = 0;
+        if (npv && npv->t != JVal::NUL) {
+            const double npd = jnum(npv);
+            if (!std::isfinite(npd) || npd < 0.0 || npd != std::floor(npd)) return fail(400, "bad nprobe");
+            if (table->ivf_built) {
+                if (npd > (double)table->ivf_nlist) return fail(400, "bad nprobe");
+            } else {
+                if (npd > 0.0) return fail(400, "ivf not built");
+            }
+            nprobe_req = (int)npd;
+        }
+        const JVal* cosv = jget(root, "cosine");
+        const bool cosine = cosv && cosv->t == JVal::BOOL && cosv->b;
+        if (cosine) {
+            auto mit = table->vec_metric.find(vecname);
+            if (mit == table->vec_metric.end() || mit->second != "cosine")
+                return fail(400, "metric mismatch");
+        }
+
+        // filters (same as search_batch)
+        std::vector<const void*> fptrs;
+        WGuard _wg;
+        std::vector<M10Filter> fs;
+        std::vector<std::string> fnames;
+        auto getj = [&](const JVal& f, const char* a, const char* b = nullptr) -> const JVal* {
+            const JVal* x = jget(f, a);
+            if (x) return x;
+            if (b) return jget(f, b);
+            return nullptr;
+        };
+        auto add_pred = [&](const JVal& f, uint8_t gid) -> std::string { try {
+            if (f.t != JVal::OBJ) return fail(400, "bad filter");
+            const std::string col = jstr(jget(f, "col"));
+            if (col.empty()) return fail(400, "bad filter column");
+            std::string op = jstr(jget(f, "op"));
+            if (op.empty()) op = jstr(jget(f, "kind"));
+            for (char& c : op) c = (char)std::tolower((unsigned char)c);
+            M10Filter::Kind kind;
+            if (op == "eq") kind = M10Filter::EQ;
+            else if (op == "neq" || op == "ne") kind = M10Filter::NEQ;
+            else if (op == "lt") kind = M10Filter::LT;
+            else if (op == "lte") kind = M10Filter::LTE;
+            else if (op == "le") kind = M10Filter::LE;
+            else if (op == "gt") kind = M10Filter::GT;
+            else if (op == "gte") kind = M10Filter::GTE;
+            else if (op == "ge") kind = M10Filter::GTE;
+            else if (op == "between") kind = M10Filter::BETWEEN;
+            else if (op == "in") kind = M10Filter::IN;
+            else return fail(400, "bad filter op");
+            if ((int)fs.size() >= 16) return fail(400, "too many filters");
+            M10Filter mf{}; mf.group_id = gid;
+            const void* colptr = nullptr;
+            uint8_t dtype = 0;
+            auto dit = table->dicts.find(col);
+            auto mit = table->meta.find(col);
+            if (dit != table->dicts.end()) {
+                dtype = 0;
+                if (table->delta_.nrows_ == 0) {
+                    colptr = (const void*)dit->second->codes.device_ptr();
+                } else {
+                    const uint32_t* _src = (const uint32_t*)dit->second->codes.device_ptr();
+                    const size_t _base_n = (size_t)table->delta_.base_rows;
+                    const size_t _n = table->rows;
+                    if ((_wg.v.size() + 1) * _n * sizeof(uint32_t) > (512ULL<<20)) return fail(400, "filter: pool cap exceeded");
+                    uint32_t* _dst = nullptr;
+                    cudaError_t _cew = cudaMalloc((void**)&_dst, _n * sizeof(uint32_t));
+                    if (_cew != cudaSuccess) return fail(400, "OOM 400");
+                    std::vector<uint32_t> _h(_n);
+                    _cew = cudaMemcpy(_h.data(), _src, _base_n * sizeof(uint32_t), cudaMemcpyDeviceToHost);
+                    if (_cew != cudaSuccess) { cudaFree(_dst); return fail(400, "cudaMemcpy failed"); }
+                    if (!table->delta_.col_order.empty()) {
+                        size_t _coff = (size_t)-1;
+                        for (size_t _ci = 0; _ci < table->delta_.col_order.size(); ++_ci) if (table->delta_.col_order[_ci] == col) { _coff = _ci; break; }
+                        if (_coff != (size_t)-1) {
+                            const size_t _stride = table->delta_.col_order.size();
+                            for (size_t _di = 0; _di < table->delta_.nrows_; ++_di) {
+                                size_t _off = _di * _stride + _coff;
+                                uint32_t _v = (_off < table->delta_.u32meta.size()) ? table->delta_.u32meta[_off] : 0u;
+                                _h[_base_n + _di] = _v;
+                            }
+                        }
+                    }
+                    _cew = cudaMemcpy(_dst, _h.data(), _n * sizeof(uint32_t), cudaMemcpyHostToDevice);
+                    if (_cew != cudaSuccess) { cudaFree(_dst); return fail(400, "cudaMemcpy failed"); }
+                    colptr = (const void*)_dst;
+                    _wg.v.push_back(_dst);
+                }
+                if (kind == M10Filter::EQ || kind == M10Filter::NEQ) {
+                    const JVal* vv = getj(f, "value", "val");
+                    const uint32_t code = dit->second->id_of(jstr(vv));
+                    if (code == UINT32_MAX) return fail(400, "unknown dict value");
+                    mf.lo = code; mf.hi = code;
+                } else if (kind == M10Filter::IN) {
+                    const JVal* vv = jget(f, "values");
+                    if (!vv || vv->t != JVal::ARR || vv->a.empty() || vv->a.size() > 16) return fail(400, "bad filter values");
+                    mf.in_count = (int)vv->a.size();
+                    for (size_t j = 0; j < vv->a.size(); ++j) {
+                        const uint32_t code = dit->second->id_of(jstr(&vv->a[j]));
+                        if (code == UINT32_MAX) return fail(400, "unknown dict value");
+                        mf.in_vals[j] = code;
+                    }
+                } else if (kind == M10Filter::BETWEEN) {
+                    const JVal* lv = getj(f, "lo", "low");
+                    const JVal* hv = getj(f, "hi", "high");
+                    const uint32_t lo = dit->second->id_of(jstr(lv));
+                    const uint32_t hi = dit->second->id_of(jstr(hv));
+                    if (lo == UINT32_MAX || hi == UINT32_MAX) return fail(400, "unknown dict value");
+                    if (lo > hi) return fail(400, "bad filter range");
+                    mf.lo = lo; mf.hi = hi;
+                } else {
+                    return fail(400, "dict filter eq/neq/in/between only");
+                }
+            } else if (mit != table->meta.end()) {
+                auto mdt = table->meta_dtype.find(col);
+                uint8_t md = (mdt != table->meta_dtype.end()) ? mdt->second : 0;
+                if (md == 0) {
+                    dtype = 0;
+                    if (table->delta_.nrows_ == 0) {
+                        colptr = (const void*)table->meta[col]->device_ptr();
+                    } else {
+                        const uint32_t* _src = (const uint32_t*)table->meta[col]->device_ptr();
+                        const size_t _base_n = (size_t)table->delta_.base_rows;
+                        const size_t _n = table->rows;
+                        if ((_wg.v.size() + 1) * _n * sizeof(uint32_t) > (512ULL<<20)) return fail(400, "filter: pool cap exceeded");
+                        uint32_t* _dst = nullptr;
+                        cudaError_t _cew = cudaMalloc((void**)&_dst, _n * sizeof(uint32_t));
+                        if (_cew != cudaSuccess) return fail(400, "OOM 400");
+                        std::vector<uint32_t> _h(_n);
+                        _cew = cudaMemcpy(_h.data(), _src, _base_n * sizeof(uint32_t), cudaMemcpyDeviceToHost);
+                        if (_cew != cudaSuccess) { cudaFree(_dst); return fail(400, "cudaMemcpy failed"); }
+                        if (!table->delta_.col_order.empty()) {
+                            size_t _coff = (size_t)-1;
+                            for (size_t _ci = 0; _ci < table->delta_.col_order.size(); ++_ci) if (table->delta_.col_order[_ci] == col) { _coff = _ci; break; }
+                            if (_coff != (size_t)-1) {
+                                const size_t _stride = table->delta_.col_order.size();
+                                for (size_t _di = 0; _di < table->delta_.nrows_; ++_di) {
+                                    size_t _off = _di * _stride + _coff;
+                                    uint32_t _v = (_off < table->delta_.u32meta.size()) ? table->delta_.u32meta[_off] : 0u;
+                                    _h[_base_n + _di] = _v;
+                                }
+                            }
+                        }
+                        _cew = cudaMemcpy(_dst, _h.data(), _n * sizeof(uint32_t), cudaMemcpyHostToDevice);
+                        if (_cew != cudaSuccess) { cudaFree(_dst); return fail(400, "cudaMemcpy failed"); }
+                        colptr = (const void*)_dst;
+                        _wg.v.push_back(_dst);
+                    }
+                    if (kind == M10Filter::EQ || kind == M10Filter::NEQ) {
+                        const JVal* vv = getj(f, "value", "val");
+                        uint32_t v = 0; if (!j_u32(vv, v)) return fail(400, "bad filter value");
+                        mf.lo = v; mf.hi = v;
+                    } else if (kind == M10Filter::LT || kind == M10Filter::LTE || kind == M10Filter::LE) {
+                        const JVal* vv = getj(f, "value", "val");
+                        const JVal* hv = getj(f, "hi", "high");
+                        const JVal* use = hv ? hv : vv;
+                        uint32_t v = 0; if (!j_u32(use, v)) return fail(400, "bad filter value");
+                        mf.hi = v; mf.lo = 0;
+                    } else if (kind == M10Filter::GT || kind == M10Filter::GTE) {
+                        const JVal* vv = getj(f, "value", "val");
+                        const JVal* lv = getj(f, "lo", "low");
+                        const JVal* use = lv ? lv : vv;
+                        uint32_t v = 0; if (!j_u32(use, v)) return fail(400, "bad filter value");
+                        mf.lo = v; mf.hi = 0;
+                    } else if (kind == M10Filter::BETWEEN) {
+                        const JVal* lv = getj(f, "lo", "low");
+                        const JVal* hv = getj(f, "hi", "high");
+                        uint32_t lo = 0, hi = 0;
+                        if (!j_u32(lv, lo) || !j_u32(hv, hi)) return fail(400, "bad filter range");
+                        if (lo > hi) return fail(400, "bad filter range");
+                        mf.lo = lo; mf.hi = hi;
+                    } else if (kind == M10Filter::IN) {
+                        const JVal* vv = jget(f, "values");
+                        if (!vv || vv->t != JVal::ARR || vv->a.empty() || vv->a.size() > 16) return fail(400, "bad filter values");
+                        mf.in_count = (int)vv->a.size();
+                        for (size_t j = 0; j < vv->a.size(); ++j) {
+                            uint32_t v = 0; if (!j_u32(&vv->a[j], v)) return fail(400, "bad filter value");
+                            mf.in_vals[j] = v;
+                        }
+                    } else return fail(400, "bad filter kind");
+                } else if (md == 2) {
+                    if (table->delta_.nrows_ > 0) return fail(400, "i64/f64 filter with live delta: compact first");
+                    dtype = 2;
+                    colptr = (const void*)table->meta[col]->device_ptr();
+                    auto to_i64 = [&](const JVal* v) -> uint64_t { if (!v || v->t != JVal::NUM || !isfinite(v->num)) { fail(400, "bad number"); throw std::runtime_error("bad number"); } if (v->num < (double)INT64_MIN || v->num > (double)INT64_MAX || v->num != std::floor(v->num)) { fail(400, "bad number"); throw std::runtime_error("bad number"); } return (uint64_t)(int64_t)v->num; };
+                    if (kind == M10Filter::EQ || kind == M10Filter::NEQ) {
+                        const JVal* vv = getj(f, "value", "val");
+                        mf.lo = to_i64(vv); mf.hi = mf.lo;
+                    } else if (kind == M10Filter::LT || kind == M10Filter::LTE || kind == M10Filter::LE) {
+                        const JVal* vv = getj(f, "value", "val");
+                        const JVal* hv = getj(f, "hi", "high");
+                        const JVal* use = hv ? hv : vv;
+                        mf.hi = to_i64(use); mf.lo = 0;
+                    } else if (kind == M10Filter::GT || kind == M10Filter::GTE) {
+                        const JVal* vv = getj(f, "value", "val");
+                        const JVal* lv = getj(f, "lo", "low");
+                        const JVal* use = lv ? lv : vv;
+                        mf.lo = to_i64(use); mf.hi = 0;
+                    } else if (kind == M10Filter::BETWEEN) {
+                        const JVal* lv = getj(f, "lo", "low");
+                        const JVal* hv = getj(f, "hi", "high");
+                        mf.lo = to_i64(lv); mf.hi = to_i64(hv);
+                        if ((int64_t)mf.lo > (int64_t)mf.hi) return fail(400, "bad filter range");
+                    } else if (kind == M10Filter::IN) {
+                        const JVal* vv = jget(f, "values");
+                        if (!vv || vv->t != JVal::ARR || vv->a.empty() || vv->a.size() > 16) return fail(400, "bad filter values");
+                        mf.in_count = (int)vv->a.size();
+                        for (size_t j = 0; j < vv->a.size(); ++j) mf.in_vals[j] = to_i64(&vv->a[j]);
+                    } else return fail(400, "bad filter kind");
+                } else if (md == 3) {
+                    if (table->delta_.nrows_ > 0) return fail(400, "i64/f64 filter with live delta: compact first");
+                    dtype = 3;
+                    colptr = (const void*)table->meta[col]->device_ptr();
+                    auto to_f64 = [&](const JVal* v) -> uint64_t { if (!v || v->t != JVal::NUM || !isfinite(v->num)) { fail(400, "bad number"); throw std::runtime_error("bad number"); } double d = v->num; uint64_t u; std::memcpy(&u, &d, sizeof(u)); return u; };
+                    if (kind == M10Filter::EQ || kind == M10Filter::NEQ) {
+                        const JVal* vv = getj(f, "value", "val");
+                        mf.lo = to_f64(vv); mf.hi = mf.lo;
+                    } else if (kind == M10Filter::LT || kind == M10Filter::LTE || kind == M10Filter::LE) {
+                        const JVal* vv = getj(f, "value", "val");
+                        const JVal* hv = getj(f, "hi", "high");
+                        const JVal* use = hv ? hv : vv;
+                        mf.hi = to_f64(use); mf.lo = 0;
+                    } else if (kind == M10Filter::GT || kind == M10Filter::GTE) {
+                        const JVal* vv = getj(f, "value", "val");
+                        const JVal* lv = getj(f, "lo", "low");
+                        const JVal* use = lv ? lv : vv;
+                        mf.lo = to_f64(use); mf.hi = 0;
+                    } else if (kind == M10Filter::BETWEEN) {
+                        const JVal* lv = getj(f, "lo", "low");
+                        const JVal* hv = getj(f, "hi", "high");
+                        mf.lo = to_f64(lv); mf.hi = to_f64(hv);
+                    } else if (kind == M10Filter::IN) {
+                        const JVal* vv = jget(f, "values");
+                        if (!vv || vv->t != JVal::ARR || vv->a.empty() || vv->a.size() > 16) return fail(400, "bad filter values");
+                        mf.in_count = (int)vv->a.size();
+                        for (size_t j = 0; j < vv->a.size(); ++j) mf.in_vals[j] = to_f64(&vv->a[j]);
+                    } else return fail(400, "bad filter kind");
+                } else return fail(400, "unsupported filter column type");
+            } else {
+                return fail(400, "unknown filter column");
+            }
+            mf.kind = kind;
+            mf.dtype = dtype;
+            mf.col = (uint32_t)fs.size();
+            fptrs.push_back(colptr);
+            fs.push_back(mf);
+            fnames.push_back(col);
+            return std::string();
+        } catch (const std::exception&) { return fail(400, "bad filter (invalid numeric value)"); } };
+        const JVal* fsv = jget(root, "filters");
+        if (fsv && fsv->t != JVal::NUL) {
+            if (fsv->t != JVal::ARR || fsv->a.size() > 4) return fail(400, "filters must be array of <=4");
+            for (const JVal& f : fsv->a) { std::string e = add_pred(f, 0); if (!e.empty()) return e; }
+        }
+        const JVal* gsv = jget(root, "filter_groups");
+        if (gsv && gsv->t != JVal::NUL) {
+            if (gsv->t != JVal::ARR || gsv->a.size() > 8) return fail(400, "filter_groups must be array of <=8");
+            uint8_t gid = 1;
+            for (const JVal& g : gsv->a) {
+                if (g.t != JVal::ARR || g.a.empty() || g.a.size() > 16) return fail(400, "filter group must be non-empty array <=16");
+                for (const JVal& f : g.a) { std::string e = add_pred(f, gid); if (!e.empty()) return e; }
+                ++gid;
+            }
+        }
+
+        // Copy raw float32 queries directly (no ASCII parse)
+        std::vector<std::vector<float>> queries;
+        queries.resize(B);
+        const float* qraw = reinterpret_cast<const float*>(body.data() + raw_off);
+        for (size_t bi = 0; bi < B; ++bi) {
+            queries[bi].resize(dim);
+            std::memcpy(queries[bi].data(), qraw + bi * dim, dim * sizeof(float));
+        }
+
+        const size_t rows = table->rows;
+        const int fM = (int)fptrs.size();
+        int* d_mask = nullptr;
+        if (table->tomb_count_ > 0) {
+            if (!sync_tombstone_mask_locked(*table, &d_mask)) return fail(400, "cudaMalloc failed");
+        }
+        uint64_t** d_fptrs = nullptr; M10Filter* d_fs = nullptr;
+        if (fM > 0) {
+            cudaError_t ce = cudaMalloc(&d_fptrs, (size_t)fM * sizeof(uint64_t*));
+            if (ce != cudaSuccess) { if (d_mask) cudaFree(d_mask); return fail(400, "cudaMalloc failed"); }
+            ce = cudaMemcpy(d_fptrs, fptrs.data(), (size_t)fM * sizeof(uint64_t*), cudaMemcpyHostToDevice);
+            if (ce != cudaSuccess) { cudaFree(d_fptrs); if (d_mask) cudaFree(d_mask); return fail(400, "cudaMemcpy failed"); }
+            ce = cudaMalloc(&d_fs, (size_t)fM * sizeof(M10Filter));
+            if (ce != cudaSuccess) { cudaFree(d_fptrs); if (d_mask) cudaFree(d_mask); return fail(400, "cudaMalloc failed"); }
+            ce = cudaMemcpy(d_fs, fs.data(), (size_t)fM * sizeof(M10Filter), cudaMemcpyHostToDevice);
+            if (ce != cudaSuccess) { cudaFree(d_fs); cudaFree(d_fptrs); if (d_mask) cudaFree(d_mask); return fail(400, "cudaMemcpy failed"); }
+        }
+        std::vector<std::vector<std::pair<float,uint32_t>>> batched_hits;
+        double total_gpu_ms = 0.0;
+        int nprobe_out = 0; bool use_ivf_out = false;
+        std::string serr = run_batched_core(*table, vec, dim, rows, queries, k, quant, cosine, nprobe_req,
+                                            fptrs, fs, fnames, (const void* const*)d_fptrs, d_fs, fM, d_mask,
+                                            batched_hits, total_gpu_ms, nprobe_out, use_ivf_out, rerank_k);
+        if (!serr.empty()) {
+            if (d_mask) cudaFree(d_mask);
+            if (fM > 0) { cudaFree(d_fptrs); cudaFree(d_fs); }
+            return fail(400, serr.c_str());
+        }
+        if (d_mask) cudaFree(d_mask);
+        if (fM > 0) { cudaFree(d_fptrs); cudaFree(d_fs); }
+        const uint64_t cold_borrows = eng_.stats().cold_borrows;
+
+        // Build binary response: [4B LE json_len][JSON][ids B*k*u32][scores B*k*f32]
+        std::string json = "{\"ok\":true,\"B\":" + std::to_string(B) + ",\"k\":" + std::to_string(k)
+            + ",\"gpu_ms\":" + std::to_string((long long)total_gpu_ms)
+            + ",\"cold_borrows\":" + std::to_string(cold_borrows)
+            + ",\"counts\":[";
+        for (size_t bi = 0; bi < B; ++bi) { if (bi) json += ','; json += std::to_string(batched_hits[bi].size()); }
+        json += "]}";
+        const uint32_t jlen = (uint32_t)json.size();
+        const size_t payload_n = B * (size_t)k;
+        std::string out;
+        out.resize(4 + json.size() + payload_n * 4u + payload_n * 4u);
+        unsigned char* p = reinterpret_cast<unsigned char*>(&out[0]);
+        p[0] = (unsigned char)(jlen & 0xFF);
+        p[1] = (unsigned char)((jlen >> 8) & 0xFF);
+        p[2] = (unsigned char)((jlen >> 16) & 0xFF);
+        p[3] = (unsigned char)((jlen >> 24) & 0xFF);
+        std::memcpy(p + 4, json.data(), json.size());
+        uint32_t* ids_out = reinterpret_cast<uint32_t*>(p + 4 + json.size());
+        float* scores_out = reinterpret_cast<float*>(p + 4 + json.size() + payload_n * 4u);
+        for (size_t bi = 0; bi < B; ++bi) {
+            const auto& hits = batched_hits[bi];
+            for (int i = 0; i < k; ++i) {
+                const size_t idx = bi * (size_t)k + (size_t)i;
+                if (i < (int)hits.size()) {
+                    ids_out[idx] = (uint32_t)hits[i].second;
+                    scores_out[idx] = hits[i].first;
+                } else {
+                    ids_out[idx] = 0xFFFFFFFFu;
+                    scores_out[idx] = -INFINITY;
+                }
+            }
+        }
         status = 200;
         return out;
 #else

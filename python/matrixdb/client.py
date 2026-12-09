@@ -81,10 +81,12 @@ class MatrixDBClient:
                 pass
             self._conn = None
 
-    def _request(self, method, path, body=None, content_type=None):
+    def _request(self, method, path, body=None, content_type=None, accept=None):
         headers = {}
         if content_type is not None:
             headers["Content-Type"] = content_type
+        if accept is not None:
+            headers["Accept"] = accept
         if self._api_key:
             headers["Authorization"] = f"Bearer {self._api_key}"
         last_err = None
@@ -305,6 +307,99 @@ class MatrixDBClient:
             "filters": _jsonable(filters or []),
         }
         return self._json(f"/tables/{table}/search_batch", payload)
+
+    def search_batch_raw(
+        self,
+        table,
+        queries_np,
+        k=10,
+        vec="v",
+        quant="fp16",
+        cosine=True,
+        nprobe=None,
+        filters=None,
+        filter_groups=None,
+    ):
+        """Binary search_batch: POST queries as float32 bytes, parse binary response.
+
+        Args:
+            table: table name.
+            queries_np: numpy array of shape (B, dim), float32-compatible.
+            k: top-k.
+            vec: vector column name.
+            quant: quantization mode (e.g. "fp16").
+            cosine: cosine similarity flag.
+            nprobe: IVF nprobe (optional).
+            filters: filter list (optional).
+            filter_groups: filter groups (optional).
+
+        Returns:
+            (ids, scores, meta) where ids is uint32[B,k], scores is float32[B,k],
+            and meta is the response JSON dict.
+        """
+        q = np.ascontiguousarray(queries_np, dtype=np.float32)
+        if q.ndim == 1:
+            q = q.reshape(1, -1)
+        if q.ndim != 2:
+            raise ValueError(f"queries_np must be 1D or 2D, got shape {queries_np.shape!r}")
+        batch, dim = q.shape
+        if batch < 1 or batch > 512:
+            raise ValueError(f"batch must be in 1..512, got {batch}")
+        if dim < 1:
+            raise ValueError(f"dim must be >= 1, got {dim}")
+
+        header = {
+            "vec": vec,
+            "batch": int(batch),
+            "dim": int(dim),
+            "k": int(k),
+            "quant": quant,
+            "cosine": bool(cosine),
+        }
+        if nprobe is not None:
+            header["nprobe"] = int(nprobe)
+        if filters is not None:
+            header["filters"] = _jsonable(filters)
+        if filter_groups is not None:
+            header["filter_groups"] = _jsonable(filter_groups)
+
+        header_bytes = json.dumps(_jsonable(header), separators=(",", ":")).encode("utf-8")
+        body = struct.pack("<I", len(header_bytes)) + header_bytes + q.tobytes()
+        data = self._request(
+            "POST",
+            f"/tables/{table}/search_batch_raw",
+            body=body,
+            content_type="application/octet-stream",
+            accept="application/octet-stream",
+        )
+
+        if len(data) < 4:
+            raise RuntimeError("search_batch_raw: response too short")
+        (json_len,) = struct.unpack("<I", data[:4])
+        if len(data) < 4 + json_len:
+            raise RuntimeError("search_batch_raw: truncated JSON header")
+        meta = json.loads(data[4 : 4 + json_len].decode("utf-8"))
+        if not meta.get("ok", False):
+            raise RuntimeError(f"search_batch_raw: server error: {meta}")
+
+        b = int(meta.get("B", batch))
+        kk = int(meta.get("k", k))
+        expected = b * kk
+        off = 4 + json_len
+        ids_bytes = expected * 4
+        scores_bytes = expected * 4
+        if len(data) != off + ids_bytes + scores_bytes:
+            raise RuntimeError(
+                f"search_batch_raw: bad response size {len(data)} "
+                f"(expected {off + ids_bytes + scores_bytes} for B={b} k={kk})"
+            )
+        ids = np.frombuffer(data, dtype=np.uint32, count=expected, offset=off).reshape(b, kk).copy()
+        scores = (
+            np.frombuffer(data, dtype=np.float32, count=expected, offset=off + ids_bytes)
+            .reshape(b, kk)
+            .copy()
+        )
+        return ids, scores, meta
 
     def compact(self, table):
         return self._json(f"/tables/{table}/compact", {})

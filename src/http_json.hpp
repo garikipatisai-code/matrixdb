@@ -302,15 +302,18 @@ inline int http_read_request(int fd, Req& req, std::string& buf) {
     else                           req.keep_alive = (conn_l == "keep-alive");
 
     // body (POST/PUT require Content-Length; capped). The load_raw route carries a
-    // 1 GiB raw envelope, so its cap is raw+json; search_batch carries B<=128 queries
+    // 1 GiB raw envelope, so its cap is raw+json; search_batch_raw carries a raw
+    // query batch capped at 16MiB+json overhead; search_batch carries B<=128 queries
     // (worst case ~1.6MB) so 4MiB+json overhead; every other route stays at 1 MiB JSON.
     if (req.method == "POST" || req.method == "PUT") {
         if (content_length < 0) return 400;
         const bool load_raw = ends_with(req.path, "/load_raw");
+        const bool search_batch_raw = ends_with(req.path, "/search_batch_raw");
         const bool load_chunk = ends_with(req.path, "/load_chunk");
         const bool search_batch = ends_with(req.path, "/search_batch");
         const long long cap = load_raw ? (kRawCap + kJsonCap + 8)
                             : load_chunk ? (kRawCap + kJsonCap + 8)
+                            : search_batch_raw ? (16LL * 1024LL * 1024LL + kJsonCap + 8)
                             : search_batch ? (4LL * 1024LL * 1024LL + kJsonCap + 8)
                             : kJsonCap;
         if (content_length > cap) return 413;
@@ -408,15 +411,18 @@ inline int http_read_request(ConnIo& io, Req& req, std::string& buf) {
     else                           req.keep_alive = (conn_l == "keep-alive");
 
     // body (POST/PUT require Content-Length; capped). The load_raw route carries a
-    // 1 GiB raw envelope, so its cap is raw+json; search_batch carries B<=128 queries
+    // 1 GiB raw envelope, so its cap is raw+json; search_batch_raw carries a raw
+    // query batch capped at 16MiB+json overhead; search_batch carries B<=128 queries
     // (worst case ~1.6MB) so 4MiB+json overhead; every other route stays at 1 MiB JSON.
     if (req.method == "POST" || req.method == "PUT") {
         if (content_length < 0) return 400;
         const bool load_raw = ends_with(req.path, "/load_raw");
+        const bool search_batch_raw = ends_with(req.path, "/search_batch_raw");
         const bool load_chunk = ends_with(req.path, "/load_chunk");
         const bool search_batch = ends_with(req.path, "/search_batch");
         const long long cap = load_raw ? (kRawCap + kJsonCap + 8)
                             : load_chunk ? (kRawCap + kJsonCap + 8)
+                            : search_batch_raw ? (16LL * 1024LL * 1024LL + kJsonCap + 8)
                             : search_batch ? (4LL * 1024LL * 1024LL + kJsonCap + 8)
                             : kJsonCap;
         if (content_length > cap) return 413;

@@ -1,0 +1,10 @@
+{
+  "plan": "docs/plans/g2-binary-batch-plan.md",
+  "plan_sha256": "bbc4ec03a0bad5d169ba117ac298c6760f9ce15cb9989ee1767d7f63cf8d40e3",
+  "tasks": [
+    { "task": "T1", "verify": "make cuda + raw endpoint checks", "exit": 0, "at": "2026-12-09T21:54:03Z" },
+    { "task": "T2", "verify": "make cpu + shared_lock read path checks", "exit": 0, "at": "2026-12-09T21:54:03Z" },
+    { "task": "T3", "verify": "SDK+bench raw path smoke + housekeeping", "exit": 0, "at": "2026-12-09T21:54:03Z" },
+    { "task": "T4", "verify": "verify_g2_search_batch_raw.py + 8 verifiers + proof/rubric", "exit": 0, "at": "2026-12-09T21:54:03Z" }
+  ]
+}

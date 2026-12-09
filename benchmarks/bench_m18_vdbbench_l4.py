@@ -397,6 +397,63 @@ def search_batch_call(base, table, queries, k, quant, nprobe, tenant_eq=None, pr
     return [([int(x) for x in j.get("ids", [])], [float(x) for x in j.get("scores", [])])]
 
 
+def search_batch_raw_call(base, table, queries, k, quant, nprobe, tenant_eq=None, price_lo=None, auth_token=None):
+    """Binary search_batch: 4B LE json_len + JSON + B*dim*float32; returns list of (ids,scores)."""
+    if not queries:
+        return []
+    if auth_token is None:
+        auth_token = os.environ.get("MATRIXDB_AUTH_TOKEN")
+    dim = len(queries[0])
+    bcount = len(queries)
+    body = {"vec": "v", "batch": int(bcount), "dim": int(dim), "k": int(k),
+            "quant": quant, "cosine": True}
+    if nprobe is not None and int(nprobe) > 0:
+        body["nprobe"] = int(nprobe)
+    fl = _filters_payload(tenant_eq, price_lo)
+    if fl:
+        body["filters"] = fl
+    jbytes = json.dumps(body).encode()
+    # Payload: contiguous float32 B*dim in row-major order
+    import array
+    arr = array.array("f")
+    for q in queries:
+        if len(q) != dim:
+            raise RuntimeError("search_batch_raw dim mismatch: %d vs %d" % (len(q), dim))
+        arr.extend(float(x) for x in q)
+    payload = struct.pack("<I", len(jbytes)) + jbytes + arr.tobytes()
+    req = urllib.request.Request(base + "/tables/%s/search_batch_raw" % table,
+                                 data=payload, method="POST")
+    req.add_header("Content-Type", "application/octet-stream")
+    if auth_token:
+        req.add_header("Authorization", "Bearer %s" % auth_token)
+    try:
+        with urllib.request.urlopen(req, timeout=600) as resp:
+            raw = resp.read()
+    except urllib.error.HTTPError as e:
+        raise RuntimeError("HTTP %d: %s" % (e.code, e.read()[:400]))
+    if len(raw) < 4:
+        raise RuntimeError("search_batch_raw: short response")
+    (rjlen,) = struct.unpack("<I", raw[:4])
+    if len(raw) < 4 + rjlen:
+        raise RuntimeError("search_batch_raw: truncated json")
+    j = json.loads(raw[4:4 + rjlen].decode())
+    if not j.get("ok"):
+        raise RuntimeError("search_batch_raw failed: %s" % str(j)[:300])
+    off = 4 + rjlen
+    need = bcount * int(k) * 4
+    if len(raw) < off + need * 2:
+        raise RuntimeError("search_batch_raw: truncated payload (have=%d need>=%d)" % (len(raw), off + need * 2))
+    ids_flat = struct.unpack("<%dI" % (bcount * int(k)), raw[off:off + need])
+    off += need
+    scores_flat = struct.unpack("<%df" % (bcount * int(k)), raw[off:off + need])
+    out = []
+    for bi in range(bcount):
+        s = bi * int(k)
+        e = s + int(k)
+        out.append((list(int(x) for x in ids_flat[s:e]), list(float(x) for x in scores_flat[s:e])))
+    return out
+
+
 def map_ids_to_original(ids, ids_all):
     out = []
     n = len(ids_all)
@@ -421,8 +478,10 @@ def run_serial(base, ing, queries, k, quant, nprobe, tenant_eq=None, price_lo=No
 
 
 def run_qps_batch(base, ing, queries, k, quant, nprobe, tenant_eq=None, price_lo=None,
-                  threads=4, repeats=1, batch_size=128):
-    """QPS burst via search_batch B=128 split into batches of 128; threads=4."""
+                  threads=4, repeats=1, batch_size=128, auth_token=None):
+    """QPS burst via search_batch raw binary (B=batch_size), threads=4. Measures GPU throughput w/o ASCII parsing."""
+    if auth_token is None:
+        auth_token = os.environ.get("MATRIXDB_AUTH_TOKEN")
     total_queries = len(queries) * repeats
     # build batches of query indices
     batches = []
@@ -448,8 +507,9 @@ def run_qps_batch(base, ing, queries, k, quant, nprobe, tenant_eq=None, price_lo
             qs = [queries[i] for i in bidx]
             t0 = time.perf_counter()
             try:
-                _res = search_batch_call(base, ing["table"], qs, k, quant, nprobe,
-                                         tenant_eq=tenant_eq, price_lo=price_lo)
+                _res = search_batch_raw_call(base, ing["table"], qs, k, quant, nprobe,
+                                             tenant_eq=tenant_eq, price_lo=price_lo,
+                                             auth_token=auth_token)
                 dt = (time.perf_counter() - t0) * 1000.0
                 per_q = dt / max(1, len(qs))
                 with lock:
@@ -467,14 +527,21 @@ def run_qps_batch(base, ing, queries, k, quant, nprobe, tenant_eq=None, price_lo
     batch_lats = [x["batch_ms"] for x in lats]
     ok_queries = sum(x["batch_n"] for x in lats)
     qps = (ok_queries / wall) if wall > 0 else None
-    return {"threads": threads, "batch_size": batch_size, "total_queries": total_queries,
+    err_sample = errs[:1]
+    if ok_queries == 0 and err_sample:
+        log("VDB_QPS_BATCH_ERROR case=%s err=%s" % (ing.get("table"), err_sample[0]))
+    out = {"threads": threads, "batch_size": batch_size, "total_queries": total_queries,
             "ok_queries": ok_queries, "wall_s": round(wall, 4),
             "qps_batch": round(qps, 4) if qps is not None else None,
             "p50_ms_per_query_implied": percentile(per_query_lats, 50),
             "p99_ms_per_query_implied": percentile(per_query_lats, 99),
             "p50_ms_batch": percentile(batch_lats, 50),
             "p99_ms_batch": percentile(batch_lats, 99),
-            "errors": len(errs), "error_sample": errs[:1]}
+            "errors": len(errs), "error_sample": err_sample,
+            "batch_protocol": "search_batch_raw"}
+    if ok_queries == 0 and err_sample:
+        out["error"] = err_sample[0]
+    return out
 
 
 def run_qps_conc_single(base, ing, queries, k, quant, nprobe, tenant_eq=None, price_lo=None,
@@ -558,7 +625,8 @@ def run_group(ing, queries, gt, quant, nprobe, tenant_eq, price_lo, truth_label,
     rec10 = recall_lists([g[:10] for g in got100], gt, 10)
     rec100 = recall_lists([g[:100] for g in got100], gt, 100)
     burst = run_qps_batch(base_G, ing, queries, 100, quant, nprobe, tenant_eq=tenant_eq,
-                          price_lo=price_lo, threads=qps_threads_G, repeats=1, batch_size=batch_size_G)
+                          price_lo=price_lo, threads=qps_threads_G, repeats=1, batch_size=batch_size_G,
+                          auth_token=os.environ.get("MATRIXDB_AUTH_TOKEN"))
     conc = run_qps_conc_single(base_G, ing, queries, 100, quant, nprobe, tenant_eq=tenant_eq,
                                price_lo=price_lo, threads=32)
     burst["qps_conc_single"] = conc.get("qps_conc_single")
@@ -963,6 +1031,7 @@ def main():
            "quant_requested": args.quant, "chunk_rows": args.chunk_rows, "nlist_arg": args.nlist,
            "nprobe_list": nprobes, "nprobe_by_quant": nprobes_by_quant,
            "nprobe_explicit": nprobe_explicit, "batch_size": batch_size, "qps_threads": qps_threads,
+           "batch_protocol": "search_batch_raw",
            "cache_dir": args.cache_dir,
            "results": results,
            "notes": ["Measured values only; no fabrication.",
@@ -970,7 +1039,7 @@ def main():
                      "Single-table chunked ingest (load_chunk row_offset=running with total_rows+finalize); no shard merge.",
                      "IVF: build_ivf after ingest (nlist default 256 smoke / 1024 1M / 4096 10M; --nlist 0 skip). nprobe passed per search; per-nprobe results recorded.",
                      "nprobe defaults (when --nprobe not set): smoke 16,32; full fp16 32,64; full int8 64,96. Explicit --nprobe overrides. C label_1p fixed nprobe=0; C 99sel uses int8 nprobe list.",
-                     "QPS: search_batch B=%d (threads=%d) + serial p50/p99 concurrency=1; both qps_batch and qps_serial_implied reported." % (batch_size, qps_threads),
+                     "QPS: search_batch raw binary B=%d (threads=%d) via search_batch_raw_call (4B LE json_len + JSON + float32 vectors; response 4B LE json + u32 ids + f32 scores) to measure GPU throughput w/o ASCII parsing; serial p50/p99 and qps_conc_single remain on /vector_search JSON. qps_batch and qps_serial_implied reported." % (batch_size, qps_threads),
                      "C_1p: label_1p tenant filter (official LabelFilter(0.01) gt) uses nprobe=0 exact fallback; C_99sel: price>=size*0.01 (official IntFilter(0.01) head gt, 99%% pass) uses normal nprobe list. No 99%% label exists in official package (max label_50p) — disclosed.",
                      "VRAM gates for 10M: total_mb>=14500 allows INT8, total_mb>=22000 allows FP16; L4 runs all. SKIP with reason when gate not met.",
                      "Parquet/S3 cache: --cache-dir (default /tmp/vdb_cache); vectordb-bench cache reused when present; never deleted/fabricated. VDB_CACHE logged.",
