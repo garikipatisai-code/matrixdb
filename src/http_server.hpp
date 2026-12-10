@@ -2189,7 +2189,7 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
                 {
                     JVal body2v;
                     if (jparse(body.data(), body.size(), body2v) && body2v.t == JVal::OBJ) {
-                        std::vector<std::pair<std::string,JVal>> kept;
+                        std::vector<JPair> kept;
                         kept.reserve(body2v.o.size());
                         for (auto& kv : body2v.o) {
                             if (kv.first == "limit" || kv.first == "order_by" || kv.first == "desc") continue;

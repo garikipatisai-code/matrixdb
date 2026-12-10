@@ -19,14 +19,37 @@
 
 // ============================== Minimal JSON ==============================
 
+struct JPair;
+
 struct JVal {
     enum T { NUL, NUM, STR, BOOL, ARR, OBJ } t = NUL;
     double num = 0;
     bool   b   = false;
     std::string s;
     std::vector<JVal> a;
-    std::vector<std::pair<std::string, JVal>> o;
+    std::vector<JPair> o;
+
+    JVal();
+    JVal(const JVal&);
+    JVal(JVal&&) noexcept;
+    JVal& operator=(const JVal&);
+    JVal& operator=(JVal&&) noexcept;
+    ~JVal();
 };
+
+struct JPair {
+    std::string first;
+    JVal second;
+    JPair() = default;
+    JPair(std::string k, JVal v) : first(std::move(k)), second(std::move(v)) {}
+};
+
+inline JVal::JVal() = default;
+inline JVal::JVal(const JVal&) = default;
+inline JVal::JVal(JVal&&) noexcept = default;
+inline JVal& JVal::operator=(const JVal&) = default;
+inline JVal& JVal::operator=(JVal&&) noexcept = default;
+inline JVal::~JVal() = default;
 
 namespace jdetail {
 
