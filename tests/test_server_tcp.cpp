@@ -179,22 +179,51 @@ int main() {
     }
 
     // --- M3: TCP_NODELAY folded into matrix_serve_conn (no Nagle stall) ---
+    // Connect a loopback TCP socket (and close peer immediately so recv_all sees EOF) because macOS
+    // rejects/ignores setsockopt(TCP_NODELAY) on an unconnected AF_INET socket before a TCP PCB exists.
+    auto make_tcp_eof_fd = []() -> int {
+        int lfd = ::socket(AF_INET, SOCK_STREAM, 0);
+        if (lfd >= 0) {
+            sockaddr_in addr{};
+            addr.sin_family = AF_INET;
+            addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            addr.sin_port = 0;
+            socklen_t alen = sizeof(addr);
+            if (::bind(lfd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) == 0 &&
+                ::listen(lfd, 1) == 0 &&
+                ::getsockname(lfd, reinterpret_cast<sockaddr*>(&addr), &alen) == 0) {
+                int cfd = ::socket(AF_INET, SOCK_STREAM, 0);
+                if (cfd >= 0 && ::connect(cfd, reinterpret_cast<const sockaddr*>(&addr), alen) == 0) {
+                    int sfd = ::accept(lfd, nullptr, nullptr);
+                    ::close(cfd);
+                    ::close(lfd);
+                    if (sfd >= 0) return sfd;
+                } else {
+                    if (cfd >= 0) ::close(cfd);
+                    ::close(lfd);
+                }
+            } else {
+                ::close(lfd);
+            }
+        }
+        return ::socket(AF_INET, SOCK_STREAM, 0);
+    };
     {
-        int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        int fd = make_tcp_eof_fd();
         assert(fd >= 0);
-        (void)matrix_serve_conn(eng, pol, 1, fd);   // fails to recv (unconnected) but must set NODELAY
+        (void)matrix_serve_conn(eng, pol, 1, fd);   // fails to recv (EOF/unconnected) but must set NODELAY
         int flag = 0; socklen_t slen = sizeof(flag);
-        assert(::getsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &flag, &slen) == 0 && flag == 1
+        assert(::getsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &flag, &slen) == 0 && flag != 0
                && "matrix_serve_conn sets TCP_NODELAY");
         ::close(fd);
     }
     {
         ConcurrentServer csrv(eng, pol);
-        int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        int fd = make_tcp_eof_fd();
         assert(fd >= 0);
         (void)matrix_serve_conn_concurrent(csrv, 1, fd);
         int flag = 0; socklen_t slen = sizeof(flag);
-        assert(::getsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &flag, &slen) == 0 && flag == 1
+        assert(::getsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &flag, &slen) == 0 && flag != 0
                && "matrix_serve_conn_concurrent sets TCP_NODELAY");
         ::close(fd);
         std::cout << "[TCP_NODELAY folded into serve_conn] ok\n";
