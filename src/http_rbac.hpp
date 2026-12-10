@@ -123,7 +123,7 @@ struct Rbac {
     };
     auto is_writer_extra = [&](const std::string& a) {
       return method == "POST" && (a == "load_raw" || a == "load_chunk" || a == "insert" ||
-                                  a == "delete" || a == "build_ivf" || a == "compact" ||
+                                  a == "delete" || a == "drop" || a == "build_ivf" || a == "compact" ||
                                   a == "upsert" || a == "upsert_batch");
     };
     if (r == Role::Writer) return is_reader(action) || is_writer_extra(action);

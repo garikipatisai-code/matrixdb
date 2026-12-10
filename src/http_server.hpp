@@ -17,6 +17,7 @@
 #include <sys/socket.h>
 #include <sys/time.h>          // struct timeval (SO_RCVTIMEO/SO_SNDTIMEO)
 #include <netinet/in.h>
+#include <arpa/inet.h>
 #include <netinet/tcp.h>       // TCP_NODELAY
 #include <unistd.h>
 #include <sys/stat.h>          // M15: mkdir for persistence roots
@@ -92,6 +93,7 @@ struct M12Table {
     // M18.5: streaming load contract (total_rows required for appends).
     bool load_has_total_rows = false;
     uint64_t load_total_rows = 0;
+    std::vector<int64_t> row_id_map;
 };
 
 #if defined(MATRIX_USE_CUDA)
@@ -139,6 +141,9 @@ public:
     std::string api_key_;
     void set_api_key(std::string k) { api_key_ = std::move(k); }
 
+    std::string bind_addr_ = "127.0.0.1";
+    void set_bind_addr(std::string ip) { bind_addr_ = std::move(ip); }
+
     // M23: TLS / RBAC / JSON logging / metrics (hooks only; no behavior change yet).
     std::string tls_cert_;
     std::string tls_key_;
@@ -163,7 +168,13 @@ public:
         sockaddr_in a{};
         a.sin_family      = AF_INET;
         a.sin_port        = htons(port);
-        a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);     // loopback bind only (127.0.0.1)
+        if (bind_addr_.empty() || bind_addr_ == "127.0.0.1") {
+            a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        } else if (bind_addr_ == "0.0.0.0") {
+            a.sin_addr.s_addr = htonl(INADDR_ANY);
+        } else {
+            if (::inet_pton(AF_INET, bind_addr_.c_str(), &a.sin_addr) != 1) { ::close(fd); return false; }
+        }
         if (::bind(fd, (sockaddr*)&a, sizeof(a)) < 0) { ::close(fd); return false; }
         if (::listen(fd, 128) < 0)                    { ::close(fd); return false; }
         // M23 TLS: init context when cert+key configured (fail => no serve).
@@ -462,6 +473,12 @@ private:
                 if (req.method != "POST") { status = 405; return http_error_json("method not allowed"); }
                 return insert_row(tname, req.body, status);
             }
+            // POST /tables/{name}/drop
+            if (action == "drop") {
+                if (req.method != "POST") { status = 405; return http_error_json("method not allowed"); }
+                if (matrixdb::is_shard_name(tname)) { status = 400; return http_error_json("reserved prefix"); }
+                return drop_table(tname, status);
+            }
         }
         status = 404;
         return http_error_json("not found");
@@ -568,6 +585,39 @@ private:
         // contiguous 0..max_idx => n == max_idx+1; else use max_idx+1 (defensive)
         const size_t computed = (n == max_idx + 1) ? n : (max_idx + 1);
         return computed < SHARD_CAP ? computed : SHARD_CAP;
+    }
+
+    std::string drop_table(const std::string& name, int& status) {
+        std::shared_ptr<M12Table> tbl;
+        {
+            std::lock_guard<std::mutex> lk(tables_mu_);
+            auto it = tables_.find(name);
+            if (it == tables_.end()) { status = 404; return http_error_json("no such table"); }
+            tbl = it->second;
+            tables_.erase(it);
+        }
+        std::unique_lock<std::shared_mutex> tlk(tbl->mu);
+#if defined(MATRIX_USE_CUDA)
+        release_cluster_cache(tbl.get());
+        if (tbl->d_tomb_)          { cudaFree(tbl->d_tomb_);          tbl->d_tomb_ = nullptr; }
+        if (tbl->ivf_centroids_d)  { cudaFree(tbl->ivf_centroids_d);  tbl->ivf_centroids_d = nullptr; }
+        if (tbl->ivf_ids_d)        { cudaFree(tbl->ivf_ids_d);        tbl->ivf_ids_d = nullptr; }
+        if (tbl->ivf_off_d)        { cudaFree(tbl->ivf_off_d);        tbl->ivf_off_d = nullptr; }
+        if (tbl->pq_codes_d)       { cudaFree(tbl->pq_codes_d);       tbl->pq_codes_d = nullptr; }
+        if (tbl->pq_cb_d)          { cudaFree(tbl->pq_cb_d);          tbl->pq_cb_d = nullptr; }
+#endif
+        tbl->vecs.clear();
+        tbl->meta.clear();
+        tbl->meta_dtype.clear();
+        tbl->dicts.clear();
+        tbl->vec_metric.clear();
+        tbl->meta_wal.clear();
+        tbl->row_id_map.clear();
+        tbl->pq_codebooks.clear();
+        tbl->pq_codes.clear();
+        tbl->rows = 0;
+        status = 200;
+        return "{\"ok\":true,\"dropped\":true}";
     }
 
     std::string load_raw(const std::string& name, const std::string& body, int& status) {
@@ -840,6 +890,7 @@ private:
         table->meta_dtype.clear();
         table->vecs.clear();
         table->vec_metric.clear();
+        table->row_id_map.clear();
         table->delta_.clearOnCompact();
         table->delta_.base_rows = 0;
         table->tomb_.clear();
@@ -993,7 +1044,13 @@ if (true) { if (mw->comp && colp->size_bytes()/rows==4) mw->comp->compact_once((
                     table->meta_wal[cn] = std::move(mw);
                 }
                 table->meta[cn] = std::move(col);
-                if (ck == "i64") table->meta_dtype[cn] = 2;
+                if (ck == "i64") {
+                    table->meta_dtype[cn] = 2;
+                    if (cn == "id") {
+                        table->row_id_map.resize((size_t)rows);
+                        std::memcpy(table->row_id_map.data(), p, (size_t)rows * sizeof(int64_t));
+                    }
+                }
                 else if (ck == "f64") table->meta_dtype[cn] = 3;
                 else table->meta_dtype[cn] = 0;
                 ++nmeta;
@@ -1576,11 +1633,22 @@ if (true) { if (mw->comp && colp->size_bytes()/rows==4) mw->comp->compact_once((
         const JVal* appv = jget(root, "append");
         if (!appv || appv->t != JVal::BOOL || !appv->b) return fail(400, "append must be true");
         const JVal* roffv = jget(root, "row_offset");
-        if (!roffv || roffv->t != JVal::NUM) return fail(400, "bad row_offset");
-        const double roffd = roffv->num;
-        if (!std::isfinite(roffd) || roffd < 0.0 || roffd > 20000000.0 || roffd != std::floor(roffd))
+        bool auto_append = false;
+        uint64_t row_offset = 0;
+        if (!roffv || roffv->t == JVal::NUL) {
+            auto_append = true;
+        } else if (roffv->t == JVal::NUM) {
+            const double roffd = roffv->num;
+            if (roffd == -1.0) {
+                auto_append = true;
+            } else if (!std::isfinite(roffd) || roffd < 0.0 || roffd > 20000000.0 || roffd != std::floor(roffd)) {
+                return fail(400, "bad row_offset");
+            } else {
+                row_offset = (uint64_t)roffd;
+            }
+        } else {
             return fail(400, "bad row_offset");
-        const uint64_t row_offset = (uint64_t)roffd;
+        }
         const double rowsd = jnum(rowsv);
         if (!std::isfinite(rowsd) || rowsd < 1.0 || rowsd > 20000000.0 || rowsd != std::floor(rowsd))
             return fail(400, "bad rows");
@@ -1654,8 +1722,8 @@ if (true) { if (mw->comp && colp->size_bytes()/rows==4) mw->comp->compact_once((
             infos.push_back({cn, ck, metric, dt, dim, (uint64_t)offd, (uint64_t)bytd});
         }
         if (expect_off != raw_len) return fail(400, "raw length mismatch");
-        // M18.5: row_offset==0 + no total_rows => legacy replace path (backward-compat).
-        if (row_offset == 0 && !has_total_rows) return load_raw(name, body, status);
+        // M18.5: explicit row_offset==0 + no total_rows => legacy replace path (backward-compat).
+        if (!auto_append && row_offset == 0 && !has_total_rows) return load_raw(name, body, status);
 #if !defined(MATRIX_USE_CUDA)
         (void)body;
         return fail(501, "cuda required");
@@ -1668,15 +1736,16 @@ if (true) { if (mw->comp && colp->size_bytes()/rows==4) mw->comp->compact_once((
             else                    table = it->second;
         }
         std::unique_lock<std::shared_mutex> tlk(table->mu);  // M23 T4: conservative exclusive
+        const uint64_t eff_row_offset = auto_append ? table->rows : row_offset;
         const unsigned char* raw = reinterpret_cast<const unsigned char*>(body.data()) + raw_off;
         uint64_t total = 0;
 
         // Legacy full-rebuild append: row_offset>0, no total_rows (verify_m18_chunk.py path).
         // M18.5b: D2H-free append path (grow-as-needed + append_device_chunk), no HOST materialization.
-        if (row_offset > 0 && !has_total_rows) {
+        if (eff_row_offset > 0 && (!has_total_rows || (auto_append && !table->load_has_total_rows))) {
             if (!table->load_has_total_rows && table->rows == 0) return fail(400, "bad row_offset");
             if (table->load_has_total_rows) return fail(400, "total_rows required for appends");
-            if (table->rows == 0 || row_offset != table->rows) return fail(400, "bad row_offset");
+            if (table->rows == 0 || eff_row_offset != table->rows) return fail(400, "bad row_offset");
             uint64_t total2 = 0;
             if (__builtin_add_overflow(table->rows, (uint64_t)chunk_rows, &total2) || total2 > 20000000ULL)
                 return fail(400, "row limit exceeded");
@@ -1731,6 +1800,7 @@ if (true) { if (mw->comp && colp->size_bytes()/rows==4) mw->comp->compact_once((
             struct _LEntryState { std::string kind; std::string name; size_t rows_or_bytes = 0; };
             std::vector<_LEntryState> _lentry;
             _lentry.reserve(infos.size());
+            const size_t prev_id_map_sz = table->row_id_map.size();
             for (const auto& cii : infos) {
                 if (cii.kind == "vec") {
                     auto itv = table->vecs.find(cii.name);
@@ -1747,6 +1817,7 @@ if (true) { if (mw->comp && colp->size_bytes()/rows==4) mw->comp->compact_once((
                 }
             }
             auto rollback_legacy = [&]() {
+                table->row_id_map.resize(prev_id_map_sz);
                 for (const auto& e : _lentry) {
                     if (e.kind == "vec") {
                         auto itv = table->vecs.find(e.name);
@@ -1784,6 +1855,11 @@ if (true) { if (mw->comp && colp->size_bytes()/rows==4) mw->comp->compact_once((
                         rollback_legacy();
                         return fail(400, "cuda append failed");
                     }
+                    if (cii.kind == "i64" && cii.name == "id") {
+                        const size_t old_sz = table->row_id_map.size();
+                        table->row_id_map.resize(old_sz + (size_t)chunk_rows);
+                        std::memcpy(table->row_id_map.data() + old_sz, pp, (size_t)chunk_rows * sizeof(int64_t));
+                    }
                 }
             }
             table->rows = total2;
@@ -1805,6 +1881,7 @@ if (true) { if (mw->comp && colp->size_bytes()/rows==4) mw->comp->compact_once((
             status = 200;
             return std::string("{\"ok\":true,\"rows\":") + std::to_string(total2) +
                    ",\"appended\":" + std::to_string(chunk_rows) +
+                   ",\"row_offset\":" + std::to_string(eff_row_offset) +
                    ",\"cold_borrows\":" + std::to_string(eng_.stats().cold_borrows) + "}";
 #else
             (void)raw; (void)total2;
@@ -1812,15 +1889,18 @@ if (true) { if (mw->comp && colp->size_bytes()/rows==4) mw->comp->compact_once((
 #endif
         }
 
-        if (row_offset == 0) {
+        if (eff_row_offset == 0) {
             // ---- M18.5 streaming init: reserve once, then append first chunk (no D2H). ----
-            if (total_rows < chunk_rows) return fail(400, "bad total_rows");
+            const uint64_t reserve_rows = has_total_rows ? total_rows : chunk_rows;
+            if (reserve_rows < chunk_rows) return fail(400, "bad total_rows");
             // Reset table for a fresh streaming load.
             table->vecs.clear();
             table->meta.clear();
+            table->meta_dtype.clear();
             table->dicts.clear();
             table->vec_metric.clear();
             table->meta_wal.clear();
+            table->row_id_map.clear();
             // M19 T2a: stale-WAL rotation on replace — delete existing *.wal, keep directory.
             if (!wal_dir_.empty()) {
                 std::string tdir = wal_dir_ + "/" + name;
@@ -1852,8 +1932,8 @@ if (true) { if (mw->comp && colp->size_bytes()/rows==4) mw->comp->compact_once((
 #endif
             table->ivf_built = false; table->ivf_nlist = 0; table->ivf_dim = 0;
             table->ivf_pq_m = 0; table->pq_codebooks.clear(); table->pq_codes.clear();
-            table->load_has_total_rows = true;
-            table->load_total_rows = total_rows;
+            table->load_has_total_rows = has_total_rows;
+            table->load_total_rows = has_total_rows ? total_rows : 0;
             uint32_t colIndex = 0;  // descriptor index across meta+dict cols (WAL col_id), mirrors load_raw
 
             for (const auto& ci : infos) {
@@ -1866,7 +1946,7 @@ if (true) { if (mw->comp && colp->size_bytes()/rows==4) mw->comp->compact_once((
                     auto vc = std::make_unique<VectorColumn>(id, &dummy, 0, ci.dim);
                     vc->set_dtype(want);
 #if defined(MATRIX_USE_CUDA)
-                    if (!vc->reserve_device((size_t)total_rows)) return fail(400, "cudaMalloc failed");
+                    if (!vc->reserve_device((size_t)reserve_rows)) return fail(400, "cudaMalloc failed");
 #else
                     return fail(400, "load_raw requires CUDA build");
 #endif
@@ -1885,7 +1965,7 @@ if (true) { if (mw->comp && colp->size_bytes()/rows==4) mw->comp->compact_once((
                         }
                     }
 #if defined(MATRIX_USE_CUDA)
-                    if (!dc->codes.reserve_device_bytes((size_t)total_rows * 4)) return fail(400, "cudaMalloc failed");
+                    if (!dc->codes.reserve_device_bytes((size_t)reserve_rows * 4)) return fail(400, "cudaMalloc failed");
 #else
                     return fail(400, "load_raw requires CUDA build");
 #endif
@@ -1905,12 +1985,12 @@ if (true) { if (mw->comp && colp->size_bytes()/rows==4) mw->comp->compact_once((
                             TieredColumn* colp = &dc->codes;
                             std::unordered_map<uint64_t, uint64_t> replay;
                             mw->wal->replay([&](const WalRecord& r) {
-                                if (r.row_id < total_rows) replay[r.row_id] = r.value;
+                                if (r.row_id < reserve_rows) replay[r.row_id] = r.value;
                             });
                             for (auto& rp : replay) {
                                 if (!colp->append_delta(rp.first, rp.second)) {
 #if defined(MATRIX_USE_CUDA)
-if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_once((uint32_t*)colp->device_ptr(), total_rows); }
+if (true) { if (mw->comp && colp->size_bytes()/reserve_rows==4) mw->comp->compact_once((uint32_t*)colp->device_ptr(), reserve_rows); }
 #endif
                                     if (!colp->append_delta(rp.first, rp.second))
                                         return fail(500, "replay delta cap");
@@ -1930,7 +2010,7 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
                     unsigned char dummy = 0;
                     auto col = std::make_unique<TieredColumn>(id, &dummy, 0);
 #if defined(MATRIX_USE_CUDA)
-                    if (!col->reserve_device_bytes((size_t)total_rows * (size_t)width)) return fail(400, "cudaMalloc failed");
+                    if (!col->reserve_device_bytes((size_t)reserve_rows * (size_t)width)) return fail(400, "cudaMalloc failed");
 #else
                     return fail(400, "load_raw requires CUDA build");
 #endif
@@ -1950,12 +2030,12 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
                             TieredColumn* colp = col.get();
                             std::unordered_map<uint64_t, uint64_t> replay;
                             mw->wal->replay([&](const WalRecord& r) {
-                                if (r.row_id < total_rows) replay[r.row_id] = r.value;
+                                if (r.row_id < reserve_rows) replay[r.row_id] = r.value;
                             });
                             for (auto& rp : replay) {
                                 if (!colp->append_delta(rp.first, rp.second)) {
 #if defined(MATRIX_USE_CUDA)
-if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_once((uint32_t*)colp->device_ptr(), total_rows); }
+if (true) { if (mw->comp && colp->size_bytes()/reserve_rows==4) mw->comp->compact_once((uint32_t*)colp->device_ptr(), reserve_rows); }
 #endif
                                     if (!colp->append_delta(rp.first, rp.second))
                                         return fail(500, "replay delta cap");
@@ -1980,7 +2060,7 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
                 return fail(400, "bad row_offset");
             if (!table->load_has_total_rows || table->load_total_rows != total_rows)
                 return fail(400, "total_rows mismatch");
-            if (row_offset != table->rows) return fail(400, "bad row_offset");
+            if (eff_row_offset != table->rows) return fail(400, "bad row_offset");
             if (infos.size() != table->vecs.size() + table->meta.size() + table->dicts.size())
                 return fail(400, "column mismatch");
             for (const auto& ci : infos) {
@@ -2016,7 +2096,7 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
 
         if (__builtin_add_overflow(table->rows, chunk_rows, &total) || total > 20000000ULL)
             return fail(400, "row limit exceeded");
-        if (has_total_rows && total > total_rows) return fail(400, "chunk exceeds total_rows");
+        if (has_total_rows && !auto_append && total > total_rows) return fail(400, "chunk exceeds total_rows");
 
         // Pre-grow ALL involved columns before ANY column mutation.
         // On any grow failure -> 400 immediately, zero data mutations.
@@ -2058,6 +2138,7 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
         struct _EntryState { std::string kind; std::string name; size_t rows_or_bytes = 0; };
         std::vector<_EntryState> _entry;
         _entry.reserve(infos.size());
+        const size_t prev_id_map_sz = table->row_id_map.size();
         for (const auto& ci : infos) {
             if (ci.kind == "vec") {
                 auto itv = table->vecs.find(ci.name);
@@ -2074,6 +2155,7 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
             }
         }
         auto rollback_entry = [&]() {
+            table->row_id_map.resize(prev_id_map_sz);
             for (const auto& e : _entry) {
                 if (e.kind == "vec") {
                     auto itv = table->vecs.find(e.name);
@@ -2124,6 +2206,11 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
                     rollback_entry();
                     return fail(400, "cuda append failed");
                 }
+                if (ci.kind == "i64" && ci.name == "id") {
+                    const size_t old_sz = table->row_id_map.size();
+                    table->row_id_map.resize(old_sz + (size_t)chunk_rows);
+                    std::memcpy(table->row_id_map.data() + old_sz, p, (size_t)chunk_rows * sizeof(int64_t));
+                }
 #else
                 rollback_entry();
                 return fail(400, "load_raw requires CUDA build");
@@ -2162,14 +2249,18 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
             }
         }
 
+        if (!finv && auto_append && has_total_rows) {
+            finalize = (total >= total_rows);
+        }
         if (finalize) {
-            if (has_total_rows && total != total_rows) return fail(400, "incomplete: rows != total_rows");
+            if (has_total_rows && !auto_append && total != total_rows) return fail(400, "incomplete: rows != total_rows");
             persist_table_locked(*table, name);
         }
 
         status = 200;
         return std::string("{\"ok\":true,\"rows\":") + std::to_string(total) +
                ",\"appended\":" + std::to_string(chunk_rows) +
+               ",\"row_offset\":" + std::to_string(eff_row_offset) +
                ",\"finalized\":" + (finalize ? "true" : "false") +
                ",\"cold_borrows\":" + std::to_string(eng_.stats().cold_borrows) + "}";
     }
@@ -4069,13 +4160,14 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
             }
         }
         const std::string quant0 = jstr(jget(root, "quant")); // raw; may be empty (resolved later)
+        const std::string return_id_col0 = jstr(jget(root, "return_id_col"));
         const JVal* npv0 = jget(root, "nprobe");
         int nprobe_req0 = 0;
         bool nprobe_bad_shape = false;
         if (npv0 && npv0->t != JVal::NUL) {
             const double npd = jnum(npv0);
             if (!std::isfinite(npd) || npd < 0.0 || npd != std::floor(npd)) nprobe_bad_shape = true;
-            else nprobe_req0 = (int)npd;
+            else nprobe_req0 = (npd > 65536.0) ? 65536 : (int)npd;
         }
         const JVal* cosv0 = jget(root, "cosine");
         const bool cosine0 = cosv0 && cosv0->t == JVal::BOOL && cosv0->b;
@@ -4203,7 +4295,7 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
                 quant_key = "fp32";
             }
         }
-        const std::string mb_key = name + "|" + vecname0 + "|" + std::to_string(k0) + "|" + quant_key + "|" + (cosine0?"1":"0") + "|" + std::to_string(nprobe_req0) + "|" + filters_key + "|" + groups_key + "|" + std::to_string(rerank_k0);
+        const std::string mb_key = name + "|" + vecname0 + "|" + std::to_string(k0) + "|" + quant_key + "|" + (cosine0?"1":"0") + "|" + std::to_string(nprobe_req0) + "|" + filters_key + "|" + groups_key + "|" + std::to_string(rerank_k0) + "|" + return_id_col0;
 
         // M24a: sharded fanout (search). S<=1 => existing path untouched.
         {
@@ -4397,11 +4489,11 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
                         const double npd = jnum(npv0);
                         if (!std::isfinite(npd) || npd < 0.0 || npd != std::floor(npd)) { MBResult e = make_err(400, "bad nprobe"); for (auto& r : results) r = e; return; }
                         if (table->ivf_built) {
-                            if (npd > (double)table->ivf_nlist) { MBResult e = make_err(400, "bad nprobe"); for (auto& r : results) r = e; return; }
+                            nprobe_req = (npd > (double)table->ivf_nlist) ? table->ivf_nlist : (int)npd;
                         } else {
                             if (npd > 0.0) { MBResult e = make_err(400, "ivf not built"); for (auto& r : results) r = e; return; }
+                            nprobe_req = 0;
                         }
-                        nprobe_req = (int)npd;
                     }
                     int nprobe = nprobe_req;
                     bool use_ivf = (nprobe > 0 && table->ivf_built);
@@ -4718,10 +4810,17 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
                         uint64_t deltas = 0;
                         for (auto& kv : table->meta) deltas += kv.second->delta_count();
                         const double per_gpu_ms = mb_batch.empty() ? 0.0 : (total_gpu_ms / (double)mb_batch.size());
+                        const bool use_id_map = (return_id_col0 == "id" && !table->row_id_map.empty());
                         for (size_t qi = 0; qi < mb_batch.size(); ++qi) {
                             const auto& hits = batched_hits[qi];
                             std::string out = "{\"ok\":true,\"ids\":[";
-                            for (size_t i = 0; i < hits.size(); ++i) { if (i) out += ','; out += std::to_string(hits[i].second); }
+                            for (size_t i = 0; i < hits.size(); ++i) {
+                                if (i) out += ',';
+                                if (use_id_map && (size_t)hits[i].second < table->row_id_map.size())
+                                    out += std::to_string(table->row_id_map[hits[i].second]);
+                                else
+                                    out += std::to_string(hits[i].second);
+                            }
                             out += "],\"scores\":[";
                             for (size_t i = 0; i < hits.size(); ++i) { if (i) out += ','; char b[32]; std::snprintf(b, sizeof(b), "%g", hits[i].first); out += b; }
                             out += "],\"gpu_ms\":"; { char b[32]; std::snprintf(b, sizeof(b), "%g", per_gpu_ms); out += b; }
@@ -4846,11 +4945,11 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
             const double npd = jnum(npv);
             if (!std::isfinite(npd) || npd < 0.0 || npd != std::floor(npd)) return fail(400, "bad nprobe");
             if (table->ivf_built) {
-                if (npd > (double)table->ivf_nlist) return fail(400, "bad nprobe");
+                nprobe_req = (npd > (double)table->ivf_nlist) ? table->ivf_nlist : (int)npd;
             } else {
                 if (npd > 0.0) return fail(400, "ivf not built");
+                nprobe_req = 0;
             }
-            nprobe_req = (int)npd;
         }
         int nprobe = nprobe_req;
         bool use_ivf = (nprobe > 0 && table->ivf_built);
@@ -5164,8 +5263,15 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
         if (!serr.empty()) return fail(400, serr.c_str());
         uint64_t deltas = 0;
         for (auto& kv : table->meta) deltas += kv.second->delta_count();
+        const bool use_id_map = (return_id_col0 == "id" && !table->row_id_map.empty());
         std::string out = "{\"ok\":true,\"ids\":[";
-        for (size_t i = 0; i < hits.size(); ++i) { if (i) out += ','; out += std::to_string(hits[i].second); }
+        for (size_t i = 0; i < hits.size(); ++i) {
+            if (i) out += ',';
+            if (use_id_map && (size_t)hits[i].second < table->row_id_map.size())
+                out += std::to_string(table->row_id_map[hits[i].second]);
+            else
+                out += std::to_string(hits[i].second);
+        }
         out += "],\"scores\":[";
         for (size_t i = 0; i < hits.size(); ++i) { if (i) out += ','; char b[32]; std::snprintf(b, sizeof(b), "%g", hits[i].first); out += b; }
         out += "],\"gpu_ms\":"; { char b[32]; std::snprintf(b, sizeof(b), "%g", gpu_ms); out += b; }
@@ -5359,11 +5465,11 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
             const double npd = jnum(npv);
             if (!std::isfinite(npd) || npd < 0.0 || npd != std::floor(npd)) return fail(400, "bad nprobe");
             if (table->ivf_built) {
-                if (npd > (double)table->ivf_nlist) return fail(400, "bad nprobe");
+                nprobe_req = (npd > (double)table->ivf_nlist) ? table->ivf_nlist : (int)npd;
             } else {
                 if (npd > 0.0) return fail(400, "ivf not built");
+                nprobe_req = 0;
             }
-            nprobe_req = (int)npd;
         }
         int nprobe = nprobe_req;
         bool use_ivf = (nprobe > 0 && table->ivf_built);
@@ -5819,11 +5925,11 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
             const double npd = jnum(npv);
             if (!std::isfinite(npd) || npd < 0.0 || npd != std::floor(npd)) return fail(400, "bad nprobe");
             if (table->ivf_built) {
-                if (npd > (double)table->ivf_nlist) return fail(400, "bad nprobe");
+                nprobe_req = (npd > (double)table->ivf_nlist) ? table->ivf_nlist : (int)npd;
             } else {
                 if (npd > 0.0) return fail(400, "ivf not built");
+                nprobe_req = 0;
             }
-            nprobe_req = (int)npd;
         }
         const JVal* cosv = jget(root, "cosine");
         const bool cosine = cosv && cosv->t == JVal::BOOL && cosv->b;
@@ -6117,37 +6223,59 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
         }
         if (d_mask) cudaFree(d_mask);
         if (fM > 0) { cudaFree(d_fptrs); cudaFree(d_fs); }
+        const std::string return_id_col = jstr(jget(root, "return_id_col"));
+        const bool use_id64 = (return_id_col == "id" && !table->row_id_map.empty());
         const uint64_t cold_borrows = eng_.stats().cold_borrows;
 
-        // Build binary response: [4B LE json_len][JSON][ids B*k*u32][scores B*k*f32]
+        // Build binary response: [4B LE json_len][JSON][ids B*k*(u32|i64)][scores B*k*f32]
         std::string json = "{\"ok\":true,\"B\":" + std::to_string(B) + ",\"k\":" + std::to_string(k)
             + ",\"gpu_ms\":" + std::to_string((long long)total_gpu_ms)
-            + ",\"cold_borrows\":" + std::to_string(cold_borrows)
-            + ",\"counts\":[";
+            + ",\"cold_borrows\":" + std::to_string(cold_borrows);
+        if (use_id64) json += ",\"id_bytes\":8";
+        json += ",\"counts\":[";
         for (size_t bi = 0; bi < B; ++bi) { if (bi) json += ','; json += std::to_string(batched_hits[bi].size()); }
         json += "]}";
         const uint32_t jlen = (uint32_t)json.size();
         const size_t payload_n = B * (size_t)k;
+        const size_t id_bytes = use_id64 ? 8u : 4u;
         std::string out;
-        out.resize(4 + json.size() + payload_n * 4u + payload_n * 4u);
+        out.resize(4 + json.size() + payload_n * id_bytes + payload_n * 4u);
         unsigned char* p = reinterpret_cast<unsigned char*>(&out[0]);
         p[0] = (unsigned char)(jlen & 0xFF);
         p[1] = (unsigned char)((jlen >> 8) & 0xFF);
         p[2] = (unsigned char)((jlen >> 16) & 0xFF);
         p[3] = (unsigned char)((jlen >> 24) & 0xFF);
         std::memcpy(p + 4, json.data(), json.size());
-        uint32_t* ids_out = reinterpret_cast<uint32_t*>(p + 4 + json.size());
-        float* scores_out = reinterpret_cast<float*>(p + 4 + json.size() + payload_n * 4u);
-        for (size_t bi = 0; bi < B; ++bi) {
-            const auto& hits = batched_hits[bi];
-            for (int i = 0; i < k; ++i) {
-                const size_t idx = bi * (size_t)k + (size_t)i;
-                if (i < (int)hits.size()) {
-                    ids_out[idx] = (uint32_t)hits[i].second;
-                    scores_out[idx] = hits[i].first;
-                } else {
-                    ids_out[idx] = 0xFFFFFFFFu;
-                    scores_out[idx] = -INFINITY;
+        float* scores_out = reinterpret_cast<float*>(p + 4 + json.size() + payload_n * id_bytes);
+        if (use_id64) {
+            int64_t* ids_out64 = reinterpret_cast<int64_t*>(p + 4 + json.size());
+            for (size_t bi = 0; bi < B; ++bi) {
+                const auto& hits = batched_hits[bi];
+                for (int i = 0; i < k; ++i) {
+                    const size_t idx = bi * (size_t)k + (size_t)i;
+                    if (i < (int)hits.size()) {
+                        const uint32_t rid = hits[i].second;
+                        ids_out64[idx] = ((size_t)rid < table->row_id_map.size()) ? table->row_id_map[rid] : (int64_t)rid;
+                        scores_out[idx] = hits[i].first;
+                    } else {
+                        ids_out64[idx] = -1LL;
+                        scores_out[idx] = -INFINITY;
+                    }
+                }
+            }
+        } else {
+            uint32_t* ids_out = reinterpret_cast<uint32_t*>(p + 4 + json.size());
+            for (size_t bi = 0; bi < B; ++bi) {
+                const auto& hits = batched_hits[bi];
+                for (int i = 0; i < k; ++i) {
+                    const size_t idx = bi * (size_t)k + (size_t)i;
+                    if (i < (int)hits.size()) {
+                        ids_out[idx] = (uint32_t)hits[i].second;
+                        scores_out[idx] = hits[i].first;
+                    } else {
+                        ids_out[idx] = 0xFFFFFFFFu;
+                        scores_out[idx] = -INFINITY;
+                    }
                 }
             }
         }
@@ -6786,6 +6914,10 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
                         else dt = 0;
                     }
                     t->meta_dtype[cn] = dt;
+                    if (dt == 2 && cn == "id" && bytes.size() >= (size_t)t->rows * sizeof(int64_t)) {
+                        t->row_id_map.resize((size_t)t->rows);
+                        std::memcpy(t->row_id_map.data(), bytes.data(), (size_t)t->rows * sizeof(int64_t));
+                    }
                 }
             }
 

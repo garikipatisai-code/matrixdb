@@ -46,15 +46,17 @@ static void on_signal(int) {
 }
 
 int main(int argc, char** argv) {
-    if (argc < 2) { std::cerr << "usage: matrixdbd <port> [--open <snapshot>] [--token <token>] [--http] [--wal <dir>] [--api-key <secret>] [--tls-cert <pem>] [--tls-key <pem>] [--rbac-file <json>] [--log-json] [--gpus <spec>]\n"; return 2; }
+    if (argc < 2) { std::cerr << "usage: matrixdbd <port> [--open <snapshot>] [--token <token>] [--http] [--bind <ip>] [--wal <dir>] [--api-key <secret>] [--tls-cert <pem>] [--tls-key <pem>] [--rbac-file <json>] [--log-json] [--gpus <spec>]\n"; return 2; }
     const uint16_t port = static_cast<uint16_t>(std::strtoul(argv[1], nullptr, 10));
     std::string snapshot, token, wal_dir, data_dir, api_key, tls_cert, tls_key, rbac_file, gpus_spec;
+    std::string bind_addr = "127.0.0.1";
     bool http_mode = false;
     bool log_json = false;
     for (int i = 2; i < argc; ++i) {
         if      (std::strcmp(argv[i], "--open")      == 0 && i + 1 < argc) snapshot  = argv[++i];
         else if (std::strcmp(argv[i], "--token")     == 0 && i + 1 < argc) token     = argv[++i];
         else if (std::strcmp(argv[i], "--http")      == 0) http_mode = true;
+        else if (std::strcmp(argv[i], "--bind")      == 0 && i + 1 < argc) bind_addr = argv[++i];
         else if (std::strcmp(argv[i], "--wal")       == 0 && i + 1 < argc) wal_dir   = argv[++i];
         else if (std::strcmp(argv[i], "--data-dir")  == 0 && i + 1 < argc) data_dir  = argv[++i];
         else if (std::strcmp(argv[i], "--api-key")   == 0 && i + 1 < argc) api_key   = argv[++i];
@@ -103,6 +105,7 @@ int main(int argc, char** argv) {
         if (!wal_dir.empty()) ensure_dir(wal_dir);
         if (!data_dir.empty()) ensure_dir(data_dir);   // M15 Step-1a: column snapshot root
         HttpServer srv(eng);
+        srv.set_bind_addr(bind_addr);
         srv.set_wal_dir(wal_dir);
         srv.set_data_dir(data_dir);
         srv.set_api_key(api_key);   // M15F: empty -> loopback-open (no auth)
