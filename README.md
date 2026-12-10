@@ -10,6 +10,8 @@
 [![CUDA](https://img.shields.io/badge/CUDA-12%2B-76B900.svg)](https://developer.nvidia.com/cuda-toolkit)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](python/)
 
+![MatrixDB v0.1.0 — GPU-Resident HTAP + Hybrid Vector Database](docs/assets/hero.jpg)
+
 MatrixDB is a single-binary GPU-resident engine for real-time analytics and hybrid vector search: data stays in VRAM with `cold_borrows=0` (no host migrate on the query path).
 It runs GROUP BY, filtered vector search, and crash-safe mutations in one process with zero ETL between systems.
 
@@ -19,7 +21,11 @@ It runs GROUP BY, filtered vector search, and crash-safe mutations in one proces
 - **VRAM-resident hot path.** `cold_borrows=0` keeps scans and vector queries on GPU memory bandwidth.
 - **Built for live workloads.** Crash-safe mutations (WAL/snapshots/tombstones) alongside real-time search and analytics.
 
+![MatrixDB Single-Binary Architecture vs Traditional AI Stack](docs/assets/architecture.jpg)
+
 ## Verified benchmarks
+
+![MatrixDB v0.1.0 Verified Benchmarks](docs/assets/benchmarks.jpg)
 
 | Workload (hardware, shape) | MatrixDB | Baseline | Notes |
 |---|---:|---:|---|

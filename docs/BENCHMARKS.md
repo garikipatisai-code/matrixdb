@@ -4,6 +4,8 @@
 
 Verified performance snapshots for MatrixDB. Raw run logs and full per-run notes live in [`docs/METRICS_LEDGER.md`](METRICS_LEDGER.md).
 
+![MatrixDB v0.1.0 Verified Benchmarks](assets/benchmarks.jpg)
+
 ## Methodology
 
 - **What is measured:** end-to-end query latency (`p50` / `p99`), single-query concurrent throughput (`conc_single`, 64 threads), batched throughput (`B=128`), and `Recall@10` / `Recall@100` against official S3 ground truth.

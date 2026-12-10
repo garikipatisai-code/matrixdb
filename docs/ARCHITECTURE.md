@@ -2,6 +2,8 @@
 
 MatrixDB is a single-binary GPU-resident HTAP + hybrid vector engine. Analytical columns and vector indexes stay in VRAM; mutations, filters, aggregates, and vector search execute on device. The design target is zero host migration on the query path (`cold_borrows=0`).
 
+![MatrixDB Single-Binary Architecture vs Traditional AI Stack](assets/architecture.jpg)
+
 ## System Overview
 
 ```mermaid
