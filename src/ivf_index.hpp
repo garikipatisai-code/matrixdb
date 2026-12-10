@@ -152,23 +152,47 @@ __global__ void m18_dequant_rows_to_fp32(const float* src_fp32, const __half* sr
 }
 
 __global__ void ivf_gather_fp16(const __half* src, const uint32_t* ids, __half* dst, int rows, int D) {
-    int pos = blockIdx.x * blockDim.x + threadIdx.x;
-    if (pos >= rows) return;
-    uint32_t row = ids[pos];
-    const __half* s = src + (size_t)row * D;
-    __half* d = dst + (size_t)pos * D;
-    for (int i = 0; i < D; ++i) d[i] = s[i];
+    const int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int lane = threadIdx.x & 31;
+    const int total_warps = (gridDim.x * blockDim.x) >> 5;
+    const bool use_u4 = ((D & 7) == 0) && ((((uintptr_t)src) & 15u) == 0) && ((((uintptr_t)dst) & 15u) == 0);
+    for (int pos = warp_id; pos < rows; pos += total_warps) {
+        uint32_t row = ids[pos];
+        const __half* s = src + (size_t)row * D;
+        __half* d = dst + (size_t)pos * D;
+        if (use_u4) {
+            const uint4* s4 = reinterpret_cast<const uint4*>(s);
+            uint4* d4 = reinterpret_cast<uint4*>(d);
+            const int n4 = D >> 3;
+            for (int i = lane; i < n4; i += 32) d4[i] = s4[i];
+        } else {
+            for (int i = lane; i < D; i += 32) d[i] = s[i];
+        }
+    }
 }
 
 __global__ void ivf_gather_int8(const int8_t* src, const float* scales_src, const uint32_t* ids,
                                 int8_t* dst, float* scales_dst, int rows, int D) {
-    int pos = blockIdx.x * blockDim.x + threadIdx.x;
-    if (pos >= rows) return;
-    uint32_t row = ids[pos];
-    const int8_t* s = src + (size_t)row * D;
-    int8_t* d = dst + (size_t)pos * D;
-    for (int i = 0; i < D; ++i) d[i] = s[i];
-    scales_dst[pos] = scales_src ? scales_src[row] : 1.0f;
+    const int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int lane = threadIdx.x & 31;
+    const int total_warps = (gridDim.x * blockDim.x) >> 5;
+    const bool use_u4 = ((D & 15) == 0) && ((((uintptr_t)src) & 15u) == 0) && ((((uintptr_t)dst) & 15u) == 0);
+    for (int pos = warp_id; pos < rows; pos += total_warps) {
+        uint32_t row = ids[pos];
+        const int8_t* s = src + (size_t)row * D;
+        int8_t* d = dst + (size_t)pos * D;
+        if (use_u4) {
+            const uint4* s4 = reinterpret_cast<const uint4*>(s);
+            uint4* d4 = reinterpret_cast<uint4*>(d);
+            const int n4 = D >> 4;
+            for (int i = lane; i < n4; i += 32) d4[i] = s4[i];
+        } else {
+            for (int i = lane; i < D; i += 32) d[i] = s[i];
+        }
+        if (lane == 0) scales_dst[pos] = scales_src ? scales_src[row] : 1.0f;
+    }
 }
 
 __global__ void ivf_strided_sample_kernel(const float* src_fp32, const __half* src_fp16,
@@ -418,8 +442,8 @@ bool m18_build_ivf(M12Table& t, int nlist, std::string& err, cublasHandle_t hand
                 if (dt == VectorColumn::DType::FP16) {
                     e = cudaMalloc(&cc.fp16, (size_t)rows * (size_t)D * sizeof(__half));
                     if (e == cudaSuccess) {
-                        int tpb = 256;
-                        int blocks = (rows + tpb - 1) / tpb;
+                        int tpb = 256; // 8 warps/block
+                        int blocks = std::min((rows + 7) / 8, 65535);
                         ivf_gather_fp16<<<blocks, tpb>>>(src_fp16, ids_d, static_cast<__half*>(cc.fp16), rows, D);
                         e = cudaGetLastError();
                         if (e == cudaSuccess) e = cudaDeviceSynchronize();
@@ -428,8 +452,8 @@ bool m18_build_ivf(M12Table& t, int nlist, std::string& err, cublasHandle_t hand
                     e = cudaMalloc(&cc.int8, (size_t)rows * (size_t)D * sizeof(int8_t));
                     if (e == cudaSuccess) e = cudaMalloc(&cc.scales, (size_t)rows * sizeof(float));
                     if (e == cudaSuccess) {
-                        int tpb = 256;
-                        int blocks = (rows + tpb - 1) / tpb;
+                        int tpb = 256; // 8 warps/block
+                        int blocks = std::min((rows + 7) / 8, 65535);
                         ivf_gather_int8<<<blocks, tpb>>>(src_i8, src_sc, ids_d,
                                                           static_cast<int8_t*>(cc.int8), static_cast<float*>(cc.scales), rows, D);
                         e = cudaGetLastError();

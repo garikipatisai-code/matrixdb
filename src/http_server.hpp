@@ -3172,7 +3172,8 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
 
         if (use_ivf) {
             // M21 Task3: cluster-grouped Tensor Core GEMM for batched unfiltered IVF.
-            if (B >= 8 && fM == 0 && d_mask == nullptr) {
+            static const bool _en_tcl = (std::getenv("MATRIX_ENABLE_TENSOR_CLUSTER_LOOP") != nullptr);
+            if (_en_tcl && B >= 8 && fM == 0 && d_mask == nullptr) {
                 std::lock_guard<std::mutex> _cglg(g_cluster_cache_mu);
                 auto _cit = g_cluster_cache.find(&table);
                 if (_cit != g_cluster_cache.end() && (_cit->second.fp16 || _cit->second.int8)) {
@@ -3537,13 +3538,26 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
             std::vector<VectorTopKHit> out((size_t)B * cand);
             std::vector<int> out_n((size_t)B, 0);
 
+            const __half* _cc_fp16 = nullptr;
+            const int8_t* _cc_int8 = nullptr;
+            const float* _cc_scales = nullptr;
+            {
+                std::lock_guard<std::mutex> _cglg(g_cluster_cache_mu);
+                auto _cit = g_cluster_cache.find(&table);
+                if (_cit != g_cluster_cache.end()) {
+                    _cc_fp16 = static_cast<const __half*>(_cit->second.fp16);
+                    _cc_int8 = static_cast<const int8_t*>(_cit->second.int8);
+                    _cc_scales = static_cast<const float*>(_cit->second.scales);
+                }
+            }
+
             if (quant == "fp16") {
                 if (!matrix_gpu_vector_topk_dev_fp16_clist_batched(
                     (const __half*)vec->device_fp16(), d_queries, B, np,
                     d_mask, (const void* const*)d_fptrs, d_fs, fM,
                     rows, dim, k, out.data(), out_n.data(),
                     nullptr, nullptr, nullptr, true, cand,
-                    d_probe_all, np, table.ivf_off_d, table.ivf_ids_d)) {
+                    d_probe_all, np, table.ivf_off_d, table.ivf_ids_d, _cc_fp16)) {
                     return "batched_core: fp16_clist_batched cudaMalloc/cudaMemcpy failed";
                 }
             } else {
@@ -3553,7 +3567,7 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
                     d_mask, (const void* const*)d_fptrs, d_fs, fM,
                     rows, dim, k, out.data(), out_n.data(),
                     nullptr, nullptr, nullptr, true, cand,
-                    d_probe_all, np, table.ivf_off_d, table.ivf_ids_d)) {
+                    d_probe_all, np, table.ivf_off_d, table.ivf_ids_d, _cc_int8, _cc_scales)) {
                     return "batched_core: int8_clist_batched cudaMalloc/cudaMemcpy failed";
                 }
             }
@@ -3926,16 +3940,28 @@ if (true) { if (mw->comp && colp->size_bytes()/total_rows==4) mw->comp->compact_
                 }
                 d_probe_clusters = d_probe;
             }
+            const __half* _cc_fp16 = nullptr;
+            const int8_t* _cc_int8 = nullptr;
+            const float* _cc_scales = nullptr;
+            if (use_ivf) {
+                std::lock_guard<std::mutex> _cglg(g_cluster_cache_mu);
+                auto _cit = g_cluster_cache.find(&table);
+                if (_cit != g_cluster_cache.end()) {
+                    _cc_fp16 = static_cast<const __half*>(_cit->second.fp16);
+                    _cc_int8 = static_cast<const int8_t*>(_cit->second.int8);
+                    _cc_scales = static_cast<const float*>(_cit->second.scales);
+                }
+            }
             std::vector<VectorTopKHit> out(cand); int on = 0;
             if (quant == "fp16") {
                 if (use_ivf) {
-                    if (!matrix_gpu_vector_topk_dev_fp16_clist((const __half*)vec->device_fp16(), d_query, d_mask, (const void* const*)d_fptrs, d_fs, fM, rows, dim, k, out.data(), &on, nullptr, nullptr, nullptr, true, cand, d_probe_clusters, np, table.ivf_off_d, table.ivf_ids_d)) { cleanup_all(); return "vector_search: fp16_clist cudaMalloc/cudaMemcpy failed"; }
+                    if (!matrix_gpu_vector_topk_dev_fp16_clist((const __half*)vec->device_fp16(), d_query, d_mask, (const void* const*)d_fptrs, d_fs, fM, rows, dim, k, out.data(), &on, nullptr, nullptr, nullptr, true, cand, d_probe_clusters, np, table.ivf_off_d, table.ivf_ids_d, _cc_fp16)) { cleanup_all(); return "vector_search: fp16_clist cudaMalloc/cudaMemcpy failed"; }
                 } else {
                     if (!matrix_gpu_vector_topk_dev_fp16_devfilt((const __half*)vec->device_fp16(), d_query, d_mask, (const void* const*)d_fptrs, d_fs, fM, rows, dim, k, out.data(), &on, nullptr, nullptr, nullptr, true, cand)) { cleanup_all(); return "vector_search: fp16_devfilt cudaMalloc/cudaMemcpy failed"; }
                 }
             } else {
                 if (use_ivf) {
-                    if (!matrix_gpu_vector_topk_dev_int8_clist((const int8_t*)vec->device_int8(), vec->scale(), vec->global_scale(), d_query, d_mask, (const void* const*)d_fptrs, d_fs, fM, rows, dim, k, out.data(), &on, nullptr, nullptr, nullptr, true, cand, d_probe_clusters, np, table.ivf_off_d, table.ivf_ids_d)) { cleanup_all(); return "vector_search: int8_clist cudaMalloc/cudaMemcpy failed"; }
+                    if (!matrix_gpu_vector_topk_dev_int8_clist((const int8_t*)vec->device_int8(), vec->scale(), vec->global_scale(), d_query, d_mask, (const void* const*)d_fptrs, d_fs, fM, rows, dim, k, out.data(), &on, nullptr, nullptr, nullptr, true, cand, d_probe_clusters, np, table.ivf_off_d, table.ivf_ids_d, _cc_int8, _cc_scales)) { cleanup_all(); return "vector_search: int8_clist cudaMalloc/cudaMemcpy failed"; }
                 } else {
                     if (!matrix_gpu_vector_topk_dev_int8_devfilt((const int8_t*)vec->device_int8(), vec->scale(), vec->global_scale(), d_query, d_mask, (const void* const*)d_fptrs, d_fs, fM, rows, dim, k, out.data(), &on, nullptr, nullptr, nullptr, true, cand)) { cleanup_all(); return "vector_search: int8_devfilt cudaMalloc/cudaMemcpy failed"; }
                 }
