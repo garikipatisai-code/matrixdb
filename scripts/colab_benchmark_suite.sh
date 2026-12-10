@@ -175,21 +175,29 @@ lines.append("- Notes: VectorDBBench auto-skips >VRAM cases (e.g. 10M FP16 on T4
 lines.append("")
 lines.append("## Part 1: VectorDBBench (M18, mode=full, case=A,B,C, quant=fp16+int8)")
 lines.append("")
-lines.append("| case | quant | rows | k | recall | p99_ms | qps | status |")
-lines.append("|---|---:|---:|---:|---:|---:|---:|---|")
+lines.append("| case | quant | rows | nprobe | R@10 | R@100 | p50_ms | p99_ms | qps_conc | qps_batch | status |")
+lines.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|")
 for r in vdb.get("results", []):
-    def fmt(x):
-        if isinstance(x, float): return f"{x:.4f}"
+    def fmt(x, d=2):
+        if isinstance(x, float): return f"{x:.{d}f}"
         return "" if x is None else str(x)
+    ser = r.get("serial") or {}
+    qps = r.get("qps_burst") or {}
+    qcs = r.get("qps_conc_single")
+    if isinstance(qcs, dict): qcs = qcs.get("qps_conc_single")
+    if qcs is None: qcs = qps.get("qps_conc_single")
+    rec10 = r.get("recall10"); r10 = rec10.get("mean") if isinstance(rec10, dict) else rec10
+    rec100 = r.get("recall100"); r100 = rec100.get("mean") if isinstance(rec100, dict) else rec100
+    nprobe = r.get("nprobe") if r.get("nprobe") is not None else r.get("nprobe_primary", "")
     case = r.get("case", "?"); quant = r.get("quant", r.get("dtype", ""))
-    rows = r.get("rows", r.get("n_rows", "")); k = r.get("k", "")
-    recall = r.get("recall", r.get("recall_at_k", ""))
-    p99 = r.get("p99_ms", r.get("latency_p99_ms", ""))
-    qps = r.get("qps", r.get("throughput_qps", ""))
+    rows = r.get("rows", r.get("n_rows", ""))
+    p50 = ser.get("p50_ms", r.get("p50_ms"))
+    p99 = ser.get("p99_ms", r.get("p99_ms", r.get("latency_p99_ms")))
+    qb = qps.get("qps_batch", r.get("qps_batch", r.get("qps")))
     status = r.get("status", "OK" if "error" not in r else "ERROR")
-    lines.append(f"| {case} | {fmt(quant)} | {fmt(rows)} | {fmt(k)} | {fmt(recall)} | {fmt(p99)} | {fmt(qps)} | {status} |")
+    lines.append(f"| {case} | {fmt(quant)} | {fmt(rows, 0)} | {fmt(nprobe, 0)} | {fmt(r10, 4)} | {fmt(r100, 4)} | {fmt(p50)} | {fmt(p99)} | {fmt(qcs)} | {fmt(qb)} | {status} |")
 if not vdb.get("results"):
-    lines.append("| (no results) | | | | | | | |")
+    lines.append("| (no results) | | | | | | | | | | |")
 lines.append("")
 lines.append("## Part 2: HTAP (bench_htap_duckdb.cu, 64M rows, 1000 mutations, same-VM DuckDB parity)")
 lines.append("")

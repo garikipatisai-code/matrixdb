@@ -569,3 +569,34 @@ M21 0 N5000 B32/64 FP16/INT8 mult 11-18x batch ~10874-14778 vs serial ~772-839, 
 - Caveat: CLI_DEBT_SKIP covered by C++ test.
 - Caveat: PQ fallback exact (ADC fallback carried).
 - Caveat: T21 shared-GPU flake — rerun-green evidence + diff-untouched note protocol.
+
+
+## v0.1.0 Multi-GPU Baseline (commit d0b13d0 + T4 626a6fc)
+Single-table chunked streaming load (`load_chunk`, `chunk_rows=250000`), `search_batch_raw` (`B=128`, `threads=4`) + concurrent single-query (`64` concurrent threads), coalesced `clist` / `clist_batched` with `g_cluster_cache`, `cold_borrows=0` across all runs. Official VectorDBBench Cohere 768D S3 ground truth; HTAP 64M rows + 1,000 live mutations (`bench_htap_duckdb.cu`) vs same-VM 12-thread DuckDB.
+
+### NVIDIA A100-SXM4-80GB (`d0b13d0`, `sm_80`, 81920 MB VRAM, 12 CPUs, total suite 2430.4s)
+- `A` fp16 1M (`nprobe=64`): `qps_conc_single=301.32`, `qps_batch=2833.67`, `p50=7.03 ms`, `p99=8.01 ms`, `R@10=0.9773`, `R@100=0.9594`, `load=33.98s`, `build=11.09s`, `cold_borrows=0`, `OK`
+- `A` int8 1M (`nprobe=96`): `qps_conc_single=212.58`, `qps_batch=1422.79`, `p50=8.60 ms`, `p99=9.97 ms`, `R@10=0.9587`, `R@100=0.9508`, `load=32.59s`, `build=11.11s`, `cold_borrows=0`, `OK`
+- `B` int8 10M (`nprobe=96`): `qps_conc_single=113.16`, `qps_batch=570.78`, `p50=13.51 ms`, `p99=16.47 ms`, `R@10=0.9516`, `R@100=0.9452`, `load=307.95s`, `build=94.34s`, `cold_borrows=0`, `OK`
+- `C_1M_label_1p` int8 1M (`nprobe=0`): `qps_conc_single=641.58`, `qps_batch=918.15`, `p50=3.56 ms`, `p99=4.24 ms`, `R@10=0.9584`, `R@100=0.9711`, `load=32.70s`, `build=11.16s`, `cold_borrows=0`, `OK`
+- `C_1M_int_head_99pass` int8 1M (`nprobe=96`): `qps_conc_single=201.69`, `qps_batch=1378.74`, `p50=8.58 ms`, `p99=10.11 ms`, `R@10=0.9588`, `R@100=0.9511`, `cold_borrows=0`, `OK`
+- `C_10M_label_1p` int8 10M (`nprobe=0`): `qps_conc_single=215.51`, `qps_batch=219.29`, `p50=7.27 ms`, `p99=8.41 ms`, `R@10=0.9492`, `R@100=0.9648`, `load=313.65s`, `build=99.07s`, `cold_borrows=0`, `OK`
+- `C_10M_int_head_99pass` int8 10M (`nprobe=96`): `qps_conc_single=102.18`, `qps_batch=555.28`, `p50=15.19 ms`, `p99=18.41 ms`, `R@10=0.9508`, `R@100=0.9453`, `cold_borrows=0`, `OK`
+- HTAP 64M+1K vs 12-thread DuckDB (`PARITY: PASS`): `W1 Read-Only Scan 2.50 vs 127.16 ms (50.8x)`, `W2 Live HTAP 2.49 vs 163.07 ms (65.6x)`, `W3 Live HTAP GROUP BY (64 groups) 0.59 vs 163.26 ms (274.9x)`
+
+### NVIDIA L4 (`d0b13d0`, `sm_89`, 23034 MB VRAM, 12 CPUs)
+- `A` fp16 1M (`nprobe=64`): `qps_conc_single=422.79`, `qps_batch=1422.34`, `p50=5.14 ms`, `p99=5.60 ms`, `R@10=0.9773`, `R@100=0.9594`, `load=29.09s`, `build=9.70s`, `cold_borrows=0`, `OK`
+- `A` int8 1M (`nprobe=96`): `qps_conc_single=320.26`, `qps_batch=946.19`, `p50=6.33 ms`, `p99=6.97 ms`, `R@10=0.9587`, `R@100=0.9509`, `load=28.34s`, `build=9.79s`, `cold_borrows=0`, `OK`
+- `B` int8 10M (`nprobe=96`): `qps_conc_single=161.09`, `qps_batch=359.25`, `p50=10.29 ms`, `p99=12.34 ms`, `R@10=0.9516`, `R@100=0.9451`, `load=275.02s`, `build=97.64s`, `cold_borrows=0`, `OK`
+- `C_1M_label_1p` int8 1M (`nprobe=0`): `qps_conc_single=491.14`, `qps_batch=521.08`, `p50=3.92 ms`, `p99=4.12 ms`, `R@10=0.9584`, `R@100=0.9711`, `load=27.91s`, `build=9.81s`, `cold_borrows=0`, `OK`
+- `C_1M_int_head_99pass` int8 1M (`nprobe=96`): `qps_conc_single=288.99`, `qps_batch=851.51`, `p50=6.65 ms`, `p99=7.36 ms`, `R@10=0.9588`, `R@100=0.9511`, `cold_borrows=0`, `OK`
+- `C_10M_label_1p` int8 10M (`nprobe=0`): `qps_conc_single=179.31`, `qps_batch=180.04`, `p50=6.97 ms`, `p99=7.55 ms`, `R@10=0.9492`, `R@100=0.9648`, `load=277.11s`, `build=96.84s`, `cold_borrows=0`, `OK`
+- `C_10M_int_head_99pass` int8 10M (`nprobe=96`): `qps_conc_single=139.44`, `qps_batch=319.68`, `p50=11.20 ms`, `p99=13.58 ms`, `R@10=0.9509`, `R@100=0.9451`, `cold_borrows=0`, `OK`
+- HTAP 64M+1K (`PARITY: PASS`, 12-thread DuckDB, build 2711.7 ms): `W1 1.6469 ms (p99 1.6756)`, `W2 1.6509 ms (write 0.0187, scan 1.6321, p99 1.6617)`, `W3 GROUP BY 2.0204 ms (write 0.0188, scan 2.0019, p99 2.0278)`
+
+### NVIDIA Tesla T4 (`626a6fc`, `sm_75`, 15360 MB VRAM)
+- `A` fp16 1M: `qps_batch=179.07`, `p50=6.60 ms`, `p99=8.63 ms`, `R@10=0.8961`, `R@100=0.8391`, `load=104.77s`, `build=2.04s`, `cold_borrows=0`, `OK`
+- `A` int8 1M: `qps_batch=200.38`, `p50=6.59 ms`, `p99=9.06 ms`, `R@10=0.8817`, `R@100=0.8325`, `load=141.95s`, `build=2.26s`, `cold_borrows=0`, `OK`
+- `C_1M_label_1p` int8 1M: `qps_batch=440.27`, `p50=3.99 ms`, `p99=5.17 ms`, `R@10=0.6825`, `R@100=0.4050`, `load=167.39s`, `build=2.24s`, `cold_borrows=0`, `OK`
+- `C_1M_int_head_99pass` int8 1M: `qps_batch=194.74`, `p50=6.59 ms`, `p99=9.15 ms`, `R@10=0.8811`, `R@100=0.8325`, `cold_borrows=0`, `OK`
+- `B` / `C_10M`: skipped on T4 (`SKIP_L4_ONLY`). Pre-`d0b13d0` snapshot (`626a6fc`).

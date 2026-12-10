@@ -23,11 +23,12 @@ It runs GROUP BY, filtered vector search, and crash-safe mutations in one proces
 
 | Workload (hardware, shape) | MatrixDB | Baseline | Notes |
 |---|---:|---:|---|
-| Cohere 1M FP16 (L4, B=128) | 1004.3 QPS / 5.15 ms (0.977 R@10, 0.959 R@100) | 2.1x QdrantCloud | VectorDBBench, single L4 |
-| Cohere 10M INT8 (L4, B=128) | 330.6 QPS / 10.62 ms (0.952 R@10, 0.945 R@100) | 2.3x Qdrant | 7.82 GB resident, streaming IVF |
-| 1M 1% filter INT8 (L4, nprobe=0) | 493.5 QPS / 3.67 ms (0.971 R@100) | — | Exhaustive filtered top-K |
-| HTAP GROUP BY 64M+1K (L4) | 2.03 ms (255 GB/s) | 150x DuckDB (12 vCPU) | Exact parity, cold_borrows=0 |
-| 1M filtered Top-10 & ingest (P2200 vs Qdrant Docker) | 37x ingest, 5x Top-10 (1.000 vs 0.900) | Qdrant Docker | Same-machine local comparison |
+| Cohere 1M FP16 (A100, B=128) | 2,833.7 QPS / 7.03 ms (0.977 R@10, 0.959 R@100) | 1.4x Milvus, 2.5x Pinecone, 6.0x QdrantCloud | VectorDBBench, single A100 |
+| Cohere 1M FP16 (L4, B=128) | 1,422.3 QPS / 5.14 ms (0.977 R@10, 0.959 R@100) | 1.2x Pinecone, 3.0x QdrantCloud | VectorDBBench, single L4 |
+| Cohere 10M INT8 (A100 / L4, B=128) | 570.8 / 359.2 QPS (0.952 R@10, 0.945 R@100) | 3.9x / 2.5x QdrantCloud | 7.82 GB resident, streaming IVF |
+| 1M 1% label filter INT8 (A100 / L4) | 918.2 QPS (3.56 ms) / 521.1 QPS (3.92 ms) | 0.971 R@100 | Exhaustive filtered top-K (`nprobe=0`) |
+| HTAP GROUP BY 64M+1K (A100 / L4) | 0.59 ms (A100) / 2.02 ms (L4) | 275x DuckDB (A100, 12 threads) | Exact parity, `cold_borrows=0` |
+| 1M filtered Top-10 & ingest (P2200) | 37x ingest, 5x Top-10 (1.000 vs 0.900) | Qdrant Docker | Same-machine local comparison |
 
 Full T4/L4/A100 runs, methodology, and caveats: [docs/BENCHMARKS.md](docs/BENCHMARKS.md). Numbers are rounded point-in-time measurements on named hardware.
 
