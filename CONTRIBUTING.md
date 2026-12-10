@@ -10,13 +10,13 @@ Thanks for contributing to matrixdb.
 ## Build and test
 ```sh
 # Build
-./build_all.sh
+./scripts/build_all.sh
 
 # Tests
-./run_tests.sh
+./scripts/run_tests.sh
 
 # Tests with sanitizers (ASan/UBSan)
-SAN=1 ./run_tests.sh
+SAN=1 ./scripts/run_tests.sh
 ```
 
 ## Pull request checklist

@@ -12,7 +12,7 @@ license = {text = "Apache-2.0"}
 dependencies = ["pyarrow>=15.0", "numpy>=2.0"]
 keywords = ["vector-database", "ivf", "gpu", "htap"]
 classifiers = [
-    "Development Status :: 5 - Production/Stable",
+    "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
     "Intended Audience :: Science/Research",
     "License :: OSI Approved :: Apache Software License",

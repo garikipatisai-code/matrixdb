@@ -1,5 +1,7 @@
 # Commercial License
 
+Copyright (C) 2026 Saikrishna Garikipati.
+
 MatrixDB core (everything outside `python/`) is dual-licensed:
 
 - **Open source (AGPL-3.0):** [GNU Affero General Public License v3.0](LICENSE). If you modify or host MatrixDB and make it available over a network, you must provide the corresponding source to users under AGPL-3.0.

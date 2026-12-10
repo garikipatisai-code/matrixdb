@@ -1,0 +1,9 @@
+MatrixDB
+Copyright (C) 2026 Saikrishna Garikipati
+
+MatrixDB core (all files outside python/) is dual-licensed under the
+GNU Affero General Public License v3.0 (LICENSE) or a separate commercial
+license (COMMERCIAL_LICENSE.md).
+
+The Python SDK (python/) is licensed separately under the Apache License,
+Version 2.0 (python/LICENSE).
